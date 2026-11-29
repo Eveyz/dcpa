@@ -13,10 +13,12 @@ Guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -24,6 +26,18 @@ import torch.nn.functional as F
 
 from dcpa.interfaces import PluginExpertPack, StaticGridBatch
 from dcpa.model_flat import DCPAModelFlat
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+try:
+    from utils.device import amp_autocast, is_bf16_enabled
+except Exception:  # pragma: no cover - fallback when dcpa package is imported standalone
+    def is_bf16_enabled(device: torch.device, enabled: bool = True) -> bool:  # type: ignore[misc]
+        return False
+
+    def amp_autocast(device: torch.device, *, dtype: torch.dtype = torch.bfloat16, enabled: bool = True):  # type: ignore[misc]
+        return contextlib.nullcontext()
 
 
 @dataclass
@@ -99,6 +113,8 @@ def _collect_layer_hidden_samples(
     model: DCPAModelFlat,
     batches: Sequence[StaticGridBatch],
     max_per_layer: int = 2048,
+    *,
+    use_bf16: bool = False,
 ) -> list[torch.Tensor]:
     """Capture normalized post-`moe.norm` hidden representations `[N_i, D]` across all 8 cortical layers.
 
@@ -107,6 +123,7 @@ def _collect_layer_hidden_samples(
     keeps prototype initialization, anchor repulsion, and final `tau_floor` strictly aligned on trained bases.
     """
     n_layers = model.cfg.n_layers
+    dev = next(model.parameters()).device
     buckets: list[list[torch.Tensor]] = [[] for _ in range(n_layers)]
     hooks = []
     quota = max(1, max_per_layer // max(len(batches), 1)) if max_per_layer > 0 else 0
@@ -138,14 +155,14 @@ def _collect_layer_hidden_samples(
     try:
         with torch.no_grad():
             for b in batches:
-                model(b, stage="cortex", hip_enabled=False)
+                with amp_autocast(dev, enabled=use_bf16):
+                    model(b, stage="cortex", hip_enabled=False)
     finally:
         for h in hooks:
             h.remove()
         model.train(was_training)
 
     out: list[torch.Tensor] = []
-    dev = next(model.parameters()).device
     for idx in range(n_layers):
         if buckets[idx]:
             cat = torch.cat(buckets[idx], dim=0)
@@ -165,6 +182,7 @@ def calibrate_plugin_initialization(
     experts_per_layer: int = 1,
     tau_min: Optional[float] = None,
     safety_margin: float = 0.03,
+    use_bf16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
     """Compute centroid prototype keys & dead-zone `tau` above the anchor cosine maximum."""
     n_layers = model.cfg.n_layers
@@ -172,8 +190,8 @@ def calibrate_plugin_initialization(
     t_min = float(model.cfg.plugin_tau_min if tau_min is None else tau_min)
     dev = next(model.parameters()).device
 
-    target_h = _collect_layer_hidden_samples(model, target_batches, max_per_layer=2048)
-    anchor_h = _collect_layer_hidden_samples(model, anchor_batches, max_per_layer=0)
+    target_h = _collect_layer_hidden_samples(model, target_batches, max_per_layer=2048, use_bf16=use_bf16)
+    anchor_h = _collect_layer_hidden_samples(model, anchor_batches, max_per_layer=0, use_bf16=use_bf16)
 
     proto_keys = torch.zeros((n_layers, experts_per_layer, D), device=dev, dtype=torch.float32)
     tau_mat = torch.full((n_layers, experts_per_layer), t_min, device=dev, dtype=torch.float32)
@@ -220,26 +238,39 @@ def train_additive_plugin_pack(
     lr: float = 3e-3,
     anchor_repulsion_weight: float = 2.0,
     safety_margin: float = 0.03,
+    use_bf16: Optional[bool] = None,
 ) -> tuple[PluginExpertPack, PluginTrainReport]:
     """Freeze base `DCPAModelFlat`, train an Additive Dead-Zone plugin pack, and verify 0.0 anchor drift."""
     device = next(model.parameters()).device
     cfg = model.cfg
     h_dim = int(cfg.routed_hidden if hidden_dim is None else hidden_dim)
+    eff_bf16 = (
+        is_bf16_enabled(device, enabled=True)
+        if use_bf16 is None
+        else bool(use_bf16 and is_bf16_enabled(device, enabled=True))
+    )
 
     model.freeze_base_for_plugin_training()
+    model.unmount_expert_pack(pack_id)
     model.eval()
 
-    # 1. Measure baseline logits & target BPC before plugin mounting
+    # 1. Measure baseline logits (offloaded to CPU to save ~512 MiB VRAM) & target BPC before mounting
     with torch.no_grad():
-        base_anchor_logits = [
-            model(ab, stage="cortex", hip_enabled=False).pmd.byte_logits.detach().float().clone()
-            for ab in anchor_batches
-        ]
-        target_bpc_before = float(
-            sum(model(tb, stage="cortex", hip_enabled=False).loss_lang.item() for tb in target_batches)
-            / max(len(target_batches), 1)
-            / math.log(2.0)
-        )
+        base_anchor_logits = []
+        for ab in anchor_batches:
+            with amp_autocast(device, enabled=eff_bf16):
+                ab_out = model(ab, stage="cortex", hip_enabled=False)
+            base_anchor_logits.append(ab_out.pmd.byte_logits.detach().float().cpu().clone())
+
+        tb_ce_num = 0.0
+        tb_ce_den = 0.0
+        for tb in target_batches:
+            with amp_autocast(device, enabled=eff_bf16):
+                tb_out = model(tb, stage="cortex", hip_enabled=False)
+            w_s = float(tb_out.pmd.eff_weight.sum().item())
+            tb_ce_num += float(tb_out.loss_lang.item()) * w_s
+            tb_ce_den += w_s
+        target_bpc_before = (tb_ce_num / max(tb_ce_den, 1.0)) / math.log(2.0)
 
     # 2. Calibrate prototype keys and dead-zone thresholds strictly above anchor distribution
     init_keys, init_tau, anchor_h = calibrate_plugin_initialization(
@@ -249,6 +280,7 @@ def train_additive_plugin_pack(
         experts_per_layer=experts_per_layer,
         tau_min=cfg.plugin_tau_min,
         safety_margin=safety_margin,
+        use_bf16=eff_bf16,
     )
 
     plugin_mod = TrainablePluginModule(
@@ -264,13 +296,14 @@ def train_additive_plugin_pack(
 
     opt = torch.optim.AdamW(plugin_mod.parameters(), lr=lr, weight_decay=0.01)
 
-    # 3. End-to-end frozen-base plugin training with anchor cosine repulsion
+    # 3. End-to-end frozen-base plugin training with anchor cosine repulsion & CUDA BF16 + checkpointing
     for step_i in range(int(steps)):
         opt.zero_grad(set_to_none=True)
         pack = plugin_mod.to_pack()
         model.mount_expert_pack(pack)
         tb = target_batches[step_i % len(target_batches)]
-        out = model(tb, stage="cortex", hip_enabled=False, use_checkpoint=(device.type == "cuda"))
+        with amp_autocast(device, enabled=eff_bf16):
+            out = model(tb, stage="cortex", hip_enabled=False, use_checkpoint=(device.type == "cuda"))
 
         # Anchor repulsion penalty keeps proto_keys safely inside dead-zone for all non-target anchors
         rep_loss = torch.zeros((), device=device, dtype=torch.float32)
@@ -284,13 +317,21 @@ def train_additive_plugin_pack(
         torch.nn.utils.clip_grad_norm_(plugin_mod.parameters(), 1.0)
         opt.step()
 
-    # 4. Final hard dead-zone calibration check & dual acceptance verification
+    # 4. Final hard dead-zone calibration (envelope over BF16 + pure FP32 for Python/Rust parity) & verification
     with torch.no_grad():
+        anchor_h_fp32: Optional[list[torch.Tensor]] = None
+        if eff_bf16:
+            model.unmount_expert_pack(pack_id)
+            anchor_h_fp32 = _collect_layer_hidden_samples(model, anchor_batches, max_per_layer=0, use_bf16=False)
+
         final_proto = F.normalize(plugin_mod.proto_keys_raw, dim=-1, eps=1e-6)
-        # Guarantee post-training tau stays strictly above all anchor cosines
+        # Guarantee post-training tau stays strictly above all anchor cosines in BOTH BF16 and FP32
         for l_idx in range(cfg.n_layers):
             cos_a = anchor_h[l_idx] @ final_proto[l_idx].t()  # [Na, E_p]
             a_max_vec = cos_a.max(dim=0).values if cos_a.numel() > 0 else torch.zeros_like(plugin_mod.tau_floor[l_idx])
+            if anchor_h_fp32 is not None and anchor_h_fp32[l_idx].numel() > 0:
+                cos_a_f32 = anchor_h_fp32[l_idx] @ final_proto[l_idx].t()
+                a_max_vec = torch.maximum(a_max_vec, cos_a_f32.max(dim=0).values)
             plugin_mod.tau_floor[l_idx].copy_(
                 torch.clamp(torch.maximum(plugin_mod.tau_floor[l_idx], a_max_vec + 0.01), min=cfg.plugin_tau_min, max=0.95)
             )
@@ -304,23 +345,32 @@ def train_additive_plugin_pack(
         )
         model.mount_expert_pack(final_pack)
 
-        target_bpc_after = float(
-            sum(model(tb, stage="cortex", hip_enabled=False).loss_lang.item() for tb in target_batches)
-            / max(len(target_batches), 1)
-            / math.log(2.0)
-        )
+        ta_ce_num = 0.0
+        ta_ce_den = 0.0
+        for tb in target_batches:
+            with amp_autocast(device, enabled=eff_bf16):
+                tb_out = model(tb, stage="cortex", hip_enabled=False)
+            w_s = float(tb_out.pmd.eff_weight.sum().item())
+            ta_ce_num += float(tb_out.loss_lang.item()) * w_s
+            ta_ce_den += w_s
+        target_bpc_after = (ta_ce_num / max(ta_ce_den, 1.0)) / math.log(2.0)
 
         max_drift = 0.0
         active_hits = 0
         total_checks = 0
         for ab, base_log in zip(anchor_batches, base_anchor_logits):
-            cur_log = model(ab, stage="cortex", hip_enabled=False).pmd.byte_logits.detach().float()
+            with amp_autocast(device, enabled=eff_bf16):
+                cur_log = model(ab, stage="cortex", hip_enabled=False).pmd.byte_logits.detach().float().cpu()
             drift = float((cur_log - base_log).abs().max().item())
             max_drift = max(max_drift, drift)
         for l_idx in range(cfg.n_layers):
             cos_a = anchor_h[l_idx] @ final_pack.proto_keys[l_idx].t()
             active_hits += int((cos_a > final_pack.tau[l_idx].unsqueeze(0)).sum().item())
             total_checks += int(cos_a.numel())
+            if anchor_h_fp32 is not None and anchor_h_fp32[l_idx].numel() > 0:
+                cos_a_f32 = anchor_h_fp32[l_idx] @ final_pack.proto_keys[l_idx].t()
+                active_hits += int((cos_a_f32 > final_pack.tau[l_idx].unsqueeze(0)).sum().item())
+                total_checks += int(cos_a_f32.numel())
 
     report = PluginTrainReport(
         pack_id=pack_id,

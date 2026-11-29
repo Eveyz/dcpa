@@ -2,7 +2,7 @@
 
 - **日期**：2026-11-28
 - **分支**：`feat/dcpa-flat-v3-3`
-- **关联提交**：`504998f`（代码实现与双栈测试）、`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）
+- **关联提交**：`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）、`504998f`（第一轮 P0 审计与双栈加固）、`c6dd924` / `a73b46f`（第二、三轮交叉审计补漏）、`03b9bb6` / `679aff0`（免费 T4 预演：Colab Cell 4/5 路径与日志修补、WS-3 插件零漂移单测同批对齐消除 MKL 1-ULP 差）、`9cf1636`（第四轮 6 项纯 Python 排雷）、`815fc07`（第五轮显存悬崖与双栈快照修复）及本轮第六轮封版收口提交
 - **背景**：在正式租用 Colab RTX Pro 6000 / A100 启动 `killgate_5k` 与 `206M` 长程预训练前，对 DCPA-Flat v3.3 Python 训练栈与 Rust `no_std` 推理栈做了一次端到端独立审计与二次复核，集中清除会导致表征坍缩、错位绑定、死参数、显存/算力空转以及门控对比失真的 P0/P1 隐患。
 - **原则**：所有涉及前向语义的改动均同步落地至 Rust `no_std` 引擎（保持 `0 allocs/byte`、`BrainSnapshotV3` 字节布局零膨胀、Gate 6 双栈对齐 `max_abs_err <= 1.5e-6`），并严格执行 5 条实现级护栏防止修旧 Bug 引入新 Bug。
 
@@ -185,3 +185,22 @@
    - 传入 `--val-bin` 时从真实 `sql_struct`（`lang_id=4`）采样喂给 Gate E，增判 `target_bpc_after < target_bpc_before` 防死插件假通过；正式 5k `gate_verdicts` 与规格书/Colab 面板红线（`steady_kb_s >= 360`, `ovf < 0.001`, `ret64 >= 0.05`, `expert_cv <= 0.15`, `unc_nll_corr >= 0.40`）1-to-1 对齐。
 5. **补齐 Rust `BrainSnapshotV3` 的 `FlatEligState` 快照字段（P1-1）** — [state.rs](../../dcpa-core-rs/src/flat/state.rs)、[engine.rs](../../dcpa-core-rs/src/flat/engine.rs)、[mod.rs](../../dcpa-core-rs/src/flat/mod.rs)
    - 在 `BrainSnapshotV3`、`capture_snapshot` 与 `restore_snapshot` 中纳入 `elig: FlatEligState`（调用预分配 `copy_from`，严格 `0 allocs/byte`，不改 `.safetensors` 权重格式），杜绝分支回滚后海马体资格迹跨分支错绑。
+
+---
+
+## 八、2026-11-29 封版上卡前最终 5 项收口（Gate E 显存/BF16、预热网格、诚实 BPC、全红线与 Worker 防泄漏）
+
+在切付费 GPU 跑 5k 生死门前，完成最后一轮纯数学/显存/双栈收口并封版（以下 5 项全部完成定向实测与 Gate 6 复验）：
+
+1. **修复 Gate E / `train_plugin.py` 因 `model.eval()` 静默绕过双 Carrier 检查点 + 漏接 BF16 Autocast（P0-1）** — [graph_carrier.py](../../dcpa-train-py/dcpa/modules/graph_carrier.py)、[train_plugin.py](../../dcpa-train-py/dcpa/train_plugin.py)
+   - 将 `ContractiveGraphCarrier.forward_scan` 的检查点条件由 `use_checkpoint and self.training and is_grad_enabled()` 对齐为 `use_checkpoint and is_grad_enabled()`（`step_single` 前向无 `self.training` 依赖），彻底修复 `model.eval()` 下 G1/G2 共 1,280 步全驻留导致的 L4 24GB 终局步 OOM（实测 eval+plugin 保存激活由 `163.63 MB -> 16.30 MB`，**降低 90.0%**）。
+   - `train_plugin.py` 全程接入 `amp_autocast`（命中 SM80+ BF16 `F.grouped_mm`），将 `base_anchor_logits` 卸载至 CPU 省 `512 MiB` 显存，并在训练后死区校准时对 `use_bf16=True` 叠加纯 FP32 锚点特征取 `max(a_max_bf16, a_max_fp32) + 0.01`，同时锁死 Python BF16 与 Rust FP32 双端 `0.0` 漂移。
+2. **接通 5k 感官预热 `warmup_grid` 与诚实加权验证 BPC（P0-2）** — [run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)、[train_flat.py](../../train/train_flat.py)
+   - 5k 模式感官预热按 `dcpa_flat_48m_killgate.yaml` 使用 `warmup_grid: {P: 64, T: 2048, S: 512}`（保持同为 `128 KB/step` 预算且提供 `1.60x` 片段密度裕度，消除首步 ~69% 溢出），并让 Run A 的 `warmup_factory` 同步消费同一预热流（`warmup_lanes_per_micro=16/32` 保持微批字节一致）。
+   - `_eval_flat_bpc` 与 `train_flat.py:evaluate_val_bpc` 改为按 `loss_weight` 精确加权，且对任何落入溢出垃圾桶槽的有效字节诚实按均匀回退 `ln(256)`（`8.0 BPC`）计罚，输出 `val_overflow_byte_ratio` 纳入 Gate A `< 0.001` 判据。
+3. **补全 Gate C 非锚点满载槽权重、Gate D 800B OOV 复写探针与尾窗 50 步稳态统计（P1-1）** — [model_flat.py](../../dcpa-train-py/dcpa/model_flat.py)、[run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)
+   - `model_flat.py` 在有效满载段（`(g1_occ > 0.20).sum(-1) >= min(K, max(6, K - 2))`）上零同步统计 `non_anchor_slot_weight` 规避前 1–3 段抽屉原理假阳性；`run_flat_killgate_5k.py` 新增真 `~800 B` 间隔的 `_eval_oov_800b_copy_acc` 探针，并用尾部 50 步 GPU 标量累计替代单步 `last_out` 统计 `overflow_byte_ratio` / `empty_write_rate` / `non_anchor_slot_weight`，与规格书 5 道门禁红线 1-to-1 对齐。
+4. **消除 `train_flat.py` `_BatchStreamPool` 跨阶段 Worker 泄漏与 32 进程膨胀（P1-2）** — [train_flat.py](../../train/train_flat.py)
+   - 切换 `(P, T)` 网格时主动调用旧迭代器 `_shutdown_workers()` 并清理缓存；对仅占 3%–7% 采样的 `cap_*` 与 `sft` 辅助流固定 `num_workers=0, pin_memory=False`，常驻进程由最多 `32` 压回 `4`、`pin_memory` 线程由 `8` 压回 `1`，训练收尾调用 `stream_pool.close()`。
+5. **双端收紧 `k_slots in [3, 12]` 与 Rust `car_h_star` 预清零（P1-3）** — [interfaces.py](../../dcpa-train-py/dcpa/interfaces.py)、[config.rs](../../dcpa-core-rs/src/flat/config.rs)、[engine.rs](../../dcpa-core-rs/src/flat/engine.rs)、[mod.rs](../../dcpa-core-rs/src/flat/mod.rs)
+   - 依据 G2 锁定 `Slot-0` 需至少 `1 锚点 + 2 自由可合并槽` 的数学充要下界，Python 与 Rust 校验同步收紧为 `3 <= k_slots <= 12`，并在 `engine.rs` 预清零 `scratch.car_h_star`（不改 `48M/206M` 权重或 `BrainSnapshotV3` 布局）。

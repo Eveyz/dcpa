@@ -193,8 +193,8 @@ class DCPAFlatConfig:
     def __post_init__(self) -> None:
         if self.vocab_size != 256:
             raise ValueError(f"vocab_size must be 256 (raw UTF-8 bytes), got {self.vocab_size}")
-        if not (2 <= self.k_slots <= 12):
-            raise ValueError(f"k_slots must be in [2, 12], got {self.k_slots}")
+        if not (3 <= self.k_slots <= 12):
+            raise ValueError(f"k_slots must be in [3, 12] (1 pinnable anchor + >=2 mergeable slots), got {self.k_slots}")
         if self.d_s % 64 != 0 or self.d_concept % 64 != 0:
             raise ValueError(f"d_s ({self.d_s}) and d_concept ({self.d_concept}) must be multiples of 64")
         if self.d_concept % self.n_heads != 0 or (self.d_concept // self.n_heads) % 8 != 0:

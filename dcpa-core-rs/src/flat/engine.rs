@@ -2313,6 +2313,7 @@ fn step_carrier_single(
     let mut win_i = 0usize;
     let mut win_j = 1usize;
     let mut best_pair_logit = f32::NEG_INFINITY;
+    scratch.car_h_star.fill(0.0);
 
     for i in 0..k_slots {
         for j in 0..k_slots {

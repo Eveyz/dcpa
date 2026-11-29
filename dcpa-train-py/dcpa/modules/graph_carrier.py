@@ -791,7 +791,8 @@ class ContractiveGraphCarrier(nn.Module):
         total_ew_num = torch.zeros((), device=x_seq.device, dtype=torch.float32)
         total_ew_den = torch.zeros((), device=x_seq.device, dtype=torch.float32)
 
-        do_ckpt = bool(use_checkpoint and self.training and torch.is_grad_enabled())
+        # Allow activation checkpointing whenever gradients are enabled (including frozen-base eval plugin training)
+        do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
 
         for ci in range(n_chunks):
             s0 = ci * c_sz

@@ -594,8 +594,8 @@ impl DcpaFlatConfig {
         if self.vocab_size != 256 {
             return Err("vocab_size must be 256 (raw UTF-8 bytes)");
         }
-        if self.k_slots < 2 || self.k_slots > 12 {
-            return Err("k_slots must be in [2, 12]");
+        if self.k_slots < 3 || self.k_slots > 12 {
+            return Err("k_slots must be in [3, 12] (1 pinnable anchor + >=2 mergeable slots)");
         }
         if self.d_s == 0 || self.d_s % 64 != 0 || self.d_concept == 0 || self.d_concept % 64 != 0 {
             return Err("d_s and d_concept must be positive multiples of 64");

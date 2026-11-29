@@ -75,9 +75,12 @@ class RunMetrics:
     val_bpc_code: float
     overflow_ratio: float
     overflow_byte_ratio: float
+    val_overflow_byte_ratio: float
     empty_write_rate: float
+    non_anchor_slot_weight: float
     expert_cv: float
     unc_nll_corr: float
+    oov_800b_copy_acc: float
 
 
 def _make_synthetic_grid_batch(
@@ -87,6 +90,7 @@ def _make_synthetic_grid_batch(
     seed: int,
     device: torch.device,
     oov_identifier: Optional[bytes] = None,
+    oov_gap_bytes: int = 800,
 ) -> StaticGridBatch:
     """Deterministic structured synthetic `StaticGridBatch` for smoke testing & OOV/domain probes."""
     P, T = cfg.grid_lanes, cfg.grid_bytes
@@ -105,7 +109,11 @@ def _make_synthetic_grid_batch(
         base_doc = b"export function aggregate(items) { return items.reduce((a, b) => a + b, 0); }\n\n"
 
     if oov_identifier is not None:
-        base_doc = b"token=" + oov_identifier + b" | " + base_doc + b"repeat=" + oov_identifier + b"\n"
+        max_gap = max(32, T - 32 - 2 * len(oov_identifier))
+        gap_len = min(int(oov_gap_bytes), max_gap)
+        reps = (gap_len // max(len(base_doc), 1)) + 2
+        filler = (base_doc * reps)[:gap_len]
+        base_doc = b"token=" + oov_identifier + b"\n" + filler + b"\nrepeat=" + oov_identifier + b"\n"
 
     x = torch.zeros((P, T), dtype=torch.uint8)
     doc_id = torch.full((P, T), -1, dtype=torch.int32)
@@ -143,33 +151,59 @@ def _make_synthetic_grid_batch(
     ).to(device=device)
 
 
-def _eval_flat_bpc(model: DCPAModelFlat, batches: list[StaticGridBatch], *, use_bf16: bool = False) -> tuple[float, float]:
-    """Return `(mean_bpc, pearson_corr(u_n, seg_nll))` in eval threshold mode."""
+def _eval_flat_bpc(
+    model: DCPAModelFlat,
+    batches: list[StaticGridBatch],
+    *,
+    use_bf16: bool = False,
+) -> tuple[float, float, float]:
+    """Return `(weighted_honest_bpc, pearson_corr(u_n, seg_nll), val_overflow_byte_ratio)` in eval mode.
+
+    Matches `_eval_legacy_bpc` exact `loss_weight` byte weighting over 100% of valid bytes: any valid
+    byte dropped into the overflow trash slot is penalized at uniform `ln(256)` (8.0 BPC) so overflow
+    cannot artificially lower validation BPC.
+    """
     model.eval()
     dev = next(model.parameters()).device
-    total_ce = 0.0
+    ce_num = 0.0
+    ce_den = 0.0
+    ovf_bytes = 0.0
+    val_bytes = 0.0
     us_all: list[torch.Tensor] = []
     nlls_all: list[torch.Tensor] = []
+    ln256 = math.log(256.0)
     with torch.no_grad():
         for b in batches:
             with amp_autocast(dev, enabled=use_bf16):
                 out = model(b, stage="cortex", hip_enabled=False)
-            total_ce += float(out.loss_lang.item())
+            valid_byte = b.doc_id_byte >= 0
+            valid_non_ovf = valid_byte & (~out.bridge.byte_overflow)
+            valid_ovf = valid_byte & out.bridge.byte_overflow
+            lw = b.loss_weight.float()
+            w_non_ovf = lw * valid_non_ovf.float()
+            w_ovf = lw * valid_ovf.float()
+            ce_num += (
+                float((out.pmd.per_byte_ce.float() * w_non_ovf).sum().item())
+                + float(w_ovf.sum().item()) * ln256
+            )
+            ce_den += float((w_non_ovf + w_ovf).sum().item())
+            ovf_bytes += float(valid_ovf.float().sum().item())
+            val_bytes += float(valid_byte.float().sum().item())
             if out.pred is not None:
                 v = out.bridge.seg_valid
                 from dcpa.ops.static_grid import static_segment_mean, static_segment_scatter_add
 
-                valid_b = (b.doc_id_byte >= 0) & (~out.bridge.byte_overflow)
-                seg_lens_b = static_segment_scatter_add(valid_b.float(), out.bridge.byte_to_seg, model.cfg.grid_segs)
+                seg_lens_b = static_segment_scatter_add(valid_non_ovf.float(), out.bridge.byte_to_seg, model.cfg.grid_segs)
                 seg_nll = static_segment_mean(
-                    out.pmd.per_byte_ce.float() * valid_b.float(),
+                    out.pmd.per_byte_ce.float() * valid_non_ovf.float(),
                     out.bridge.byte_to_seg,
                     seg_lens_b,
                     model.cfg.grid_segs,
                 )
                 us_all.append(out.pred.u_n[v].float().cpu())
                 nlls_all.append(seg_nll[v].float().cpu())
-    bpc = (total_ce / max(len(batches), 1)) / math.log(2.0)
+    bpc = (ce_num / max(ce_den, 1.0)) / math.log(2.0)
+    val_ovf_ratio = ovf_bytes / max(val_bytes, 1.0)
     corr = 0.0
     if us_all:
         u_cat = torch.cat(us_all)
@@ -178,7 +212,73 @@ def _eval_flat_bpc(model: DCPAModelFlat, batches: list[StaticGridBatch], *, use_
             u_c = u_cat - u_cat.mean()
             n_c = n_cat - n_cat.mean()
             corr = float((u_c * n_c).sum() / (u_c.norm() * n_c.norm() + 1e-8))
-    return bpc, corr
+    return bpc, corr, val_ovf_ratio
+
+
+@torch.no_grad()
+def _eval_oov_800b_copy_acc(
+    model: DCPAModelFlat,
+    cfg: DCPAFlatConfig,
+    device: torch.device,
+    *,
+    use_bf16: bool = False,
+    gap_bytes: int = 800,
+) -> float:
+    """Gate D probe: teacher-forced exact byte copy accuracy of lane-unique OOV IDs across ~800 B."""
+    model.eval()
+    P, T = cfg.grid_lanes, cfg.grid_bytes
+    filler_unit = (
+        b"The analytical engine computes deterministic structured representations across nested clauses "
+        b"while preserving exact lexical identifiers for downstream verification and retrieval. "
+    )
+    x = torch.zeros((P, T), dtype=torch.uint8)
+    doc_id = torch.full((P, T), -1, dtype=torch.int32)
+    doc_start = torch.zeros((P, T), dtype=torch.bool)
+    doc_end = torch.zeros((P, T), dtype=torch.bool)
+    loss_w = torch.zeros((P, T), dtype=torch.float32)
+    doc_meta = torch.zeros((P * cfg.doc_meta_cap_per_lane, 3), dtype=torch.int32)
+    target_mask = torch.zeros((P, T), dtype=torch.bool)
+
+    cur_doc = 0
+    for p in range(P):
+        oov = f"ZxQ{p:02d}vK9mR{(p * 7 + 3) % 997:03d}pW".encode("ascii")
+        max_gap = max(32, T - 32 - 2 * len(oov))
+        g_len = min(int(gap_bytes), max_gap)
+        reps = (g_len // len(filler_unit)) + 2
+        filler = (filler_unit * reps)[:g_len]
+        prefix = b"token=" + oov + b"\n" + filler + b"\nrepeat="
+        doc = prefix + oov + b"\n"
+        L = len(doc)
+        if L > T or cur_doc >= doc_meta.shape[0]:
+            continue
+        x[p, :L] = torch.tensor(list(doc), dtype=torch.uint8)
+        doc_id[p, :L] = cur_doc
+        doc_start[p, 0] = True
+        doc_end[p, L - 1] = True
+        loss_w[p, :L] = 1.0
+        target_mask[p, len(prefix) : len(prefix) + len(oov)] = True
+        doc_meta[cur_doc, 0] = int(LANG_DOMAINS_V3["en"])
+        doc_meta[cur_doc, 1] = 0
+        doc_meta[cur_doc, 2] = 1
+        cur_doc += 1
+
+    batch = StaticGridBatch(
+        x_bytes=x,
+        doc_id_byte=doc_id,
+        doc_start_byte=doc_start,
+        doc_end_byte=doc_end,
+        loss_weight=loss_w,
+        doc_meta=doc_meta,
+    ).to(device=device)
+    t_mask = target_mask.to(device=device)
+    if not bool(t_mask.any().item()):
+        return 0.0
+
+    with amp_autocast(device, enabled=use_bf16):
+        out = model(batch, stage="cortex", hip_enabled=False)
+    pred = out.pmd.byte_logits.argmax(dim=-1)
+    hits = (pred == batch.x_bytes.long()) & (~out.bridge.byte_overflow)
+    return float(hits[t_mask].float().mean().item())
 
 
 def _pack_legacy_varlen_microbatches(
@@ -401,6 +501,12 @@ def _train_flat_branch(
 
     last_out = None
     expert_count_acc: Optional[torch.Tensor] = None
+    tail_window = min(50, max(1, int(steps)))
+    tail_start = max(steady_start, int(steps) - tail_window)
+    ovf_acc = torch.zeros((), device=device, dtype=torch.float32)
+    ew_acc = torch.zeros((), device=device, dtype=torch.float32)
+    nasw_acc = torch.zeros((), device=device, dtype=torch.float32)
+    tail_n = 0
     for s_idx, b in enumerate(batch_factory(steps)):
         if s_idx == steady_start:
             synchronize(device)
@@ -418,6 +524,15 @@ def _train_flat_branch(
         if s_idx >= steady_start:
             steady_bytes += n_b
         last_out = out
+        if s_idx >= tail_start:
+            mt = out.metrics_tensors
+            if "overflow_byte_ratio" in mt:
+                ovf_acc = ovf_acc + mt["overflow_byte_ratio"].detach().float()
+            if "empty_write_rate" in mt:
+                ew_acc = ew_acc + mt["empty_write_rate"].detach().float()
+            if "non_anchor_slot_weight" in mt:
+                nasw_acc = nasw_acc + mt["non_anchor_slot_weight"].detach().float()
+            tail_n += 1
         if out.expert_counts:
             stacked = torch.stack([c.detach().float() for c in out.expert_counts], dim=0)
             expert_count_acc = stacked if expert_count_acc is None else (expert_count_acc + stacked)
@@ -427,15 +542,24 @@ def _train_flat_branch(
     kb_s = (total_bytes / 1024.0) / max(t_end - t0, 1e-6)
     steady_kb_s = (steady_bytes / 1024.0) / max(t_end - t_steady, 1e-6) if steady_bytes > 0 else kb_s
 
-    val_bpc_ez, corr = _eval_flat_bpc(model, val_en_zh, use_bf16=use_bf16)
-    val_bpc_cd, _ = _eval_flat_bpc(model, val_code, use_bf16=use_bf16)
+    val_bpc_ez, corr, val_ovf_ez = _eval_flat_bpc(model, val_en_zh, use_bf16=use_bf16)
+    val_bpc_cd, _, val_ovf_cd = _eval_flat_bpc(model, val_code, use_bf16=use_bf16)
+    oov_copy_acc = _eval_oov_800b_copy_acc(model, cfg, device, use_bf16=use_bf16)
 
     m = last_out.materialize_metrics() if last_out is not None else {}
     cv = 0.0
     if expert_count_acc is not None:
         mean_c = expert_count_acc.mean(dim=-1, keepdim=True).clamp_min(1e-6)
         cv = float((expert_count_acc.std(dim=-1) / mean_c.squeeze(-1)).mean().item())
-    ovf = float(m.get("overflow_byte_ratio", 0.0))
+    if tail_n > 0:
+        ovf = float((ovf_acc / float(tail_n)).item())
+        ew_rate = float((ew_acc / float(tail_n)).item())
+        nasw = float((nasw_acc / float(tail_n)).item())
+    else:
+        ovf = float(m.get("overflow_byte_ratio", 0.0))
+        ew_rate = float(m.get("empty_write_rate", 0.0))
+        nasw = float(m.get("non_anchor_slot_weight", 0.0))
+    val_ovf = max(val_ovf_ez, val_ovf_cd)
 
     return model, RunMetrics(
         name=name,
@@ -447,9 +571,12 @@ def _train_flat_branch(
         val_bpc_code=val_bpc_cd,
         overflow_ratio=ovf,
         overflow_byte_ratio=ovf,
-        empty_write_rate=float(m.get("empty_write_rate", 0.0)),
+        val_overflow_byte_ratio=val_ovf,
+        empty_write_rate=ew_rate,
+        non_anchor_slot_weight=nasw,
         expert_cv=cv,
         unc_nll_corr=corr,
+        oov_800b_copy_acc=oov_copy_acc,
     )
 
 
@@ -466,6 +593,7 @@ def _train_legacy_branch(
     warmup_factory: Any = None,
     use_checkpoint: bool = False,
     lanes_per_micro: int = 8,
+    warmup_lanes_per_micro: Optional[int] = None,
 ) -> RunMetrics:
     """Run A: legacy `DCPAModel` baseline over matched varlen per-doc warmup + chunked BCG (zero pad/lang leak)."""
     torch.manual_seed(42)
@@ -476,12 +604,13 @@ def _train_legacy_branch(
     opt = _make_adamw(model.parameter_groups(), device)
     base_lrs = [float(pg["lr"]) for pg in opt.param_groups]
     num_styles = int(getattr(legacy_cfg, "num_style_domains", 5))
+    w_micro_lanes = int(lanes_per_micro if warmup_lanes_per_micro is None else warmup_lanes_per_micro)
 
     # Matched Stage-A sensory warmup on the identical seed_offset=0 stream for apples-to-apples budget vs Run B/C
     if warmup_steps > 0 and warmup_factory is not None:
         for b in warmup_factory(warmup_steps):
             micros = _pack_legacy_varlen_microbatches(
-                b, legacy_cfg.num_lang_domains, num_styles, lanes_per_micro=lanes_per_micro
+                b, legacy_cfg.num_lang_domains, num_styles, lanes_per_micro=w_micro_lanes
             )
             if not micros:
                 continue
@@ -568,9 +697,12 @@ def _train_legacy_branch(
         val_bpc_code=val_cd,
         overflow_ratio=0.0,
         overflow_byte_ratio=0.0,
+        val_overflow_byte_ratio=0.0,
         empty_write_rate=0.0,
+        non_anchor_slot_weight=0.0,
         expert_cv=0.0,
         unc_nll_corr=0.0,
+        oov_800b_copy_acc=0.0,
     )
 
 
@@ -596,6 +728,7 @@ def run_killgate(
         cfg_c = DCPAFlatConfig.flat_micro()
         cfg_b = DCPAFlatConfig.flat_micro()
         cfg_b.use_local_window_layers = False
+        warmup_cfg = cfg_c
         legacy_cfg = DCPAConfig.micro()
         eff_warmup = min(warmup_steps, 2)
         eff_steps = min(steps, 4)
@@ -605,11 +738,26 @@ def run_killgate(
         cfg_c = DCPAFlatConfig.flat_48m()
         cfg_b = DCPAFlatConfig.flat_48m()
         cfg_b.use_local_window_layers = False
+        # Match configs/v3/dcpa_flat_48m_killgate.yaml `warmup_grid: {P: 64, T: 2048, S: 512}`
+        # (identical 128 KB/step byte budget with 1.6x segment density headroom so step-0 avoids 69% overflow).
+        warmup_cfg = DCPAFlatConfig(
+            **{**cfg_c.to_dict(), "grid_lanes": 64, "grid_bytes": 2048, "grid_segs": 512}
+        )
         legacy_cfg = DCPAConfig.proto_48m()
         eff_warmup = int(warmup_steps)
         eff_steps = int(steps)
         eff_plugin = int(plugin_steps)
         stress_steps = 512
+
+    def _warmup_stream(n_steps: int, seed_offset: int = 0) -> Any:
+        return _make_batch_stream(
+            warmup_cfg,
+            bin_path=bin_path,
+            idx_path=idx_path,
+            total_batches=n_steps,
+            seed=42 + seed_offset,
+            device=device,
+        )
 
     def _train_stream(n_steps: int, seed_offset: int = 0) -> Any:
         return _make_batch_stream(
@@ -654,18 +802,18 @@ def run_killgate(
             _make_synthetic_grid_batch(cfg_c, lang_id=LANG_DOMAINS_V3["javascript"], seed=704, device=device),
         ]
 
-    # Step 0..warmup: Shared sensory warmup snapshot
+    # Step 0..warmup: Shared sensory warmup snapshot on `warmup_grid` (`[64, 2048, 512]` in 5k)
     torch.manual_seed(42)
-    warmup_model = DCPAModelFlat(cfg_c).to(device=device)
+    warmup_model = DCPAModelFlat(warmup_cfg).to(device=device)
     warmup_model.set_stage_mode("sensory")
     warmup_model.train()
     w_opt = _make_adamw(warmup_model.parameter_groups(), device)
-    for b in _train_stream(eff_warmup, seed_offset=0):
+    for b in _warmup_stream(eff_warmup, seed_offset=0):
         w_opt.zero_grad(set_to_none=True)
         with amp_autocast(device, enabled=use_bf16):
             w_out = warmup_model(b, stage="sensory", hip_enabled=False)
         w_out.loss_total.backward()
-        torch.nn.utils.clip_grad_norm_(warmup_model.parameters(), cfg_c.grad_clip_norm)
+        torch.nn.utils.clip_grad_norm_(warmup_model.parameters(), warmup_cfg.grad_clip_norm)
         w_opt.step()
 
     sensory_state = {
@@ -676,9 +824,10 @@ def run_killgate(
     empty_cache(device)
 
     # Three-way homologous fork on identical deterministic post-warmup stream (seed_offset=1000)
-    warmup_stream = lambda n: _train_stream(n, seed_offset=0)
+    warmup_stream = lambda n: _warmup_stream(n, seed_offset=0)
     fork_stream = lambda n: _train_stream(n, seed_offset=1000)
     legacy_micro_lanes = cfg_c.grid_lanes if smoke else (8 if use_ckpt else 16)
+    legacy_warmup_micro_lanes = warmup_cfg.grid_lanes if smoke else (16 if use_ckpt else 32)
     run_a = _train_legacy_branch(
         legacy_cfg,
         fork_stream,
@@ -691,6 +840,7 @@ def run_killgate(
         warmup_factory=warmup_stream,
         use_checkpoint=use_ckpt,
         lanes_per_micro=legacy_micro_lanes,
+        warmup_lanes_per_micro=legacy_warmup_micro_lanes,
     )
     model_b, run_b = _train_flat_branch(
         "Run_B_Flat_Pure_K8",
@@ -757,6 +907,7 @@ def run_killgate(
         anchor_batches=val_en_zh,
         steps=eff_plugin,
         experts_per_layer=1,
+        use_bf16=use_bf16,
     )
 
     cmp_dict = {
@@ -768,18 +919,25 @@ def run_killgate(
     # Align production 5k verdicts 1-to-1 with docs/DCPA_FLAT_V3_3_SPEC.md & Colab Cell 5 scorecard
     gate_verdicts = {
         "gate_a_throughput_overflow": bool(
-            (run_c.overflow_byte_ratio < 0.5)
+            (run_c.overflow_byte_ratio < 0.5 and run_c.val_overflow_byte_ratio < 0.5)
             if smoke
-            else (run_c.steady_kb_s >= 360.0 and run_c.overflow_byte_ratio < 0.001)
+            else (
+                run_c.steady_kb_s >= 360.0
+                and run_c.overflow_byte_ratio < 0.001
+                and run_c.val_overflow_byte_ratio < 0.001
+            )
         ),
         "gate_b_stability": bool(gate_b["passed"]),
         "gate_c_slots_balance": bool(
-            run_c.empty_write_rate >= 0.85 and run_c.expert_cv <= (1.5 if smoke else 0.15)
+            run_c.empty_write_rate >= 0.85
+            and run_c.expert_cv <= (1.5 if smoke else 0.15)
+            and (True if smoke else (run_c.non_anchor_slot_weight <= 0.30))
         ),
         "gate_d_bpc_and_unc": bool(
             cmp_dict["run_c_vs_a_en_zh_bpc_delta"] >= 0.20
             and cmp_dict["run_c_vs_a_code_bpc_delta"] >= 0.15
             and run_c.unc_nll_corr >= 0.40
+            and run_c.oov_800b_copy_acc >= 0.85
         ),
         "gate_e_zero_drift_and_gain": bool(
             plugin_report.passed_zero_drift

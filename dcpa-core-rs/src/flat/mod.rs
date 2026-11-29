@@ -43,6 +43,14 @@ mod tests {
         bad3.edge_decay = 1.05;
         assert!(bad3.validate().is_err());
 
+        let mut bad4 = cfg.clone();
+        bad4.k_slots = 2;
+        assert!(bad4.validate().is_err());
+
+        let mut ok_k3 = cfg.clone();
+        ok_k3.k_slots = 3;
+        assert!(ok_k3.validate().is_ok());
+
         let cfg206 = DcpaFlatConfig::flat_206m();
         assert!(cfg206.validate().is_ok());
         assert_eq!(cfg206.d_head(), 64);

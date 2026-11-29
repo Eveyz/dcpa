@@ -653,6 +653,18 @@ class DCPAModelFlat(nn.Module):
                 if g1_scan.empty_write_rate is not None
                 else zero
             )
+            # Gate C: mean max-slot readout attention strictly over valid full-load segments
+            # (`active_slots >= min(K, max(6, K - 2))`) to avoid early 1..3-slot pigeonhole bias.
+            min_full_slots = min(cfg.k_slots, max(6, cfg.k_slots - 2))
+            active_slot_cnt = (g1_scan.occ_seq.detach().float() > float(cfg.full_gate_center)).sum(dim=-1)
+            full_load_mask = (bridge.seg_valid & (active_slot_cnt >= min_full_slots)).float()
+            max_slot_attn = aux_post["max_slot_attn"].detach().float()
+            full_load_denom = full_load_mask.sum()
+            non_anchor_slot_weight = torch.where(
+                full_load_denom > 0.0,
+                (max_slot_attn * full_load_mask).sum() / full_load_denom.clamp_min(1.0),
+                (max_slot_attn * seg_v_f).sum() / seg_v_denom,
+            )
             metrics = {
                 "loss_total": loss_total,
                 "loss_lang": loss_lang,
@@ -670,6 +682,7 @@ class DCPAModelFlat(nn.Module):
                 "tau_think": pred_out.tau_think.float(),
                 "refine_rate": (pred_out.refine_mask.float() * seg_v_f).sum() / seg_v_denom,
                 "empty_write_rate": empty_write_rate,
+                "non_anchor_slot_weight": non_anchor_slot_weight,
                 "mean_ach": mean_ach,
                 "mean_beta": mean_beta,
             }

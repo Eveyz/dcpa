@@ -193,6 +193,7 @@ class _BatchStreamPool:
         self.smoke = bool(smoke)
         self._rng = random.Random(self.seed + 1337 + self.resume_salt)
         self._iter_cache: dict[tuple[str, int, int], Iterator[StaticGridBatch]] = {}
+        self._active_grid: Optional[tuple[int, int]] = None
 
         self.cap_pairs: list[tuple[Path, Path]] = []
         if cap_data_dir and cap_data_dir.is_dir():
@@ -215,6 +216,24 @@ class _BatchStreamPool:
             if bp.is_file() and ip.is_file() and bp.stat().st_size > 0 and ip.stat().st_size >= 16:
                 self.sft_pair = (bp, ip)
 
+    def _evict_grid_cache(self, keep_grid: Optional[tuple[int, int]] = None) -> None:
+        """Shut down persistent DataLoader workers for stale `(P, T)` grids (prevents 32-worker / RAM leaks)."""
+        for k in list(self._iter_cache.keys()):
+            if keep_grid is not None and (k[1], k[2]) == keep_grid:
+                continue
+            it = self._iter_cache.pop(k, None)
+            if it is not None:
+                shutdown_fn = getattr(it, "_shutdown_workers", None)
+                if callable(shutdown_fn):
+                    try:
+                        shutdown_fn()
+                    except Exception:
+                        pass
+
+    def close(self) -> None:
+        """Shut down all active DataLoader worker pools cleanly."""
+        self._evict_grid_cache(keep_grid=None)
+
     def _make_iter(
         self,
         bin_p: Path,
@@ -225,8 +244,12 @@ class _BatchStreamPool:
         salt: int,
         *,
         use_cuda_workers: bool = False,
+        is_aux: bool = False,
     ) -> Iterator[StaticGridBatch]:
-        nw = 0 if (self.smoke or not use_cuda_workers) else min(4, max(2, (os.cpu_count() or 2) // 2))
+        # Low-frequency capability/SFT auxiliary streams (3%-7% mix) read local NVMe memmap in <0.3ms;
+        # keep them in-process (`num_workers=0, pin_memory=False`) so peak workers stay <= 4 (not 32).
+        spawn_workers = bool(use_cuda_workers and not self.smoke and not is_aux)
+        nw = min(4, max(2, (os.cpu_count() or 2) // 2)) if spawn_workers else 0
         loader = build_static_grid_dataloader(
             bin_path=bin_p,
             idx_path=idx_p,
@@ -236,13 +259,16 @@ class _BatchStreamPool:
             domain_weights=dw,
             num_batches=None,
             num_workers=nw,
-            pin_memory=use_cuda_workers,
+            pin_memory=spawn_workers,
             seed=self.seed + salt + self.resume_salt,
         )
         return iter(loader)
 
     def next_batch(self, stage: StageWindow, step: int, device: torch.device, eff_cap_mix: Optional[float] = None) -> StaticGridBatch:
         P, T = stage.grid_lanes, stage.grid_bytes
+        if self._active_grid != (P, T):
+            self._evict_grid_cache(keep_grid=(P, T))
+            self._active_grid = (P, T)
         if self.smoke or self.data_dir is None or not (self.data_dir / "train.bin").is_file():
             sub_cfg = DCPAFlatConfig(**{**self.cfg.to_dict(), "grid_lanes": P, "grid_bytes": T, "grid_segs": stage.grid_segs})
             return _make_synthetic_grid_batch(sub_cfg, lang_id=(step % 6), seed=self.seed + step, device=device)
@@ -255,15 +281,21 @@ class _BatchStreamPool:
         if use_sft and self.sft_pair is not None:
             key = ("sft", P, T)
             if key not in self._iter_cache:
-                self._iter_cache[key] = self._make_iter(self.sft_pair[0], self.sft_pair[1], P, T, None, 501, use_cuda_workers=use_cuda_w)
+                self._iter_cache[key] = self._make_iter(
+                    self.sft_pair[0], self.sft_pair[1], P, T, None, 501, use_cuda_workers=use_cuda_w, is_aux=True
+                )
             batch = next(self._iter_cache[key])
+            return batch.to(device=device)
         elif use_cap:
             c_idx = self._rng.randrange(len(self.cap_pairs))
             bp, ip = self.cap_pairs[c_idx]
             key = (f"cap_{c_idx}", P, T)
             if key not in self._iter_cache:
-                self._iter_cache[key] = self._make_iter(bp, ip, P, T, None, 100 + c_idx, use_cuda_workers=use_cuda_w)
+                self._iter_cache[key] = self._make_iter(
+                    bp, ip, P, T, None, 100 + c_idx, use_cuda_workers=use_cuda_w, is_aux=True
+                )
             batch = next(self._iter_cache[key])
+            return batch.to(device=device)
         else:
             key = ("base", P, T)
             if key not in self._iter_cache:
@@ -275,9 +307,10 @@ class _BatchStreamPool:
                     self.domain_weights,
                     1,
                     use_cuda_workers=use_cuda_w,
+                    is_aux=False,
                 )
             batch = next(self._iter_cache[key])
-        return batch.to(device=device, non_blocking=use_cuda_w)
+            return batch.to(device=device, non_blocking=use_cuda_w)
 
     def eval_batches(self, P: int, T: int, S: int, device: torch.device, n_batches: int = 4) -> list[StaticGridBatch]:
         if self.smoke or self.data_dir is None or not (self.data_dir / "val.bin").is_file():
@@ -307,16 +340,28 @@ def evaluate_val_bpc(
     old_segs = model.cfg.grid_segs
     model.cfg.grid_segs = stage.grid_segs
     model.eval()
-    total_ce = 0.0
+    ce_num = 0.0
+    ce_den = 0.0
+    ln256 = math.log(256.0)
     try:
         for b in batches:
             with amp_autocast(device, enabled=use_bf16):
                 out = model(b, stage=stage.mode, hip_enabled=stage.hip_enabled)
-            total_ce += float(out.loss_lang.item())
+            valid_byte = b.doc_id_byte >= 0
+            valid_non_ovf = valid_byte & (~out.bridge.byte_overflow)
+            valid_ovf = valid_byte & out.bridge.byte_overflow
+            lw = b.loss_weight.float()
+            w_non_ovf = lw * valid_non_ovf.float()
+            w_ovf = lw * valid_ovf.float()
+            ce_num += (
+                float((out.pmd.per_byte_ce.float() * w_non_ovf).sum().item())
+                + float(w_ovf.sum().item()) * ln256
+            )
+            ce_den += float((w_non_ovf + w_ovf).sum().item())
     finally:
         model.cfg.grid_segs = old_segs
         model.train(was_training)
-    return (total_ce / max(len(batches), 1)) / math.log(2.0)
+    return (ce_num / max(ce_den, 1.0)) / math.log(2.0)
 
 
 def main() -> None:
@@ -666,6 +711,9 @@ def main() -> None:
                 if drive_logs_dir is not None:
                     sync_file_to_drive(metrics_jsonl, drive_logs_dir, dest_name="metrics_flat.jsonl")
                 log_tee.sync_to_drive(force=is_final)
+
+        # Shut down persistent DataLoader workers cleanly before final export
+        stream_pool.close()
 
         # Auto-export Rust-ready Flat v3.3 weights on completion (unwrap any torch.compile wrappers first)
         model.disable_compiled_submodules()

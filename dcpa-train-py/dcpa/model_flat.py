@@ -183,7 +183,8 @@ class DCPAModelFlat(nn.Module):
         return self.cortical.unmount_expert_pack(pack_id)
 
     def freeze_base_for_plugin_training(self) -> None:
-        """Freeze 100% of base model weights (for domain or personal-sleep plugin training)."""
+        """Freeze 100% of base model weights and release any residual `.grad` buffers."""
+        self.zero_grad(set_to_none=True)
         for p in self.parameters():
             p.requires_grad_(False)
         self.hippocampus.dg.freeze_whiten(True)

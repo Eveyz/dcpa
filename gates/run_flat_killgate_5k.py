@@ -324,11 +324,14 @@ def _pack_legacy_varlen_microbatches(
     num_lang_domains: int,
     num_style_domains: int = 5,
     lanes_per_micro: int = 8,
+    target_device: Optional[torch.device] = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]]:
     """Convert `StaticGridBatch [P, T]` into micro-batched `DCPAModel` native `B=1` packed varlen tuples.
 
     Guarantees 100% per-document reset (`doc_cu_seqlens`), exact per-document `lang_ids`/`style_ids`,
     zero lane-tail `0x00` padding leakage into `loss_lang`/`loss_halt`/`loss_rate`, and bounded VRAM on L4 24GB.
+    When `b` stays on CPU and `target_device` is CUDA, all dynamic-shape slicing & `torch.nonzero`
+    execute on CPU (0 GPU syncs) before a single async H2D transfer per compact microbatch.
     """
     P, _ = b.x_bytes.shape
     step_p = max(1, min(P, int(lanes_per_micro)))
@@ -357,7 +360,16 @@ def _pack_legacy_varlen_microbatches(
         doc_ids = did_v[start_idx].clamp(0, max_meta).to(torch.long)
         langs = b.doc_meta[doc_ids, 0].to(torch.long).clamp(0, max(num_lang_domains - 1, 0))
         styles = b.doc_meta[doc_ids, 1].to(torch.long).clamp(0, max(num_style_domains - 1, 0))
-        micros.append((raw_1d.unsqueeze(0), cu, langs, styles, lw_1d.unsqueeze(0), T_tot))
+        raw_out = raw_1d.unsqueeze(0)
+        lw_out = lw_1d.unsqueeze(0)
+        if target_device is not None and raw_out.device != target_device:
+            nb = target_device.type == "cuda"
+            raw_out = raw_out.to(device=target_device, non_blocking=nb)
+            cu = cu.to(device=target_device, non_blocking=nb)
+            langs = langs.to(device=target_device, non_blocking=nb)
+            styles = styles.to(device=target_device, non_blocking=nb)
+            lw_out = lw_out.to(device=target_device, non_blocking=nb)
+        micros.append((raw_out, cu, langs, styles, lw_out, T_tot))
     return micros
 
 
@@ -457,10 +469,12 @@ def _make_batch_stream(
     seed: int,
     device: torch.device,
     domain_weights: Optional[dict[int, float]] = None,
+    to_device: bool = True,
 ) -> Any:
     """Create a streaming batch iterator (zero multi-GB VRAM pre-allocation on real shards)."""
     if bin_path and idx_path:
         use_cuda = device.type == "cuda"
+        use_pin = bool(use_cuda and to_device)
         loader = build_static_grid_dataloader(
             bin_path=bin_path,
             idx_path=idx_path,
@@ -470,14 +484,15 @@ def _make_batch_stream(
             domain_weights=domain_weights,
             num_batches=total_batches,
             num_workers=2 if use_cuda else 0,
-            pin_memory=use_cuda,
+            pin_memory=use_pin,
             seed=seed,
         )
         for b in loader:
-            yield b.to(device=device, non_blocking=use_cuda)
+            yield b.to(device=device, non_blocking=use_pin) if to_device else b
     else:
+        synth_dev = device if to_device else torch.device("cpu")
         synth = [
-            _make_synthetic_grid_batch(cfg, lang_id=lid, seed=seed + i, device=device)
+            _make_synthetic_grid_batch(cfg, lang_id=lid, seed=seed + i, device=synth_dev)
             for i, lid in enumerate((0, 1, 3, 5, 0, 1, 2, 4))
         ]
         for idx in range(total_batches):
@@ -580,6 +595,13 @@ def _train_flat_branch(
     kb_s = (total_bytes / 1024.0) / max(t_end - t0, 1e-6)
     steady_kb_s = (steady_bytes / 1024.0) / max(t_end - t_steady, 1e-6) if steady_bytes > 0 else kb_s
 
+    # Unwrap compiled training subgraphs and free optimizer state BEFORE 9-batch eval to avoid
+    # 16 wasted eval-mode Inductor recompiles (~90-150s) and reclaim ~384 MiB optimizer VRAM.
+    if compile_chunks and device.type == "cuda":
+        model.disable_compiled_submodules()
+    del opt
+    empty_cache(device)
+
     val_bpc_ez, corr, val_ovf_ez = _eval_flat_bpc(model, val_en_zh, use_bf16=use_bf16)
     val_bpc_cd, _, val_ovf_cd = _eval_flat_bpc(model, val_code, use_bf16=use_bf16)
     oov_copy_acc = _eval_oov_800b_copy_acc(model, cfg, device, use_bf16=use_bf16)
@@ -648,7 +670,11 @@ def _train_legacy_branch(
     if warmup_steps > 0 and warmup_factory is not None:
         for b in warmup_factory(warmup_steps):
             micros = _pack_legacy_varlen_microbatches(
-                b, legacy_cfg.num_lang_domains, num_styles, lanes_per_micro=w_micro_lanes
+                b,
+                legacy_cfg.num_lang_domains,
+                num_styles,
+                lanes_per_micro=w_micro_lanes,
+                target_device=device,
             )
             if not micros:
                 continue
@@ -685,7 +711,11 @@ def _train_legacy_branch(
             t_steady = time.perf_counter()
         _apply_micro_warmup(opt, base_lrs, s_idx, lr_warmup)
         micros = _pack_legacy_varlen_microbatches(
-            b, legacy_cfg.num_lang_domains, num_styles, lanes_per_micro=lanes_per_micro
+            b,
+            legacy_cfg.num_lang_domains,
+            num_styles,
+            lanes_per_micro=lanes_per_micro,
+            target_device=device,
         )
         if not micros:
             continue
@@ -787,7 +817,7 @@ def run_killgate(
         eff_plugin = int(plugin_steps)
         stress_steps = 512
 
-    def _warmup_stream(n_steps: int, seed_offset: int = 0) -> Any:
+    def _warmup_stream(n_steps: int, seed_offset: int = 0, *, to_device: bool = True) -> Any:
         return _make_batch_stream(
             warmup_cfg,
             bin_path=bin_path,
@@ -795,9 +825,10 @@ def run_killgate(
             total_batches=n_steps,
             seed=42 + seed_offset,
             device=device,
+            to_device=to_device,
         )
 
-    def _train_stream(n_steps: int, seed_offset: int = 0) -> Any:
+    def _train_stream(n_steps: int, seed_offset: int = 0, *, to_device: bool = True) -> Any:
         return _make_batch_stream(
             cfg_c,
             bin_path=bin_path,
@@ -805,6 +836,7 @@ def run_killgate(
             total_batches=n_steps,
             seed=42 + seed_offset,
             device=device,
+            to_device=to_device,
         )
 
     if val_bin_path and val_idx_path:
@@ -861,21 +893,23 @@ def run_killgate(
     del warmup_model, w_opt
     empty_cache(device)
 
-    # Three-way homologous fork on identical deterministic post-warmup stream (seed_offset=1000)
-    warmup_stream = lambda n: _warmup_stream(n, seed_offset=0)
-    fork_stream = lambda n: _train_stream(n, seed_offset=1000)
+    # Three-way homologous fork on identical deterministic post-warmup stream (seed_offset=1000).
+    # Keep Run A batches on CPU (`to_device=False`) so varlen slicing / `torch.nonzero` incurs 0 GPU syncs.
+    warmup_stream_legacy = lambda n: _warmup_stream(n, seed_offset=0, to_device=False)
+    fork_stream_legacy = lambda n: _train_stream(n, seed_offset=1000, to_device=False)
+    fork_stream = lambda n: _train_stream(n, seed_offset=1000, to_device=True)
     legacy_micro_lanes = cfg_c.grid_lanes if smoke else (8 if use_ckpt else 16)
     legacy_warmup_micro_lanes = warmup_cfg.grid_lanes if smoke else (16 if use_ckpt else 32)
     run_a = _train_legacy_branch(
         legacy_cfg,
-        fork_stream,
+        fork_stream_legacy,
         val_en_zh,
         val_code,
         steps=eff_steps,
         device=device,
         use_bf16=use_bf16,
         warmup_steps=eff_warmup,
-        warmup_factory=warmup_stream,
+        warmup_factory=warmup_stream_legacy,
         use_checkpoint=use_ckpt,
         lanes_per_micro=legacy_micro_lanes,
         warmup_lanes_per_micro=legacy_warmup_micro_lanes,

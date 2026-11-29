@@ -52,12 +52,13 @@ from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.rope import apply_concept_rope_2d
 
+_GROUPED_MM_OP: Any = getattr(F, "grouped_mm", getattr(torch, "_grouped_mm", None))
 _SM80_GROUPED_MM_CACHE: dict[int, bool] = {}
 
 
 def _device_supports_grouped_mm(device: torch.device, allow_cpu_bf16: bool = False) -> bool:
-    """Return True if `F.grouped_mm` BF16 grouped GEMM is supported (SM >= 80 CUDA)."""
-    if not hasattr(F, "grouped_mm"):
+    """Return True if `F.grouped_mm` / `torch._grouped_mm` BF16 grouped GEMM is supported (SM >= 80 CUDA)."""
+    if _GROUPED_MM_OP is None:
         return False
     if device.type == "cuda":
         idx = 0 if device.index is None else int(device.index)
@@ -68,10 +69,11 @@ def _device_supports_grouped_mm(device: torch.device, allow_cpu_bf16: bool = Fal
                 cached = bool(major >= 8)
             except Exception:
                 cached = False
-            _SM80_GROUPED_MM_CACHE[idx] = cached
+            if not torch.compiler.is_compiling():
+                _SM80_GROUPED_MM_CACHE[idx] = cached
         return cached
     if device.type == "cpu" and allow_cpu_bf16:
-        return True
+        return hasattr(F, "grouped_mm")
     return False
 
 
@@ -84,10 +86,11 @@ def _device_supports_grouped_mm(device: torch.device, allow_cpu_bf16: bool = Fal
 class SharedGraphKV:
     """Shared multi-head Graph KV projections computed ONCE per carrier (`G1` or `G2_prior`)."""
 
-    k_g: torch.Tensor            # [..., H, K, Dh]
-    v_g: torch.Tensor            # [..., H, K, Dh]
-    occ_log_prior: torch.Tensor  # [..., K] float32 bounded log(occ)
-    rel_bias: torch.Tensor       # [..., H, K] float32 directed edge relation bias
+    k_g: torch.Tensor                       # [..., H, K, Dh]
+    v_g: torch.Tensor                       # [..., H, K, Dh]
+    occ_log_prior: torch.Tensor             # [..., K] float32 bounded log(occ)
+    rel_bias: torch.Tensor                  # [..., H, K] float32 directed edge relation bias
+    k_g_unit: Optional[torch.Tensor] = None # [..., H, K, Dh] pre-normalized K_G for zero-copy IoR
 
     def gather_flat(self, flat_idx: torch.Tensor) -> SharedGraphKV:
         """Gather selected flat indices `[M_sel]` from leading `[P, S, ...]` dims."""
@@ -97,6 +100,7 @@ class SharedGraphKV:
             v_g=self.v_g.reshape(-1, H, K, Dh)[flat_idx],
             occ_log_prior=self.occ_log_prior.reshape(-1, K)[flat_idx],
             rel_bias=self.rel_bias.reshape(-1, H, K)[flat_idx],
+            k_g_unit=None if self.k_g_unit is None else self.k_g_unit.reshape(-1, H, K, Dh)[flat_idx],
         )
 
     def reshape_flat(self) -> SharedGraphKV:
@@ -106,6 +110,7 @@ class SharedGraphKV:
             v_g=self.v_g.reshape(-1, H, K, Dh),
             occ_log_prior=self.occ_log_prior.reshape(-1, K),
             rel_bias=self.rel_bias.reshape(-1, H, K),
+            k_g_unit=None if self.k_g_unit is None else self.k_g_unit.reshape(-1, H, K, Dh),
         )
 
 
@@ -356,11 +361,11 @@ class DecoupledPluggableMoE(nn.Module):
                 offs = torch.cumsum(counts_ext[:E], dim=0, dtype=torch.int32)
                 active_row = (e_sorted < E).unsqueeze(-1)
                 x_in_gmm = torch.where(active_row, x_sorted, torch.zeros_like(x_sorted))
-                gu_raw = F.grouped_mm(x_in_gmm, w_gu_t, offs=offs)
+                gu_raw = _GROUPED_MM_OP(x_in_gmm, w_gu_t, offs=offs)
                 gu_out = torch.where(active_row, gu_raw, torch.zeros_like(gu_raw))
                 g_r, u_r = gu_out.chunk(2, dim=-1)
-                act_r = (F.silu(g_r) * u_r).contiguous()
-                y_raw = F.grouped_mm(act_r, w_d_t, offs=offs)
+                act_r = torch.where(active_row, F.silu(g_r) * u_r, torch.zeros_like(g_r)).contiguous()
+                y_raw = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
                 y_sorted = torch.where(active_row, y_raw, torch.zeros_like(y_raw))
                 gate_sorted = torch.where(
                     active_row,
@@ -376,10 +381,10 @@ class DecoupledPluggableMoE(nn.Module):
                     0, e_sorted, torch.ones_like(e_sorted, dtype=torch.int32)
                 )
                 offs = torch.cumsum(cnt, dim=0, dtype=torch.int32)
-                gu_out = F.grouped_mm(x_sorted, w_gu_t, offs=offs)
+                gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
                 g_r, u_r = gu_out.chunk(2, dim=-1)
                 act_r = (F.silu(g_r) * u_r).contiguous()
-                y_sorted = F.grouped_mm(act_r, w_d_t, offs=offs)
+                y_sorted = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
                 gate_sorted = g_base.reshape(-1)[perm].unsqueeze(-1)
             y_routed = (
                 torch.zeros((N, D), device=dev, dtype=torch.float32)
@@ -479,11 +484,18 @@ class _GraphKVProjection(nn.Module):
         )
         k_g = self.w_gk(s_enr).view(*lead, K, H, Dh).transpose(-3, -2)  # [..., H, K, Dh]
         v_g = self.w_gv(s_enr).view(*lead, K, H, Dh).transpose(-3, -2)  # [..., H, K, Dh]
+        k_g_unit = F.normalize(k_g, dim=-1, eps=1e-6)                  # [..., H, K, Dh] shared across layers
         with fp32_island(slots.device):
             rel_bias = 2.0 * torch.tanh(
                 F.linear(edge_in, self.w_rel_bias.weight.float())
             ).transpose(-2, -1)  # [..., H, K]
-        return SharedGraphKV(k_g=k_g, v_g=v_g, occ_log_prior=occ_log_prior, rel_bias=rel_bias)
+        return SharedGraphKV(
+            k_g=k_g,
+            v_g=v_g,
+            occ_log_prior=occ_log_prior,
+            rel_bias=rel_bias,
+            k_g_unit=k_g_unit,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -679,18 +691,22 @@ class GraphCrossAttnCorticalLayer(nn.Module):
         self,
         x3_prev: Optional[torch.Tensor],
         k_g: torch.Tensor,
+        k_g_unit: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         if not self.use_ior or x3_prev is None:
             return None
         lead = x3_prev.shape[:-1]
         H, Dh = self.n_heads, self.d_head
+        k_hat = k_g_unit if k_g_unit is not None else F.normalize(k_g, dim=-1, eps=1e-6)
         with fp32_island(x3_prev.device):
             q_ior = F.linear(x3_prev.float(), self.w_ior_q.weight.float()).view(*lead, H, Dh)
             # Zero-state soft IoR: when x3_prev == 0 (doc start), q_norm == 0 -> penalty == 0!
             q_norm = torch.sqrt(q_ior.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
             q_hat = q_ior / q_norm
-            k_hat = F.normalize(k_g.float(), dim=-1, eps=1e-6)
-            sim_prev = (q_hat.unsqueeze(-2) * k_hat).sum(dim=-1)  # [..., H, K]
+        sim_prev = torch.matmul(
+            q_hat.to(k_hat.dtype).unsqueeze(-2), k_hat.transpose(-2, -1)
+        ).squeeze(-2).float()  # [..., H, K]
+        with fp32_island(x3_prev.device):
             strength = F.softplus(self.ior_strength.float())
             return -strength * F.relu(sim_prev)
 
@@ -715,24 +731,26 @@ class GraphCrossAttnCorticalLayer(nn.Module):
         q = self.w_q(x_n).view(*lead, H, Dh)
 
         scale = 1.0 / math.sqrt(float(Dh))
+        # Tensor Core matmul in `orig_dtype` (BF16 on CUDA, FP32 in Gate 6) avoids 320 MiB/layer FP32 copies
+        scores_raw = torch.matmul(q.unsqueeze(-2), graph_kv.k_g.transpose(-2, -1)).squeeze(-2)
         with fp32_island(dev):
             reg_bias = 2.0 * torch.tanh(
                 F.linear(seg_l_reg.float(), self.w_reg_bias.weight.float())
             ).view(*lead, H, K)
             scores = (
-                torch.einsum("...hd,...hkd->...hk", q.float(), graph_kv.k_g.float()) * scale
+                scores_raw.float() * scale
                 + graph_kv.occ_log_prior.unsqueeze(-2)
                 + graph_kv.rel_bias
                 + reg_bias
             )
-            ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g)
+            ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g, graph_kv.k_g_unit)
             if ior is not None:
                 scores = scores + ior
             attn = F.softmax(scores, dim=-1)  # [..., H, K]
-            ctx = torch.einsum("...hk,...hkd->...hd", attn, graph_kv.v_g.float()).reshape(*lead, D)
             max_slot_w = attn.mean(dim=-2).amax(dim=-1)  # [...] diagnostic
 
-        x_mid = x + self.w_o(ctx.to(orig_dtype))
+        ctx = torch.matmul(attn.to(orig_dtype).unsqueeze(-2), graph_kv.v_g).squeeze(-2).reshape(*lead, D)
+        x_mid = x + self.w_o(ctx)
         y_flat, counts = self.moe(x_mid.reshape(-1, D), sample_mask=sample_mask)
         return y_flat.view(*lead, D), counts, max_slot_w
 
@@ -771,14 +789,22 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
 
         self.moe = _make_moe(cfg)
 
-    def _compute_ior_penalty(self, x3_prev: torch.Tensor, k_g: torch.Tensor) -> torch.Tensor:
+    def _compute_ior_penalty(
+        self,
+        x3_prev: torch.Tensor,
+        k_g: torch.Tensor,
+        k_g_unit: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         lead = x3_prev.shape[:-1]
         H, Dh = self.n_heads, self.d_head
+        k_hat = k_g_unit if k_g_unit is not None else F.normalize(k_g, dim=-1, eps=1e-6)
         with fp32_island(x3_prev.device):
             q_ior = F.linear(x3_prev.float(), self.w_ior_q.weight.float()).view(*lead, H, Dh)
             q_hat = q_ior / torch.sqrt(q_ior.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
-            k_hat = F.normalize(k_g.float(), dim=-1, eps=1e-6)
-            sim_prev = (q_hat.unsqueeze(-2) * k_hat).sum(dim=-1)
+        sim_prev = torch.matmul(
+            q_hat.to(k_hat.dtype).unsqueeze(-2), k_hat.transpose(-2, -1)
+        ).squeeze(-2).float()
+        with fp32_island(x3_prev.device):
             return -F.softplus(self.ior_strength.float()) * F.relu(sim_prev)
 
     def forward(
@@ -847,8 +873,10 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
         ).unsqueeze(2)  # [P, Nc, 1, W, 2W]
 
         scale = 1.0 / math.sqrt(float(Dh))
-        # Keep window Q@K^T & Attn@V on native BF16 Tensor Cores; keep unified 265-col softmax strictly FP32
+        # Keep window & graph Q@K^T + Attn@V on native BF16 Tensor Cores; keep unified 265-col softmax strictly FP32
         scores_win_raw = torch.matmul(q_t, k_2w.transpose(-2, -1))  # [P, Nc, H, W, 2W]
+        scores_g_raw = torch.matmul(q_raw.unsqueeze(-2), graph_kv.k_g.transpose(-2, -1)).squeeze(-2)  # [P, S, H, K]
+        ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g, graph_kv.k_g_unit)  # [P, S, H, K]
         with fp32_island(dev):
             scores_win = scores_win_raw.float() * scale
             scores_win = torch.where(valid_win, scores_win, torch.full_like(scores_win, -1.0e9))
@@ -856,9 +884,8 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
             reg_bias = 2.0 * torch.tanh(
                 F.linear(seg_l_reg.float(), self.w_reg_bias.weight.float())
             ).view(P, S, H, K)
-            ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g)  # [P, S, H, K]
             scores_g_full = (
-                torch.einsum("pshd,pshkd->pshk", q_raw.float(), graph_kv.k_g.float()) * scale
+                scores_g_raw.float() * scale
                 + graph_kv.occ_log_prior.unsqueeze(2)
                 + graph_kv.rel_bias
                 + reg_bias
@@ -875,10 +902,10 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
             attn_win = all_attn[..., : 2 * W]
             attn_g = all_attn[..., 2 * W : 2 * W + K]
 
-            gv_t = graph_kv.v_g.float().view(P, n_chunks, W, H, K, Dh).permute(0, 1, 3, 2, 4, 5)
-            ctx_g = torch.einsum("pnhwk,pnhwkd->pnhwd", attn_g, gv_t)
+        gv_t = graph_kv.v_g.view(P, n_chunks, W, H, K, Dh).permute(0, 1, 3, 2, 4, 5)
+        ctx_g = torch.matmul(attn_g.to(orig_dtype).unsqueeze(-2), gv_t).squeeze(-2)  # [P, Nc, H, W, Dh]
         ctx_win = torch.matmul(attn_win.to(orig_dtype), v_2w)  # [P, Nc, H, W, Dh]
-        ctx = (ctx_win + ctx_g.to(orig_dtype)).permute(0, 1, 3, 2, 4).reshape(P, S, D)
+        ctx = (ctx_win + ctx_g).permute(0, 1, 3, 2, 4).reshape(P, S, D)
 
         x_mid = x + self.w_o(ctx)
         y_flat, counts = self.moe(x_mid.reshape(P * S, D), sample_mask=seg_valid.reshape(P * S))
@@ -929,7 +956,7 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
             scores_w = torch.where(valid_w, scores_w, torch.full_like(scores_w, -1.0e9))
 
             reg_bias = 2.0 * torch.tanh(F.linear(l_reg.float(), self.w_reg_bias.weight.float())).view(B, H, K)
-            ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g)
+            ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g, graph_kv.k_g_unit)
             scores_g = (
                 torch.einsum("bhd,bhkd->bhk", q_raw.squeeze(1).float(), graph_kv.k_g.float()) * scale
                 + graph_kv.occ_log_prior.unsqueeze(1)
@@ -1019,20 +1046,23 @@ class CorticalStackFlat(nn.Module):
         # Optional method-level `torch.compile` wrappers (preserves clean `state_dict` keys)
         self._compiled_pre_g1: Any = None
         self._compiled_post_g1: Any = None
-        self._compiled_pred_ref: Any = None
+        self._compiled_pred_early: Any = None
+        self._compiled_pred_late_ref: Any = None
 
     def enable_compiled_methods(self, **compile_kw: Any) -> None:
-        """Compile the three flat cortical entrypoints without altering `state_dict` keys."""
+        """Compile the four flat cortical entrypoints without altering `state_dict` keys."""
         if hasattr(torch, "compile"):
             self._compiled_pre_g1 = torch.compile(self._forward_pre_g1_impl, **compile_kw)
             self._compiled_post_g1 = torch.compile(self._forward_post_g1_impl, **compile_kw)
-            self._compiled_pred_ref = torch.compile(self._forward_predict_and_refine_impl, **compile_kw)
+            self._compiled_pred_early = torch.compile(self._forward_predict_early_impl, **compile_kw)
+            self._compiled_pred_late_ref = torch.compile(self._forward_predict_late_and_refine_impl, **compile_kw)
 
     def disable_compiled_methods(self) -> None:
         """Restore eager cortical methods (for CPU export, plugin hooks, or shape-changing eval)."""
         self._compiled_pre_g1 = None
         self._compiled_post_g1 = None
-        self._compiled_pred_ref = None
+        self._compiled_pred_early = None
+        self._compiled_pred_late_ref = None
 
     def build_graph_kv(
         self,
@@ -1177,45 +1207,29 @@ class CorticalStackFlat(nn.Module):
         return x3, c_kv_sem, aux
 
     # ------------------------------------------------------------------
-    # Stage 3B + 3C: L4–L6 + L7–L8 (layers 3–7) around G2_prior
+    # Stage 3B + 3C: L4–L5 (early) | L6 + L7–L8 (late & MoD refine) around G2_prior
+    # Split into two fine-grained checkpoint/compile blocks so backward recomputation
+    # never holds all 5 layers (2 window + 3 graph layers) live simultaneously on 24GB GPUs.
     # ------------------------------------------------------------------
 
-    def _forward_predict_and_refine_impl(
+    def _run_predict_layer_range(
         self,
-        x_seed: torch.Tensor,
+        x: torch.Tensor,
         x3_prev: torch.Tensor,
-        g2_slots: torch.Tensor,
-        g2_edges: torch.Tensor,
-        g2_occ: torch.Tensor,
+        kv_g2: SharedGraphKV,
         ring_kv: Optional[torch.Tensor],
         seg_doc_id: torch.Tensor,
         seg_start_depth: torch.Tensor,
         seg_end_depth: torch.Tensor,
         seg_l_reg: torch.Tensor,
         seg_valid: torch.Tensor,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
-        P, S, D = x_seed.shape
-        N_flat = P * S
-        dev = x_seed.device
-        valid_flat = seg_valid.reshape(N_flat)
-
-        kv_g2 = self.build_graph_kv(g2_slots, g2_edges, g2_occ, which="g2")
-        x = x_seed + self.w_reg_pred(seg_l_reg.to(x_seed.dtype))
-
+        start_idx: int,
+        end_idx: int,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        P, S, _ = x.shape
+        valid_flat = seg_valid.reshape(P * S)
         counts_list: list[torch.Tensor] = []
-        pred_start = self.cfg.n_pre_g1_layers + self.cfg.n_post_g1_layers
-        pred_end = pred_start + self.cfg.n_predict_full_layers
-
-        for idx in range(pred_start, pred_end):
+        for idx in range(start_idx, end_idx):
             layer = self.layers[idx]
             if isinstance(layer, UnifiedWindowGraphCorticalLayer):
                 if ring_kv is None:
@@ -1237,6 +1251,87 @@ class CorticalStackFlat(nn.Module):
             counts_list.append(c_l)
             if not torch.compiler.is_compiling():
                 self._last_expert_counts[idx] = c_l.detach()
+        return x, counts_list
+
+    def _forward_predict_early_impl(
+        self,
+        x_seed: torch.Tensor,
+        x3_prev: torch.Tensor,
+        g2_slots: torch.Tensor,
+        g2_edges: torch.Tensor,
+        g2_occ: torch.Tensor,
+        ring_kv: Optional[torch.Tensor],
+        seg_doc_id: torch.Tensor,
+        seg_start_depth: torch.Tensor,
+        seg_end_depth: torch.Tensor,
+        seg_l_reg: torch.Tensor,
+        seg_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        kv_g2 = self.build_graph_kv(g2_slots, g2_edges, g2_occ, which="g2")
+        x = x_seed + self.w_reg_pred(seg_l_reg.to(x_seed.dtype))
+        pred_start = self.cfg.n_pre_g1_layers + self.cfg.n_post_g1_layers
+        pred_split = pred_start + max(1, self.cfg.n_predict_full_layers - 1)
+        x_mid, counts_early = self._run_predict_layer_range(
+            x,
+            x3_prev,
+            kv_g2,
+            ring_kv,
+            seg_doc_id,
+            seg_start_depth,
+            seg_end_depth,
+            seg_l_reg,
+            seg_valid,
+            pred_start,
+            pred_split,
+        )
+        return x_mid, torch.stack(counts_early, dim=0)
+
+    def _forward_predict_late_and_refine_impl(
+        self,
+        x_mid: torch.Tensor,
+        x3_prev: torch.Tensor,
+        g2_slots: torch.Tensor,
+        g2_edges: torch.Tensor,
+        g2_occ: torch.Tensor,
+        ring_kv: Optional[torch.Tensor],
+        seg_doc_id: torch.Tensor,
+        seg_start_depth: torch.Tensor,
+        seg_end_depth: torch.Tensor,
+        seg_l_reg: torch.Tensor,
+        seg_valid: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        P, S, D = x_mid.shape
+        N_flat = P * S
+        dev = x_mid.device
+        valid_flat = seg_valid.reshape(N_flat)
+
+        kv_g2 = self.build_graph_kv(g2_slots, g2_edges, g2_occ, which="g2")
+        pred_start = self.cfg.n_pre_g1_layers + self.cfg.n_post_g1_layers
+        pred_end = pred_start + self.cfg.n_predict_full_layers
+        pred_split = pred_start + max(1, self.cfg.n_predict_full_layers - 1)
+
+        x, counts_list = self._run_predict_layer_range(
+            x_mid,
+            x3_prev,
+            kv_g2,
+            ring_kv,
+            seg_doc_id,
+            seg_start_depth,
+            seg_end_depth,
+            seg_l_reg,
+            seg_valid,
+            pred_split,
+            pred_end,
+        )
 
         z_hat_6 = self.norm_l6_out(x)  # [P, S, D]
 
@@ -1336,10 +1431,19 @@ class CorticalStackFlat(nn.Module):
         use_checkpoint: bool = False,
     ) -> CorticalPredOut:
         """L4–L6 full prediction (with unified 265-col softmax on L4/L6 if enabled) + R5 L7–L8 refine."""
-        fn = self._compiled_pred_ref if self._compiled_pred_ref is not None else self._forward_predict_and_refine_impl
+        fn_early = (
+            self._compiled_pred_early
+            if self._compiled_pred_early is not None
+            else self._forward_predict_early_impl
+        )
+        fn_late = (
+            self._compiled_pred_late_ref
+            if self._compiled_pred_late_ref is not None
+            else self._forward_predict_late_and_refine_impl
+        )
         if use_checkpoint and torch.is_grad_enabled():
-            z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_stacked, kth_valid, kth_val = torch_checkpoint(
-                fn,
+            x_mid, counts_early = torch_checkpoint(
+                fn_early,
                 x_seed,
                 x3_prev,
                 g2_prior.slots_seq,
@@ -1353,9 +1457,37 @@ class CorticalStackFlat(nn.Module):
                 seg_valid,
                 use_reentrant=False,
             )
+            z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_late, kth_valid, kth_val = torch_checkpoint(
+                fn_late,
+                x_mid,
+                x3_prev,
+                g2_prior.slots_seq,
+                g2_prior.edges_seq,
+                g2_prior.occ_seq,
+                ring_kv,
+                seg_doc_id,
+                seg_start_depth,
+                seg_end_depth,
+                seg_l_reg,
+                seg_valid,
+                use_reentrant=False,
+            )
         else:
-            z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_stacked, kth_valid, kth_val = fn(
+            x_mid, counts_early = fn_early(
                 x_seed,
+                x3_prev,
+                g2_prior.slots_seq,
+                g2_prior.edges_seq,
+                g2_prior.occ_seq,
+                ring_kv,
+                seg_doc_id,
+                seg_start_depth,
+                seg_end_depth,
+                seg_l_reg,
+                seg_valid,
+            )
+            z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_late, kth_valid, kth_val = fn_late(
+                x_mid,
                 x3_prev,
                 g2_prior.slots_seq,
                 g2_prior.edges_seq,
@@ -1380,7 +1512,7 @@ class CorticalStackFlat(nn.Module):
             refine_mask=refine_mask,
             refine_gate=refine_gate,
             tau_think=self.tau_think.detach().clone(),
-            expert_counts=list(counts_stacked.unbind(0)),
+            expert_counts=list(counts_early.unbind(0)) + list(counts_late.unbind(0)),
         )
 
     # ------------------------------------------------------------------

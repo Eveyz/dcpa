@@ -207,12 +207,13 @@ class TwoLayerSwiGLUExpert(nn.Module):
         return x + self.w_down2(h2)
 
 
+_GROUPED_MM_OP: Any = getattr(F, "grouped_mm", getattr(torch, "_grouped_mm", None))
 _CUDA_SM80_CACHE: dict[int, bool] = {}
 
 
 def _device_supports_grouped_mm(device: torch.device, allow_cpu_bf16: bool = False) -> bool:
-    """Return True if `F.grouped_mm` BF16 grouped GEMM is supported on `device` (SM >= 80 on CUDA)."""
-    if not hasattr(F, "grouped_mm"):
+    """Return True if `F.grouped_mm` / `torch._grouped_mm` BF16 grouped GEMM is supported on `device` (SM >= 80)."""
+    if _GROUPED_MM_OP is None:
         return False
     if device.type == "cuda":
         idx = 0 if device.index is None else int(device.index)
@@ -223,10 +224,11 @@ def _device_supports_grouped_mm(device: torch.device, allow_cpu_bf16: bool = Fal
                 cached = bool(major >= 8)
             except Exception:
                 cached = False
-            _CUDA_SM80_CACHE[idx] = cached
+            if not torch.compiler.is_compiling():
+                _CUDA_SM80_CACHE[idx] = cached
         return cached
     if device.type == "cpu" and allow_cpu_bf16:
-        return True
+        return hasattr(F, "grouped_mm")
     return False
 
 
@@ -364,9 +366,9 @@ class SparseMicroMoE(nn.Module):
         def _gmm(inp: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
             if active_row_mask is not None:
                 inp_m = torch.where(active_row_mask, inp, torch.zeros_like(inp))
-                out_raw = F.grouped_mm(inp_m, wt, offs=offs)
+                out_raw = _GROUPED_MM_OP(inp_m, wt, offs=offs)
                 return torch.where(active_row_mask, out_raw, torch.zeros_like(out_raw))
-            return F.grouped_mm(inp, wt, offs=offs)
+            return _GROUPED_MM_OP(inp, wt, offs=offs)
 
         gu1 = _gmm(x_sorted, w_gu1)
         g1, u1 = gu1.chunk(2, dim=-1)
@@ -835,7 +837,7 @@ class BCGPC(nn.Module):
         self._compiled_pre_ponder = torch.compile(self._pre_ponder_impl, **compile_kwargs)
         self._compiled_ponder_router = torch.compile(self._ponder_router_impl, **compile_kwargs)
         self._compiled_experts_bmm = torch.compile(self.moe._experts_4bmm_impl, **compile_kwargs)
-        if hasattr(F, "grouped_mm"):
+        if _GROUPED_MM_OP is not None:
             self._compiled_experts_grouped_mm = torch.compile(self.moe._experts_4grouped_mm_impl, **compile_kwargs)
         self._compiled_ponder_update = torch.compile(self._ponder_update_impl, **compile_kwargs)
         self._compiled_post_merge = torch.compile(self._post_ponder_merge_impl, **compile_kwargs)

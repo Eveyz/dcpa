@@ -24,7 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from dcpa.config import DCPAConfig
-from dcpa.modules.bcg_pc import _device_supports_grouped_mm
+from dcpa.modules.bcg_pc import _GROUPED_MM_OP, _device_supports_grouped_mm
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.rope import apply_concept_rope_2d
@@ -379,11 +379,11 @@ class SharedAndRoutedMoE(nn.Module):
                 offs = torch.cumsum(counts_ext[:E], dim=0, dtype=torch.int32)
                 active_row_mask = (e_sorted < E).unsqueeze(-1)
                 x_in_gmm = torch.where(active_row_mask, x_sorted, torch.zeros_like(x_sorted))
-                gu_raw = F.grouped_mm(x_in_gmm, w_gu_t, offs=offs)
+                gu_raw = _GROUPED_MM_OP(x_in_gmm, w_gu_t, offs=offs)
                 gu_out = torch.where(active_row_mask, gu_raw, torch.zeros_like(gu_raw))
                 g_r, u_r = gu_out.chunk(2, dim=-1)
-                act_r = (F.silu(g_r) * u_r).contiguous()
-                y_raw = F.grouped_mm(act_r, w_d_t, offs=offs)
+                act_r = torch.where(active_row_mask, F.silu(g_r) * u_r, torch.zeros_like(g_r)).contiguous()
+                y_raw = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
                 y_sorted = torch.where(active_row_mask, y_raw, torch.zeros_like(y_raw))
                 gate_sorted = torch.where(
                     active_row_mask,
@@ -399,10 +399,10 @@ class SharedAndRoutedMoE(nn.Module):
                     0, e_sorted, torch.ones_like(e_sorted, dtype=torch.int32)
                 )
                 offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
-                gu_out = F.grouped_mm(x_sorted, w_gu_t, offs=offs)
+                gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
                 g_r, u_r = gu_out.chunk(2, dim=-1)
                 act_r = (F.silu(g_r) * u_r).contiguous()
-                y_sorted = F.grouped_mm(act_r, w_d_t, offs=offs)
+                y_sorted = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
                 gate_sorted = gates_f32.reshape(-1)[perm].unsqueeze(-1)
             y_routed = (
                 torch.zeros((N, D), device=x.device, dtype=torch.float32)

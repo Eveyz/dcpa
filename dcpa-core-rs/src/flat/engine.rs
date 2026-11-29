@@ -478,8 +478,9 @@ impl DcpaFlatEngine {
 
         compute_l_reg_into(&self.weights, lang_id, style_id, &mut self.scratch.l_reg);
 
-        // 1. Build shared G2_prior KV ONCE (reset to G_init at s_idx == 0; otherwise current G2)
+        // 1. Build shared G2_prior KV ONCE (reset to G_init & clear ring at s_idx == 0; otherwise current G2)
         if s_idx == 0 {
+            self.rings.reset();
             self.scratch
                 .car_prior
                 .reset_from_carrier(cfg, &self.weights.carrier_g2);
@@ -897,7 +898,10 @@ impl DcpaFlatEngine {
 
         compute_l_reg_into(&self.weights, lang_id, style_id, &mut self.scratch.l_reg);
 
-        // 1. Push pure f_stem into stem ring (matches `CopyRing.push_ring` BEFORE L1)
+        // 1. Reset ring on new document start (`s_idx == 0`) & push pure f_stem (matches `CopyRing.push_ring`)
+        if reset_s {
+            self.rings.reset();
+        }
         self.rings.push_stem(&self.scratch.f_stem, s_idx, seg_end_depth);
 
         // 2. L1 (pre-G1): optional W=128 causal local window (`0 <= Δs < W`) over `f_stem` + MoE

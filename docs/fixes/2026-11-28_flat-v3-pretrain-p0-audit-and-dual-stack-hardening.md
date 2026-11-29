@@ -2,7 +2,7 @@
 
 - **日期**：2026-11-28
 - **分支**：`feat/dcpa-flat-v3-3`
-- **关联提交**：`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）、`504998f`（第一轮 P0 审计与双栈加固）、`c6dd924` / `a73b46f`（第二、三轮交叉审计补漏）、`03b9bb6` / `679aff0`（免费 T4 预演：Colab Cell 4/5 路径与日志修补、WS-3 插件零漂移单测同批对齐消除 MKL 1-ULP 差）、`9cf1636`（第四轮 6 项纯 Python 排雷）、`815fc07`（第五轮显存悬崖与双栈快照修复）、`50ee4bf`（第六轮封版收口 5 项）及 OOV 探针因果相位对齐与 Colab 裁决单补齐提交
+- **关联提交**：`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）、`504998f`（第一轮 P0 审计与双栈加固）、`c6dd924` / `a73b46f`（第二、三轮交叉审计补漏）、`03b9bb6` / `679aff0`（免费 T4 预演：Colab Cell 4/5 路径与日志修补、WS-3 插件零漂移单测同批对齐消除 MKL 1-ULP 差）、`9cf1636`（第四轮 6 项纯 Python 排雷）、`815fc07`（第五轮显存悬崖与双栈快照修复）、`50ee4bf`（第六轮封版收口 5 项）、`33a1c34`（OOV 800B 探针因果相位对齐与 Colab Cell 5 裁决单补齐）及本轮第七轮 `grouped_mm`/L4 重算拆块/Rust 环复位收口提交
 - **背景**：在正式租用 Colab RTX Pro 6000 / A100 启动 `killgate_5k` 与 `206M` 长程预训练前，对 DCPA-Flat v3.3 Python 训练栈与 Rust `no_std` 推理栈做了一次端到端独立审计与二次复核，集中清除会导致表征坍缩、错位绑定、死参数、显存/算力空转以及门控对比失真的 P0/P1 隐患。
 - **原则**：所有涉及前向语义的改动均同步落地至 Rust `no_std` 引擎（保持 `0 allocs/byte`、`BrainSnapshotV3` 字节布局零膨胀、Gate 6 双栈对齐 `max_abs_err <= 1.5e-6`），并严格执行 5 条实现级护栏防止修旧 Bug 引入新 Bug。
 
@@ -204,3 +204,18 @@
    - 切换 `(P, T)` 网格时主动调用旧迭代器 `_shutdown_workers()` 并清理缓存；对仅占 3%–7% 采样的 `cap_*` 与 `sft` 辅助流固定 `num_workers=0, pin_memory=False`，常驻进程由最多 `32` 压回 `4`、`pin_memory` 线程由 `8` 压回 `1`，训练收尾调用 `stream_pool.close()`。
 5. **双端收紧 `k_slots in [3, 12]` 与 Rust `car_h_star` 预清零（P1-3）** — [interfaces.py](../../dcpa-train-py/dcpa/interfaces.py)、[config.rs](../../dcpa-core-rs/src/flat/config.rs)、[engine.rs](../../dcpa-core-rs/src/flat/engine.rs)、[mod.rs](../../dcpa-core-rs/src/flat/mod.rs)
    - 依据 G2 锁定 `Slot-0` 需至少 `1 锚点 + 2 自由可合并槽` 的数学充要下界，Python 与 Rust 校验同步收紧为 `3 <= k_slots <= 12`，并在 `engine.rs` 预清零 `scratch.car_h_star`（不改 `48M/206M` 权重或 `BrainSnapshotV3` 布局）。
+
+---
+
+## 九、2026-11-29 PyTorch ≤ 2.9 `grouped_mm` 退化、L4 重算拆块与双栈/评测清零（4 项）
+
+针对 Colab PyTorch 2.8/2.9 CUDA 环境与 L4 24GB 精确生命周期复核，完成最后 4 项性能、显存与双栈边界闭环：
+
+1. **修复 PyTorch ≤ 2.9 缺少 `F.grouped_mm` 导致的 $8\times$/$12\times$ 稠密 BMM 退化（P0-1）** — [cortical_moe.py](../../dcpa-train-py/dcpa/modules/cortical_moe.py)、[bcg_pc.py](../../dcpa-train-py/dcpa/modules/bcg_pc.py)、[cortical.py](../../dcpa-train-py/dcpa/modules/cortical.py)
+   - 全栈统一解析 `_GROUPED_MM_OP = getattr(F, "grouped_mm", getattr(torch, "_grouped_mm", None))`（兼容 Colab PyTorch 2.8/2.9 `torch._grouped_mm` 与 PyTorch 2.10+ `F.grouped_mm`），将缓存写入包裹在 `not torch.compiler.is_compiling()` 下消除 Dynamo 副作用，并对掩码分支 `act_r` 补齐 `torch.where` 零掩码防尾行 `NaN * 0`；在 PyTorch 2.9.1 与 2.15.0 双环境实证有效行前反向对齐（`diff <= 0.0078`, 1 BF16 ULP）且单图零断裂。
+2. **预计算 `k_g_unit` + 图注意力原生 Tensor Core 矩阵乘 + `L4–L5 / L6–L8` 两段拆块（P0-2）** — [cortical_moe.py](../../dcpa-train-py/dcpa/modules/cortical_moe.py)
+   - 在 `SharedGraphKV` / `_GraphKVProjection` 一次性计算共享 `k_g_unit = F.normalize(k_g, dim=-1, eps=1e-6)`，并将 `GraphCrossAttnCorticalLayer` / `UnifiedWindowGraphCorticalLayer` 的图得分与聚合从 FP32 `einsum` 改为 `orig_dtype` 原生 `torch.matmul`（保留 FP32 Softmax），消除 `3.28 GiB` 重复 FP32 图拷贝；同时将 `forward_predict_and_refine` 拆为 `_forward_predict_early_impl`（L4–L5）与 `_forward_predict_late_and_refine_impl`（L6 + L7–L8）两段独立编译/Checkpoint 块（`tau_think` EMA 仍在 checkpoint 外单次更新），实测保存激活由 `208.62 MB -> 51.69 MB`（相对未去拷贝初版 `311.5 MB` 降幅 **83.4%**），`loss_diff = 0.00e+00, tau_diff = 0.00e+00`，Gate 6 跨栈对齐维持 `cos_sim = 1.0000000`。
+3. **修复 Rust `DcpaFlatEngine` 在 `s_idx == 0` 漏复位 `FlatRingState`（P1-1）** — [engine.rs](../../dcpa-core-rs/src/flat/engine.rs)
+   - 在 `predict_segment_prior`（`s_idx == 0`）与 `absorb_segment`（`reset_s` 且位于 `push_stem` 之前）同步调用 `self.rings.reset()`（原地 `fill` 清零，严格 `0 allocs/byte`），杜绝不调 `reset_session()` 连续切换文档时前序文档词干/语义环槽位跨文档串扰。
+4. **消除 16 次无用 eval Inductor 重编译、释放插件前残留梯度并清零 Run A 12.96 万次同步（P1-2）** — [run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)、[model_flat.py](../../dcpa-train-py/dcpa/model_flat.py)
+   - `_train_flat_branch` 在主训计时结束后、9-batch eval 之前立即 `disable_compiled_submodules()` + `del opt; empty_cache(device)`，省去 Run B/C 共 16 次无收益 eval 编译并回收 `~384 MiB` 优化器显存；`freeze_base_for_plugin_training()` 先调 `self.zero_grad(set_to_none=True)` 回收 `~196 MiB` 残留梯度；`_make_batch_stream` 新增 `to_device` 开关，Run A 在 CPU 上完成 `_pack_legacy_varlen_microbatches` 切片后再做单次异步 H2D，彻底清零 129,600 次 GPU 同步。

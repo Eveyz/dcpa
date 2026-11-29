@@ -222,14 +222,30 @@ def _eval_oov_800b_copy_acc(
     device: torch.device,
     *,
     use_bf16: bool = False,
-    gap_bytes: int = 800,
+    gap_bytes: int = 752,
 ) -> float:
-    """Gate D probe: teacher-forced exact byte copy accuracy of lane-unique OOV IDs across ~800 B."""
+    """Gate D probe: causally identifiable ~800B OOV identifier suffix copy accuracy in Python code context.
+
+    Splits each lane-unique OOV identifier into an anchored prefix `oov_head` (`zxqXX_`, 6B) and target
+    suffix `oov_tail` (`vk9mrYYYpw`, 10B) preceded by an identical 26-byte Python lead-in at both sites
+    with `byte_dist % 16 == 0` (~784-800B tail-to-tail). Evaluating strictly on the second `oov_tail`:
+      1. Causal identifiability: `oov_head` enters `x3_prev` before `oov_tail` is predicted;
+      2. SGSC phase sync: identical left lead-in + mod-16 alignment synchronizes LIF & RoPE phase;
+      3. Window headroom: ~784-800B keeps Δs comfortably inside CopyRing `W=128` even at spike_rate=0.16.
+    """
     model.eval()
     P, T = cfg.grid_lanes, cfg.grid_bytes
-    filler_unit = (
-        b"The analytical engine computes deterministic structured representations across nested clauses "
-        b"while preserving exact lexical identifiers for downstream verification and retrieval. "
+    py_lines = (
+        b"    total = 0\n",
+        b"    for idx, item in enumerate(items):\n",
+        b"        if item > 0:\n",
+        b"            total += item * (idx + 1)\n",
+        b"        else:\n",
+        b"            total -= item\n",
+        b"    scale = max(1, len(items))\n",
+        b"    norm = total // scale\n",
+        b"    if norm > 100:\n",
+        b"        norm = norm - 10\n",
     )
     x = torch.zeros((P, T), dtype=torch.uint8)
     doc_id = torch.full((P, T), -1, dtype=torch.int32)
@@ -241,13 +257,35 @@ def _eval_oov_800b_copy_acc(
 
     cur_doc = 0
     for p in range(P):
-        oov = f"ZxQ{p:02d}vK9mR{(p * 7 + 3) % 997:03d}pW".encode("ascii")
-        max_gap = max(32, T - 32 - 2 * len(oov))
-        g_len = min(int(gap_bytes), max_gap)
-        reps = (g_len // len(filler_unit)) + 2
-        filler = (filler_unit * reps)[:g_len]
-        prefix = b"token=" + oov + b"\n" + filler + b"\nrepeat="
-        doc = prefix + oov + b"\n"
+        oov_head = f"zxq{p:02d}_".encode("ascii")
+        oov_tail = f"vk9mr{(p * 7 + 3) % 997:03d}pw".encode("ascii")
+        lead = b"    # ref\n    val = " + oov_head
+        header = b"def run(items):\n" + lead + oov_tail + b"\n"
+        tail_prompt = lead
+        footer = oov_tail + b"\n    return val + total\n"
+        max_gap = max(16, T - len(header) - len(tail_prompt) - len(footer) - 16)
+        target_gap = min(int(gap_bytes), max_gap)
+
+        filler_parts: list[bytes] = []
+        f_len = 0
+        li = 0
+        while f_len < target_gap:
+            line = py_lines[li % len(py_lines)]
+            if f_len + len(line) > max_gap:
+                break
+            filler_parts.append(line)
+            f_len += len(line)
+            li += 1
+        filler = b"".join(filler_parts)
+        p1 = header.index(oov_tail)
+        cur_dist = (len(header) + len(filler) + len(tail_prompt)) - p1
+        rem = (-cur_dist) % 16
+        if rem > 0 and len(header) + len(filler) + rem + 16 + len(tail_prompt) + len(footer) <= T:
+            pad_len = rem if rem >= 6 else rem + 16
+            filler += b"    #" + b"-" * (pad_len - 6) + b"\n"
+
+        prefix = header + filler + tail_prompt
+        doc = prefix + footer
         L = len(doc)
         if L > T or cur_doc >= doc_meta.shape[0]:
             continue
@@ -256,9 +294,9 @@ def _eval_oov_800b_copy_acc(
         doc_start[p, 0] = True
         doc_end[p, L - 1] = True
         loss_w[p, :L] = 1.0
-        target_mask[p, len(prefix) : len(prefix) + len(oov)] = True
-        doc_meta[cur_doc, 0] = int(LANG_DOMAINS_V3["en"])
-        doc_meta[cur_doc, 1] = 0
+        target_mask[p, len(prefix) : len(prefix) + len(oov_tail)] = True
+        doc_meta[cur_doc, 0] = int(LANG_DOMAINS_V3["python"])
+        doc_meta[cur_doc, 1] = 4
         doc_meta[cur_doc, 2] = 1
         cur_doc += 1
 

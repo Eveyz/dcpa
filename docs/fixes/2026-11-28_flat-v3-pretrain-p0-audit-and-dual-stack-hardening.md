@@ -2,7 +2,7 @@
 
 - **日期**：2026-11-28
 - **分支**：`feat/dcpa-flat-v3-3`
-- **关联提交**：`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）、`504998f`（第一轮 P0 审计与双栈加固）、`c6dd924` / `a73b46f`（第二、三轮交叉审计补漏）、`03b9bb6` / `679aff0`（免费 T4 预演：Colab Cell 4/5 路径与日志修补、WS-3 插件零漂移单测同批对齐消除 MKL 1-ULP 差）、`9cf1636`（第四轮 6 项纯 Python 排雷）、`815fc07`（第五轮显存悬崖与双栈快照修复）及本轮第六轮封版收口提交
+- **关联提交**：`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）、`504998f`（第一轮 P0 审计与双栈加固）、`c6dd924` / `a73b46f`（第二、三轮交叉审计补漏）、`03b9bb6` / `679aff0`（免费 T4 预演：Colab Cell 4/5 路径与日志修补、WS-3 插件零漂移单测同批对齐消除 MKL 1-ULP 差）、`9cf1636`（第四轮 6 项纯 Python 排雷）、`815fc07`（第五轮显存悬崖与双栈快照修复）、`50ee4bf`（第六轮封版收口 5 项）及 OOV 探针因果相位对齐与 Colab 裁决单补齐提交
 - **背景**：在正式租用 Colab RTX Pro 6000 / A100 启动 `killgate_5k` 与 `206M` 长程预训练前，对 DCPA-Flat v3.3 Python 训练栈与 Rust `no_std` 推理栈做了一次端到端独立审计与二次复核，集中清除会导致表征坍缩、错位绑定、死参数、显存/算力空转以及门控对比失真的 P0/P1 隐患。
 - **原则**：所有涉及前向语义的改动均同步落地至 Rust `no_std` 引擎（保持 `0 allocs/byte`、`BrainSnapshotV3` 字节布局零膨胀、Gate 6 双栈对齐 `max_abs_err <= 1.5e-6`），并严格执行 5 条实现级护栏防止修旧 Bug 引入新 Bug。
 
@@ -198,8 +198,8 @@
 2. **接通 5k 感官预热 `warmup_grid` 与诚实加权验证 BPC（P0-2）** — [run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)、[train_flat.py](../../train/train_flat.py)
    - 5k 模式感官预热按 `dcpa_flat_48m_killgate.yaml` 使用 `warmup_grid: {P: 64, T: 2048, S: 512}`（保持同为 `128 KB/step` 预算且提供 `1.60x` 片段密度裕度，消除首步 ~69% 溢出），并让 Run A 的 `warmup_factory` 同步消费同一预热流（`warmup_lanes_per_micro=16/32` 保持微批字节一致）。
    - `_eval_flat_bpc` 与 `train_flat.py:evaluate_val_bpc` 改为按 `loss_weight` 精确加权，且对任何落入溢出垃圾桶槽的有效字节诚实按均匀回退 `ln(256)`（`8.0 BPC`）计罚，输出 `val_overflow_byte_ratio` 纳入 Gate A `< 0.001` 判据。
-3. **补全 Gate C 非锚点满载槽权重、Gate D 800B OOV 复写探针与尾窗 50 步稳态统计（P1-1）** — [model_flat.py](../../dcpa-train-py/dcpa/model_flat.py)、[run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)
-   - `model_flat.py` 在有效满载段（`(g1_occ > 0.20).sum(-1) >= min(K, max(6, K - 2))`）上零同步统计 `non_anchor_slot_weight` 规避前 1–3 段抽屉原理假阳性；`run_flat_killgate_5k.py` 新增真 `~800 B` 间隔的 `_eval_oov_800b_copy_acc` 探针，并用尾部 50 步 GPU 标量累计替代单步 `last_out` 统计 `overflow_byte_ratio` / `empty_write_rate` / `non_anchor_slot_weight`，与规格书 5 道门禁红线 1-to-1 对齐。
+3. **补全 Gate C 非锚点满载槽权重、Gate D 800B OOV 复写探针与尾窗 50 步稳态统计（P1-1）** — [model_flat.py](../../dcpa-train-py/dcpa/model_flat.py)、[run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)、[Colab_DCPA_Flat_v3.ipynb](../../notebooks/Colab_DCPA_Flat_v3.ipynb)
+   - `model_flat.py` 在有效满载段（`(g1_occ > 0.20).sum(-1) >= min(K, max(6, K - 2))`）上零同步统计 `non_anchor_slot_weight` 规避前 1–3 段抽屉原理假阳性；`run_flat_killgate_5k.py` 新增分布内 Python 代码语境的 `_eval_oov_800b_copy_acc` 探针（拆分 6B 锚定前缀 `oov_head` + 10B 待测后缀 `oov_tail` 保证段级因果可辨识性、SGSC/RoPE 相位 100% 同步及 $\Delta s \le 128$ 窗口裕度），并用尾部 50 步 GPU 标量累计替代单步 `last_out`；Colab Cell 5 裁决单同步补齐 `val_ovf`、`non_anchor_slot_weight`、`oov_800b_copy_acc`、`unc_nll_corr` 与 `gate_verdicts` 展示。
 4. **消除 `train_flat.py` `_BatchStreamPool` 跨阶段 Worker 泄漏与 32 进程膨胀（P1-2）** — [train_flat.py](../../train/train_flat.py)
    - 切换 `(P, T)` 网格时主动调用旧迭代器 `_shutdown_workers()` 并清理缓存；对仅占 3%–7% 采样的 `cap_*` 与 `sft` 辅助流固定 `num_workers=0, pin_memory=False`，常驻进程由最多 `32` 压回 `4`、`pin_memory` 线程由 `8` 压回 `1`，训练收尾调用 `stream_pool.close()`。
 5. **双端收紧 `k_slots in [3, 12]` 与 Rust `car_h_star` 预清零（P1-3）** — [interfaces.py](../../dcpa-train-py/dcpa/interfaces.py)、[config.rs](../../dcpa-core-rs/src/flat/config.rs)、[engine.rs](../../dcpa-core-rs/src/flat/engine.rs)、[mod.rs](../../dcpa-core-rs/src/flat/mod.rs)

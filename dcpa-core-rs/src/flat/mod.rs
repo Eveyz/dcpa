@@ -55,6 +55,55 @@ mod tests {
         assert!(cfg206.validate().is_ok());
         assert_eq!(cfg206.d_head(), 64);
         assert_eq!(cfg206.copy_ring_dk(), 16);
+
+        let cfg300 = DcpaFlatConfig::flat_300m();
+        assert!(cfg300.validate().is_ok());
+        assert_eq!(cfg300.n_layers, 16);
+        assert_eq!(cfg300.k_slots, 8);
+        assert_eq!(cfg300.d_head(), 64);
+        assert_eq!(cfg300.copy_ring_dk(), 16);
+        assert_eq!(cfg300.ring_dim(), 128);
+        assert!(cfg300.is_window_layer(0));
+        assert!(cfg300.is_window_layer(5));
+        assert!(cfg300.is_window_layer(11));
+        assert!(!cfg300.is_window_layer(3));
+        assert_eq!(
+            BrainSnapshotV3::byte_size_estimate_bf16(&cfg300),
+            BrainSnapshotV3::byte_size_estimate_bf16(&cfg206),
+            "Doubling depth (8L -> 16L) at D=768 must add strictly 0 bytes to BrainSnapshotV3"
+        );
+
+        let cfg650 = DcpaFlatConfig::flat_650m();
+        assert!(cfg650.validate().is_ok());
+        assert_eq!(cfg650.n_layers, 20);
+        assert_eq!(cfg650.k_slots, 10);
+        assert_eq!(cfg650.num_merge_pairs(), 90);
+        assert_eq!(cfg650.d_head(), 64);
+        assert_eq!(cfg650.copy_ring_dk(), 16);
+        assert_eq!(cfg650.ring_dim(), 192);
+        assert!(cfg650.is_window_layer(0));
+        assert!(cfg650.is_window_layer(6));
+        assert!(cfg650.is_window_layer(15));
+        assert!(!cfg650.is_window_layer(3));
+
+        // Window layer outside {0} U [pred_start, pred_end) must fail validation
+        let mut bad_win = cfg650.clone();
+        bad_win.local_window_layers = alloc::vec![0, 3, 6];
+        assert!(bad_win.validate().is_err());
+
+        let snap650 = BrainSnapshotV3::byte_size_estimate_bf16(&cfg650);
+        assert_eq!(snap650, 179_498);
+        let mut cfg650_8l = cfg650.clone();
+        cfg650_8l.n_layers = 8;
+        cfg650_8l.n_post_g1_layers = 2;
+        cfg650_8l.n_predict_full_layers = 3;
+        cfg650_8l.n_refine_layers = 2;
+        cfg650_8l.local_window_layers = alloc::vec![0, 3, 5];
+        assert_eq!(
+            snap650,
+            BrainSnapshotV3::byte_size_estimate_bf16(&cfg650_8l),
+            "Adding 12 cortical layers (8L -> 20L) must add strictly 0 bytes to BrainSnapshotV3"
+        );
     }
 
     #[test]

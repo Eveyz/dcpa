@@ -590,6 +590,66 @@ impl DcpaFlatConfig {
         }
     }
 
+    /// Sweet-spot 16L-0.3B Deep Dense-MoE preset matching Python `DCPAFlatConfig.flat_300m()`.
+    pub fn flat_300m() -> Self {
+        Self {
+            d_s: 192,
+            d_concept: 768,
+            n_heads: 12,
+            k_slots: 8,
+            d_r: 32,
+            d_merge: 256,
+            n_layers: 16,
+            n_pre_g1_layers: 1,
+            n_post_g1_layers: 4,
+            n_predict_full_layers: 8,
+            n_refine_layers: 3,
+            local_window_layers: vec![0, 5, 8, 11],
+            d_sem_ring: 128,
+            num_experts: 8,
+            top_k_experts: 2,
+            shared_hidden: 1024,
+            routed_hidden: 768,
+            d_h: 4096,
+            s_active: 32,
+            dg_whiten_hidden: 192,
+            lr_micro: 4.5e-4,
+            lr_concept: 3.5e-4,
+            lr_scalar_gate: 9e-4,
+            ..Self::default()
+        }
+    }
+
+    /// Flagship 20L-0.65B Dense-MoE preset matching Python `DCPAFlatConfig.flat_650m()`.
+    pub fn flat_650m() -> Self {
+        Self {
+            d_s: 256,
+            d_concept: 1024,
+            n_heads: 16,
+            k_slots: 10,
+            d_r: 32,
+            d_merge: 384,
+            n_layers: 20,
+            n_pre_g1_layers: 1,
+            n_post_g1_layers: 5,
+            n_predict_full_layers: 10,
+            n_refine_layers: 4,
+            local_window_layers: vec![0, 6, 9, 12, 15],
+            d_sem_ring: 192,
+            num_experts: 8,
+            top_k_experts: 2,
+            shared_hidden: 1280,
+            routed_hidden: 1024,
+            d_h: 4096,
+            s_active: 32,
+            dg_whiten_hidden: 256,
+            lr_micro: 4e-4,
+            lr_concept: 3e-4,
+            lr_scalar_gate: 8e-4,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.vocab_size != 256 {
             return Err("vocab_size must be 256 (raw UTF-8 bytes)");
@@ -617,6 +677,15 @@ impl DcpaFlatConfig {
         if self.n_pre_g1_layers != 1 {
             return Err("n_pre_g1_layers must be 1 (L1)");
         }
+        if self.use_local_window_layers {
+            let pred_start = self.n_pre_g1_layers + self.n_post_g1_layers;
+            let pred_end = pred_start + self.n_predict_full_layers;
+            for &w_idx in &self.local_window_layers {
+                if w_idx != 0 && !(w_idx >= pred_start && w_idx < pred_end) {
+                    return Err("local_window_layers index must be 0 (pre_g1) or inside predict_full range");
+                }
+            }
+        }
         if self.window_size == 0 || self.grid_segs % self.window_size != 0 {
             return Err("grid_segs must be a multiple of window_size");
         }
@@ -638,9 +707,12 @@ impl DcpaFlatConfig {
         if self.stack_depth != 16 || self.stack_tag_dim != 4 {
             return Err("PMD pushdown stack must be 16x4 (128B in BF16)");
         }
-        if self.num_experts == 0 || self.top_k_experts == 0 || self.top_k_experts > self.num_experts
+        if self.num_experts == 0
+            || self.top_k_experts == 0
+            || self.top_k_experts > self.num_experts
+            || self.top_k_experts > 8
         {
-            return Err("top_k_experts must be in 1..=num_experts");
+            return Err("top_k_experts must be in 1..=min(num_experts, 8)");
         }
         if self.s_active == 0 || self.s_active > self.d_h {
             return Err("s_active must be in 1..=d_h");

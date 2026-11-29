@@ -1019,6 +1019,20 @@ class CorticalStackFlat(nn.Module):
 
         self.layers = nn.ModuleList(layers)
 
+        # Depth-invariant residual output scaling for deep stacks (L > 8):
+        # preserves sum_{l=1..L} Var(delta_x_l) == 8 * (0.02)^2 while keeping L=8 bit-exact untouched.
+        if cfg.n_layers > 8:
+            res_scale = math.sqrt(8.0 / float(cfg.n_layers))
+            with torch.no_grad():
+                for layer in self.layers:
+                    w_o = getattr(layer, "w_o", None)
+                    if isinstance(w_o, nn.Linear):
+                        w_o.weight.mul_(res_scale)
+                    moe = getattr(layer, "moe", None)
+                    if isinstance(moe, DecoupledPluggableMoE):
+                        moe.shared_w_d.weight.mul_(res_scale)
+                        moe.w_d.mul_(res_scale)
+
         # L3 output norm + optional +32KB semantic ring projection `c_kv_sem`
         self.norm_l3_out = RMSNorm(D, eps=cfg.eps)
         if not cfg.share_stem_ring:
@@ -1043,19 +1057,57 @@ class CorticalStackFlat(nn.Module):
         # Cached detached expert counts for convenient zero-arg `update_all_balance_biases()` (eager only)
         self._last_expert_counts: list[Optional[torch.Tensor]] = [None] * cfg.n_layers
 
-        # Optional method-level `torch.compile` wrappers (preserves clean `state_dict` keys)
+        # Optional method-level `torch.compile` wrappers (preserves clean `state_dict` keys).
+        # For deep stacks (`n_layers > 8`, e.g., 16L 300M / 20L 650M), partition `post_g1`,
+        # `predict`, and `refine` into fine-grained 2-layer static chunks so gradient
+        # checkpointing never recomputes >2 full layers (and <=1 window layer) at once on 24GB GPUs.
+        # Shallow 8L stacks (`48M`, `206M`, `micro`) keep the exact 4-block path untouched.
+        self._deep_chunked_ckpt: bool = bool(cfg.n_layers > 8)
+        post_start = cfg.n_pre_g1_layers
+        post_end = post_start + cfg.n_post_g1_layers
+        pred_start = post_end
+        pred_end = pred_start + cfg.n_predict_full_layers
+        self._post_g1_ranges: list[tuple[int, int]] = [
+            (i, min(i + 2, post_end)) for i in range(post_start, post_end, 2)
+        ]
+        self._pred_ranges: list[tuple[int, int]] = [
+            (i, min(i + 2, pred_end)) for i in range(pred_start, pred_end, 2)
+        ]
+        self._eager_post_g1_chunks: list[Any] = (
+            [self._make_post_g1_chunk_fn(s, e) for (s, e) in self._post_g1_ranges]
+            if self._deep_chunked_ckpt
+            else []
+        )
+        self._eager_pred_chunks: list[Any] = (
+            [self._make_pred_chunk_fn(s, e, add_reg_entry=(ci == 0)) for ci, (s, e) in enumerate(self._pred_ranges)]
+            if self._deep_chunked_ckpt
+            else []
+        )
+
         self._compiled_pre_g1: Any = None
         self._compiled_post_g1: Any = None
         self._compiled_pred_early: Any = None
         self._compiled_pred_late_ref: Any = None
+        self._compiled_post_g1_chunks: Optional[list[Any]] = None
+        self._compiled_pred_chunks: Optional[list[Any]] = None
+        self._compiled_refine_only: Any = None
 
     def enable_compiled_methods(self, **compile_kw: Any) -> None:
-        """Compile the four flat cortical entrypoints without altering `state_dict` keys."""
+        """Compile flat cortical entrypoints without altering `state_dict` keys."""
         if hasattr(torch, "compile"):
             self._compiled_pre_g1 = torch.compile(self._forward_pre_g1_impl, **compile_kw)
-            self._compiled_post_g1 = torch.compile(self._forward_post_g1_impl, **compile_kw)
-            self._compiled_pred_early = torch.compile(self._forward_predict_early_impl, **compile_kw)
-            self._compiled_pred_late_ref = torch.compile(self._forward_predict_late_and_refine_impl, **compile_kw)
+            if self._deep_chunked_ckpt:
+                self._compiled_post_g1_chunks = [
+                    torch.compile(fn, **compile_kw) for fn in self._eager_post_g1_chunks
+                ]
+                self._compiled_pred_chunks = [
+                    torch.compile(fn, **compile_kw) for fn in self._eager_pred_chunks
+                ]
+                self._compiled_refine_only = torch.compile(self._forward_refine_only_impl, **compile_kw)
+            else:
+                self._compiled_post_g1 = torch.compile(self._forward_post_g1_impl, **compile_kw)
+                self._compiled_pred_early = torch.compile(self._forward_predict_early_impl, **compile_kw)
+                self._compiled_pred_late_ref = torch.compile(self._forward_predict_late_and_refine_impl, **compile_kw)
 
     def disable_compiled_methods(self) -> None:
         """Restore eager cortical methods (for CPU export, plugin hooks, or shape-changing eval)."""
@@ -1063,6 +1115,9 @@ class CorticalStackFlat(nn.Module):
         self._compiled_post_g1 = None
         self._compiled_pred_early = None
         self._compiled_pred_late_ref = None
+        self._compiled_post_g1_chunks = None
+        self._compiled_pred_chunks = None
+        self._compiled_refine_only = None
 
     def build_graph_kv(
         self,
@@ -1139,8 +1194,33 @@ class CorticalStackFlat(nn.Module):
         return x1, {"expert_counts": [counts0]}
 
     # ------------------------------------------------------------------
-    # Stage 3A-post: L2–L3 (layers 1–2) after Carrier G1
+    # Stage 3A-post: L2–L3 (layers 1..1+n_post_g1_layers-1) after Carrier G1
     # ------------------------------------------------------------------
+
+    def _make_post_g1_chunk_fn(self, start_idx: int, end_idx: int) -> Any:
+        def _chunk_fn(
+            x: torch.Tensor,
+            g1_slots: torch.Tensor,
+            g1_edges: torch.Tensor,
+            g1_occ: torch.Tensor,
+            seg_l_reg: torch.Tensor,
+            seg_valid: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            P, S, _ = x.shape
+            kv_g1 = self.build_graph_kv(g1_slots, g1_edges, g1_occ, which="g1")
+            valid_flat = seg_valid.reshape(P * S)
+            counts_list: list[torch.Tensor] = []
+            max_slot_attn_list: list[torch.Tensor] = []
+            for idx in range(start_idx, end_idx):
+                layer: GraphCrossAttnCorticalLayer = self.layers[idx]  # type: ignore[assignment]
+                x, c_l, msw = layer(x, kv_g1, seg_l_reg, sample_mask=valid_flat)
+                counts_list.append(c_l)
+                max_slot_attn_list.append(msw)
+                if not torch.compiler.is_compiling():
+                    self._last_expert_counts[idx] = c_l.detach()
+            return x, torch.stack(counts_list, dim=0), torch.stack(max_slot_attn_list, dim=0).amax(dim=0)
+
+        return _chunk_fn
 
     def _forward_post_g1_impl(
         self,
@@ -1183,7 +1263,53 @@ class CorticalStackFlat(nn.Module):
         seg_valid: torch.Tensor,
         use_checkpoint: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], dict[str, Any]]:
-        """L2–L3 (layers 1–2): shared `G1` KV graph cross-attention + MoE + optional `c_kv_sem`."""
+        """Post-G1 stack: shared `G1` KV graph cross-attention + MoE + optional `c_kv_sem`."""
+        if self._deep_chunked_ckpt:
+            fns = (
+                self._compiled_post_g1_chunks
+                if self._compiled_post_g1_chunks is not None
+                else self._eager_post_g1_chunks
+            )
+            x = x1
+            counts_chunks: list[torch.Tensor] = []
+            max_slot_attn_chunks: list[torch.Tensor] = []
+            do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
+            for fn in fns:
+                if do_ckpt:
+                    x, c_chunk, msw_chunk = torch_checkpoint(
+                        fn,
+                        x,
+                        g1_out.slots_seq,
+                        g1_out.edges_seq,
+                        g1_out.occ_seq,
+                        seg_l_reg,
+                        seg_valid,
+                        use_reentrant=False,
+                    )
+                else:
+                    x, c_chunk, msw_chunk = fn(
+                        x,
+                        g1_out.slots_seq,
+                        g1_out.edges_seq,
+                        g1_out.occ_seq,
+                        seg_l_reg,
+                        seg_valid,
+                    )
+                counts_chunks.append(c_chunk)
+                max_slot_attn_chunks.append(msw_chunk)
+
+            x3 = self.norm_l3_out(x)
+            if self.w_sem_down is not None and self.norm_sem_ring is not None:
+                c_kv_sem: Optional[torch.Tensor] = self.norm_sem_ring(self.w_sem_down(x3))
+            else:
+                c_kv_sem = None
+            counts_stacked = torch.cat(counts_chunks, dim=0)
+            max_slot_attn = torch.stack(max_slot_attn_chunks, dim=0).amax(dim=0)
+            return x3, c_kv_sem, {
+                "expert_counts": list(counts_stacked.unbind(0)),
+                "max_slot_attn": max_slot_attn,
+            }
+
         fn = self._compiled_post_g1 if self._compiled_post_g1 is not None else self._forward_post_g1_impl
         if use_checkpoint and torch.is_grad_enabled():
             x3, c_kv_sem, counts_stacked, max_slot_attn = torch_checkpoint(
@@ -1207,9 +1333,11 @@ class CorticalStackFlat(nn.Module):
         return x3, c_kv_sem, aux
 
     # ------------------------------------------------------------------
-    # Stage 3B + 3C: L4–L5 (early) | L6 + L7–L8 (late & MoD refine) around G2_prior
-    # Split into two fine-grained checkpoint/compile blocks so backward recomputation
-    # never holds all 5 layers (2 window + 3 graph layers) live simultaneously on 24GB GPUs.
+    # Stage 3B + 3C: Prediction stack + MoD Refine around G2_prior
+    # - Shallow stacks (n_layers <= 8): exact 2-block split (L4–L5 | L6+L7–L8).
+    # - Deep stacks (n_layers > 8, 16L / 20L): fine-grained 2-layer predict chunks
+    #   plus a dedicated refine block so recomputation never exceeds 2 full layers
+    #   (and at most 1 local-window layer) live simultaneously.
     # ------------------------------------------------------------------
 
     def _run_predict_layer_range(
@@ -1253,6 +1381,175 @@ class CorticalStackFlat(nn.Module):
                 self._last_expert_counts[idx] = c_l.detach()
         return x, counts_list
 
+    def _make_pred_chunk_fn(self, start_idx: int, end_idx: int, add_reg_entry: bool) -> Any:
+        def _chunk_fn(
+            x: torch.Tensor,
+            x3_prev: torch.Tensor,
+            g2_slots: torch.Tensor,
+            g2_edges: torch.Tensor,
+            g2_occ: torch.Tensor,
+            ring_kv: Optional[torch.Tensor],
+            seg_doc_id: torch.Tensor,
+            seg_start_depth: torch.Tensor,
+            seg_end_depth: torch.Tensor,
+            seg_l_reg: torch.Tensor,
+            seg_valid: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            kv_g2 = self.build_graph_kv(g2_slots, g2_edges, g2_occ, which="g2")
+            if add_reg_entry:
+                x = x + self.w_reg_pred(seg_l_reg.to(x.dtype))
+            x, counts_chunk = self._run_predict_layer_range(
+                x,
+                x3_prev,
+                kv_g2,
+                ring_kv,
+                seg_doc_id,
+                seg_start_depth,
+                seg_end_depth,
+                seg_l_reg,
+                seg_valid,
+                start_idx,
+                end_idx,
+            )
+            return x, torch.stack(counts_chunk, dim=0)
+
+        return _chunk_fn
+
+    def _run_norm_unc_and_refine(
+        self,
+        x: torch.Tensor,
+        x3_prev: torch.Tensor,
+        kv_g2: SharedGraphKV,
+        seg_l_reg: torch.Tensor,
+        seg_valid: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        list[torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        P, S, D = x.shape
+        N_flat = P * S
+        dev = x.device
+        valid_flat = seg_valid.reshape(N_flat)
+        z_hat_6 = self.norm_l6_out(x)  # [P, S, D]
+
+        # R5 Uncertainty head in fp32
+        with fp32_island(dev):
+            u_n = F.linear(z_hat_6.float(), self.w_unc.weight.float(), self.w_unc.bias.float()).squeeze(-1)  # [P, S]
+
+        # Refinement Stack (R5 Dual Mode: Train exact top-25% of VALID segments vs Eval/Streaming Threshold)
+        refine_start = self.cfg.n_pre_g1_layers + self.cfg.n_post_g1_layers + self.cfg.n_predict_full_layers
+        refine_end = refine_start + self.cfg.n_refine_layers
+        refine_counts: list[torch.Tensor] = []
+
+        if self.training:
+            k_ref = max(1, min(N_flat, int(round(N_flat * self.cfg.refine_frac))))
+            with fp32_island(dev):
+                u_flat = u_n.reshape(N_flat)
+                u_masked = torch.where(valid_flat, u_flat, torch.full_like(u_flat, -1.0e9))
+                top_u, top_idx = torch.topk(u_masked, k=k_ref, dim=0, sorted=True)  # [k_ref]
+                valid_sel = valid_flat[top_idx]  # [k_ref] bool
+                # Zero-sync static-shape GPU masking to exact top `refine_frac` of VALID segments
+                n_valid_f = valid_flat.sum().to(torch.float32)
+                target_k = torch.round(n_valid_f * float(self.cfg.refine_frac)).to(torch.long).clamp(1, k_ref)
+                rank_idx = torch.arange(k_ref, device=dev, dtype=torch.long)
+                sel_active = valid_sel & (rank_idx < target_k)  # [k_ref] bool
+                u_sel = u_flat[top_idx]  # [k_ref] differentiable -> grads flow directly into u_n!
+                tau_det = self.tau_think.detach().float()
+                gate_sel = torch.tanh(2.0 * F.relu(u_sel - tau_det)) * sel_active.float()  # [k_ref] smooth dead-zone
+
+            z_flat = z_hat_6.reshape(N_flat, D)
+            z_sel = z_flat[top_idx]  # [k_ref, D]
+            x3_prev_sel = x3_prev.reshape(N_flat, D)[top_idx]
+            reg_sel = seg_l_reg.reshape(N_flat, self.cfg.d_l)[top_idx]
+            kv_sel = kv_g2.gather_flat(top_idx)
+
+            h = z_sel
+            for idx in range(refine_start, refine_end):
+                r_layer: GraphCrossAttnCorticalLayer = self.layers[idx]  # type: ignore[assignment]
+                h, c_l, _ = r_layer(h, kv_sel, reg_sel, sample_mask=sel_active, x3_prev=x3_prev_sel)
+                refine_counts.append(c_l)
+                if not torch.compiler.is_compiling():
+                    self._last_expert_counts[idx] = c_l.detach()
+
+            delta_sel = h - z_sel
+            weighted_delta = (gate_sel.unsqueeze(-1) * delta_sel.float()).to(z_hat_6.dtype)
+            z_hat = z_flat.index_add(0, top_idx, weighted_delta).view(P, S, D)
+
+            refine_mask_flat = torch.zeros((N_flat,), device=dev, dtype=torch.bool).scatter(0, top_idx, sel_active)
+            refine_gate_flat = torch.zeros((N_flat,), device=dev, dtype=torch.float32).scatter(0, top_idx, gate_sel)
+            refine_mask = refine_mask_flat.view(P, S)
+            refine_gate = refine_gate_flat.view(P, S)
+
+            # Extract detached EMA probe `(kth_valid, kth_val)` for strictly-once update OUTSIDE checkpoint!
+            # Uses static-shape 1D `gather` (zero unbacked symbols under `fullgraph=True, dynamic=False`!)
+            with torch.no_grad():
+                target_pos = (target_k - 1).clamp(0, k_ref - 1).unsqueeze(0)
+                kth_valid = valid_sel.gather(0, target_pos).squeeze(0)
+                kth_val = top_u.gather(0, target_pos).squeeze(0).detach().float()
+        else:
+            # Eval / streaming / Gate 6 mode: strictly per-position threshold gating (zero batch coupling!)
+            with fp32_island(dev):
+                tau_cur = self.tau_think.float()
+                refine_mask = seg_valid.bool() & (u_n > tau_cur)  # [P, S]
+                refine_gate = torch.tanh(2.0 * F.relu(u_n - tau_cur)) * refine_mask.float()  # [P, S] smooth dead-zone
+
+            # Refine layers are 100% row-independent (pure K-slot graph + per-token MoE); static full-shape eval
+            # guarantees zero dynamic slicing while matching per-token active execution bit-for-bit!
+            z_flat = z_hat_6.reshape(N_flat, D)
+            x3_prev_flat = x3_prev.reshape(N_flat, D)
+            reg_flat = seg_l_reg.reshape(N_flat, self.cfg.d_l)
+            kv_flat = kv_g2.reshape_flat()
+            active_flat = refine_mask.reshape(N_flat)
+
+            h = z_flat
+            for idx in range(refine_start, refine_end):
+                r_layer = self.layers[idx]  # type: ignore[assignment]
+                h, c_l, _ = r_layer(h, kv_flat, reg_flat, sample_mask=active_flat, x3_prev=x3_prev_flat)
+                refine_counts.append(c_l)
+
+            delta_full = (h - z_flat).view(P, S, D)
+            z_hat = z_hat_6 + (refine_gate.unsqueeze(-1) * delta_full.float()).to(z_hat_6.dtype)
+            kth_valid = torch.zeros((), device=dev, dtype=torch.bool)
+            kth_val = self.tau_think.detach().float()
+
+        return z_hat_6, z_hat, u_n, refine_mask, refine_gate, refine_counts, kth_valid, kth_val
+
+    def _forward_refine_only_impl(
+        self,
+        x_pred_end: torch.Tensor,
+        x3_prev: torch.Tensor,
+        g2_slots: torch.Tensor,
+        g2_edges: torch.Tensor,
+        g2_occ: torch.Tensor,
+        seg_l_reg: torch.Tensor,
+        seg_valid: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        kv_g2 = self.build_graph_kv(g2_slots, g2_edges, g2_occ, which="g2")
+        z_hat_6, z_hat, u_n, refine_mask, refine_gate, refine_counts, kth_valid, kth_val = (
+            self._run_norm_unc_and_refine(x_pred_end, x3_prev, kv_g2, seg_l_reg, seg_valid)
+        )
+        counts_stacked = (
+            torch.stack(refine_counts, dim=0)
+            if refine_counts
+            else torch.empty((0, self.cfg.num_experts), device=x_pred_end.device, dtype=torch.float32)
+        )
+        return z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_stacked, kth_valid, kth_val
+
     def _forward_predict_early_impl(
         self,
         x_seed: torch.Tensor,
@@ -1270,7 +1567,7 @@ class CorticalStackFlat(nn.Module):
         kv_g2 = self.build_graph_kv(g2_slots, g2_edges, g2_occ, which="g2")
         x = x_seed + self.w_reg_pred(seg_l_reg.to(x_seed.dtype))
         pred_start = self.cfg.n_pre_g1_layers + self.cfg.n_post_g1_layers
-        pred_split = pred_start + max(1, self.cfg.n_predict_full_layers - 1)
+        pred_split = pred_start + max(1, (self.cfg.n_predict_full_layers + 1) // 2)
         x_mid, counts_early = self._run_predict_layer_range(
             x,
             x3_prev,
@@ -1309,15 +1606,10 @@ class CorticalStackFlat(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        P, S, D = x_mid.shape
-        N_flat = P * S
-        dev = x_mid.device
-        valid_flat = seg_valid.reshape(N_flat)
-
         kv_g2 = self.build_graph_kv(g2_slots, g2_edges, g2_occ, which="g2")
         pred_start = self.cfg.n_pre_g1_layers + self.cfg.n_post_g1_layers
         pred_end = pred_start + self.cfg.n_predict_full_layers
-        pred_split = pred_start + max(1, self.cfg.n_predict_full_layers - 1)
+        pred_split = pred_start + max(1, (self.cfg.n_predict_full_layers + 1) // 2)
 
         x, counts_list = self._run_predict_layer_range(
             x_mid,
@@ -1332,89 +1624,10 @@ class CorticalStackFlat(nn.Module):
             pred_split,
             pred_end,
         )
-
-        z_hat_6 = self.norm_l6_out(x)  # [P, S, D]
-
-        # R5 Uncertainty head in fp32
-        with fp32_island(dev):
-            u_n = F.linear(z_hat_6.float(), self.w_unc.weight.float(), self.w_unc.bias.float()).squeeze(-1)  # [P, S]
-
-        # L7–L8 Refinement Stack (R5 Dual Mode: Train exact top-25% of VALID segments vs Eval/Streaming Threshold)
-        refine_start = pred_end
-        refine_end = refine_start + self.cfg.n_refine_layers
-
-        if self.training:
-            k_ref = max(1, min(N_flat, int(round(N_flat * self.cfg.refine_frac))))
-            with fp32_island(dev):
-                u_flat = u_n.reshape(N_flat)
-                u_masked = torch.where(valid_flat, u_flat, torch.full_like(u_flat, -1.0e9))
-                top_u, top_idx = torch.topk(u_masked, k=k_ref, dim=0, sorted=True)  # [k_ref]
-                valid_sel = valid_flat[top_idx]  # [k_ref] bool
-                # Zero-sync static-shape GPU masking to exact top `refine_frac` of VALID segments
-                n_valid_f = valid_flat.sum().to(torch.float32)
-                target_k = torch.round(n_valid_f * float(self.cfg.refine_frac)).to(torch.long).clamp(1, k_ref)
-                rank_idx = torch.arange(k_ref, device=dev, dtype=torch.long)
-                sel_active = valid_sel & (rank_idx < target_k)  # [k_ref] bool
-                u_sel = u_flat[top_idx]  # [k_ref] differentiable -> grads flow directly into u_n!
-                tau_det = self.tau_think.detach().float()
-                gate_sel = torch.tanh(2.0 * F.relu(u_sel - tau_det)) * sel_active.float()  # [k_ref] smooth dead-zone
-
-            z_flat = z_hat_6.reshape(N_flat, D)
-            z_sel = z_flat[top_idx]  # [k_ref, D]
-            x3_prev_sel = x3_prev.reshape(N_flat, D)[top_idx]
-            reg_sel = seg_l_reg.reshape(N_flat, self.cfg.d_l)[top_idx]
-            kv_sel = kv_g2.gather_flat(top_idx)
-
-            h = z_sel
-            for idx in range(refine_start, refine_end):
-                r_layer: GraphCrossAttnCorticalLayer = self.layers[idx]  # type: ignore[assignment]
-                h, c_l, _ = r_layer(h, kv_sel, reg_sel, sample_mask=sel_active, x3_prev=x3_prev_sel)
-                counts_list.append(c_l)
-                if not torch.compiler.is_compiling():
-                    self._last_expert_counts[idx] = c_l.detach()
-
-            delta_sel = h - z_sel
-            weighted_delta = (gate_sel.unsqueeze(-1) * delta_sel.float()).to(z_hat_6.dtype)
-            z_hat = z_flat.index_add(0, top_idx, weighted_delta).view(P, S, D)
-
-            refine_mask_flat = torch.zeros((N_flat,), device=dev, dtype=torch.bool).scatter(0, top_idx, sel_active)
-            refine_gate_flat = torch.zeros((N_flat,), device=dev, dtype=torch.float32).scatter(0, top_idx, gate_sel)
-            refine_mask = refine_mask_flat.view(P, S)
-            refine_gate = refine_gate_flat.view(P, S)
-
-            # Extract detached EMA probe `(kth_valid, kth_val)` for strictly-once update OUTSIDE checkpoint!
-            # Uses static-shape 1D `gather` (zero unbacked symbols under `fullgraph=True, dynamic=False`!)
-            with torch.no_grad():
-                target_pos = (target_k - 1).clamp(0, k_ref - 1).unsqueeze(0)
-                kth_valid = valid_sel.gather(0, target_pos).squeeze(0)
-                kth_val = top_u.gather(0, target_pos).squeeze(0).detach().float()
-        else:
-            # Eval / streaming / Gate 6 mode: strictly per-position threshold gating (zero batch coupling!)
-            with fp32_island(dev):
-                tau_cur = self.tau_think.float()
-                refine_mask = seg_valid.bool() & (u_n > tau_cur)  # [P, S]
-                refine_gate = torch.tanh(2.0 * F.relu(u_n - tau_cur)) * refine_mask.float()  # [P, S] smooth dead-zone
-
-            # L7–L8 are 100% row-independent (pure K=8 graph + per-token MoE); static full-shape eval
-            # guarantees zero dynamic slicing while matching per-token active execution bit-for-bit!
-            z_flat = z_hat_6.reshape(N_flat, D)
-            x3_prev_flat = x3_prev.reshape(N_flat, D)
-            reg_flat = seg_l_reg.reshape(N_flat, self.cfg.d_l)
-            kv_flat = kv_g2.reshape_flat()
-            active_flat = refine_mask.reshape(N_flat)
-
-            h = z_flat
-            for idx in range(refine_start, refine_end):
-                r_layer = self.layers[idx]  # type: ignore[assignment]
-                h, c_l, _ = r_layer(h, kv_flat, reg_flat, sample_mask=active_flat, x3_prev=x3_prev_flat)
-                counts_list.append(c_l)
-
-            delta_full = (h - z_flat).view(P, S, D)
-            z_hat = z_hat_6 + (refine_gate.unsqueeze(-1) * delta_full.float()).to(z_hat_6.dtype)
-            kth_valid = torch.zeros((), device=dev, dtype=torch.bool)
-            kth_val = self.tau_think.detach().float()
-
-        counts_stacked = torch.stack(counts_list, dim=0)
+        z_hat_6, z_hat, u_n, refine_mask, refine_gate, refine_counts, kth_valid, kth_val = (
+            self._run_norm_unc_and_refine(x, x3_prev, kv_g2, seg_l_reg, seg_valid)
+        )
+        counts_stacked = torch.stack(counts_list + refine_counts, dim=0)
         return z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_stacked, kth_valid, kth_val
 
     def forward_predict_and_refine(
@@ -1430,7 +1643,93 @@ class CorticalStackFlat(nn.Module):
         seg_valid: torch.Tensor,
         use_checkpoint: bool = False,
     ) -> CorticalPredOut:
-        """L4–L6 full prediction (with unified 265-col softmax on L4/L6 if enabled) + R5 L7–L8 refine."""
+        """Full prediction stack (with unified local-window + graph softmax where enabled) + R5 MoD refine."""
+        if self._deep_chunked_ckpt:
+            pred_fns = (
+                self._compiled_pred_chunks
+                if self._compiled_pred_chunks is not None
+                else self._eager_pred_chunks
+            )
+            fn_ref = (
+                self._compiled_refine_only
+                if self._compiled_refine_only is not None
+                else self._forward_refine_only_impl
+            )
+            x = x_seed
+            counts_chunks: list[torch.Tensor] = []
+            do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
+            for fn in pred_fns:
+                if do_ckpt:
+                    x, c_chunk = torch_checkpoint(
+                        fn,
+                        x,
+                        x3_prev,
+                        g2_prior.slots_seq,
+                        g2_prior.edges_seq,
+                        g2_prior.occ_seq,
+                        ring_kv,
+                        seg_doc_id,
+                        seg_start_depth,
+                        seg_end_depth,
+                        seg_l_reg,
+                        seg_valid,
+                        use_reentrant=False,
+                    )
+                else:
+                    x, c_chunk = fn(
+                        x,
+                        x3_prev,
+                        g2_prior.slots_seq,
+                        g2_prior.edges_seq,
+                        g2_prior.occ_seq,
+                        ring_kv,
+                        seg_doc_id,
+                        seg_start_depth,
+                        seg_end_depth,
+                        seg_l_reg,
+                        seg_valid,
+                    )
+                counts_chunks.append(c_chunk)
+
+            if do_ckpt:
+                z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_ref, kth_valid, kth_val = torch_checkpoint(
+                    fn_ref,
+                    x,
+                    x3_prev,
+                    g2_prior.slots_seq,
+                    g2_prior.edges_seq,
+                    g2_prior.occ_seq,
+                    seg_l_reg,
+                    seg_valid,
+                    use_reentrant=False,
+                )
+            else:
+                z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_ref, kth_valid, kth_val = fn_ref(
+                    x,
+                    x3_prev,
+                    g2_prior.slots_seq,
+                    g2_prior.edges_seq,
+                    g2_prior.occ_seq,
+                    seg_l_reg,
+                    seg_valid,
+                )
+            counts_all = torch.cat(counts_chunks + [counts_ref], dim=0)
+            # Perform in-place EMA buffer mutation strictly ONCE outside `torch_checkpoint` (never doubled in backward!)
+            if self.training:
+                with torch.no_grad():
+                    tau_f = self.tau_think.float()
+                    new_tau = self.cfg.tau_think_ema * tau_f + (1.0 - self.cfg.tau_think_ema) * kth_val.detach().float()
+                    self.tau_think.copy_(torch.where(kth_valid, new_tau, tau_f).to(self.tau_think.dtype))
+            return CorticalPredOut(
+                z_hat_6=z_hat_6,
+                z_hat=z_hat,
+                u_n=u_n,
+                refine_mask=refine_mask,
+                refine_gate=refine_gate,
+                tau_think=self.tau_think.detach().clone(),
+                expert_counts=list(counts_all.unbind(0)),
+            )
+
         fn_early = (
             self._compiled_pred_early
             if self._compiled_pred_early is not None

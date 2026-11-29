@@ -206,6 +206,21 @@ class DCPAFlatConfig:
             != self.n_layers
         ):
             raise ValueError("Layer counts (pre_g1 + post_g1 + predict_full + refine) must equal n_layers")
+        if self.n_pre_g1_layers != 1:
+            raise ValueError(f"n_pre_g1_layers must be 1 (L1), got {self.n_pre_g1_layers}")
+        if not (1 <= self.top_k_experts <= min(self.num_experts, 8)):
+            raise ValueError(
+                f"top_k_experts ({self.top_k_experts}) must be in 1..=min(num_experts={self.num_experts}, 8)"
+            )
+        if self.use_local_window_layers:
+            pred_start = self.n_pre_g1_layers + self.n_post_g1_layers
+            pred_end = pred_start + self.n_predict_full_layers
+            for w_idx in self.local_window_layers:
+                if w_idx != 0 and not (pred_start <= w_idx < pred_end):
+                    raise ValueError(
+                        f"local_window_layers index {w_idx} must be 0 (pre_g1) or in "
+                        f"predict_full range [{pred_start}, {pred_end})"
+                    )
         if self.grid_segs % self.window_size != 0:
             raise ValueError(f"grid_segs ({self.grid_segs}) must be a multiple of window_size ({self.window_size})")
         if self.grid_segs % self.c_scan != 0:
@@ -317,8 +332,48 @@ class DCPAFlatConfig:
         )
 
     @classmethod
+    def flat_300m(cls) -> DCPAFlatConfig:
+        """DCPA-Flat-300M-16L v3.3 sweet-spot Deep Dense-MoE preset (~298.6M trainable, ~111.4M active / 37.3%)."""
+        return cls(
+            grid_lanes=32,
+            grid_bytes=4096,
+            grid_segs=640,
+            window_size=128,
+            c_scan=16,
+            hip_chunk_size=32,
+            d_s=192,
+            d_concept=768,
+            n_heads=12,
+            k_slots=8,
+            d_r=32,
+            d_merge=256,
+            n_layers=16,
+            n_pre_g1_layers=1,
+            n_post_g1_layers=4,
+            n_predict_full_layers=8,
+            n_refine_layers=3,
+            local_window_layers=(0, 5, 8, 11),
+            d_sem_ring=128,
+            num_experts=8,
+            top_k_experts=2,
+            shared_hidden=1024,
+            routed_hidden=768,
+            d_h=4096,
+            s_active=32,
+            dg_whiten_hidden=192,
+            lr_micro=4.5e-4,
+            lr_concept=3.5e-4,
+            lr_scalar_gate=9e-4,
+        )
+
+    @classmethod
+    def flat_300m_16l(cls) -> DCPAFlatConfig:
+        """Explicit alias for `flat_300m()` (16-layer 0.3B Deep Dense-MoE sweet-spot)."""
+        return cls.flat_300m()
+
+    @classmethod
     def flat_650m(cls) -> DCPAFlatConfig:
-        """DCPA-Flat-650M v3.3 scaled flagship preset (~650M trainable base, 16 routed Top-1)."""
+        """DCPA-Flat-650M-20L v3.3 0.65B Deep Dense-MoE flagship preset (~655M trainable, ~238M active / 36.3%)."""
         return cls(
             grid_lanes=32,
             grid_bytes=4096,
@@ -329,20 +384,32 @@ class DCPAFlatConfig:
             d_s=256,
             d_concept=1024,
             n_heads=16,
-            k_slots=8,
+            k_slots=10,
             d_r=32,
             d_merge=384,
+            n_layers=20,
+            n_pre_g1_layers=1,
+            n_post_g1_layers=5,
+            n_predict_full_layers=10,
+            n_refine_layers=4,
+            local_window_layers=(0, 6, 9, 12, 15),
             d_sem_ring=192,
-            num_experts=16,
-            top_k_experts=1,
-            shared_hidden=1024,
-            routed_hidden=1280,
+            num_experts=8,
+            top_k_experts=2,
+            shared_hidden=1280,
+            routed_hidden=1024,
             d_h=4096,
             s_active=32,
             dg_whiten_hidden=256,
             lr_micro=4e-4,
             lr_concept=3e-4,
+            lr_scalar_gate=8e-4,
         )
+
+    @classmethod
+    def flat_650m_20l(cls) -> DCPAFlatConfig:
+        """Explicit alias for `flat_650m()` (20-layer 0.65B Deep Dense-MoE flagship)."""
+        return cls.flat_650m()
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

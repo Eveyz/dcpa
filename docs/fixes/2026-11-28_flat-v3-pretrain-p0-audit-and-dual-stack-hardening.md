@@ -2,7 +2,7 @@
 
 - **日期**：2026-11-28
 - **分支**：`feat/dcpa-flat-v3-3`
-- **关联提交**：`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）、`504998f`（第一轮 P0 审计与双栈加固）、`c6dd924` / `a73b46f`（第二、三轮交叉审计补漏）、`03b9bb6` / `679aff0`（免费 T4 预演：Colab Cell 4/5 路径与日志修补、WS-3 插件零漂移单测同批对齐消除 MKL 1-ULP 差）、`9cf1636`（第四轮 6 项纯 Python 排雷）、`815fc07`（第五轮显存悬崖与双栈快照修复）、`50ee4bf`（第六轮封版收口 5 项）、`33a1c34`（OOV 800B 探针因果相位对齐与 Colab Cell 5 裁决单补齐）及本轮第七轮 `grouped_mm`/L4 重算拆块/Rust 环复位收口提交
+- **关联提交**：`01fa1df`–`4ae46a1`（数据管线 HF 5.x 校验、流式 Drive 打包解压与 `My Drive/dcpa_flat` 路径隔离）、`504998f`（第一轮 P0 审计与双栈加固）、`c6dd924` / `a73b46f`（第二、三轮交叉审计补漏）、`03b9bb6` / `679aff0`（免费 T4 预演：Colab Cell 4/5 路径与日志修补、WS-3 插件零漂移单测同批对齐消除 MKL 1-ULP 差）、`9cf1636`（第四轮 6 项纯 Python 排雷）、`815fc07`（第五轮显存悬崖与双栈快照修复）、`50ee4bf`（第六轮封版收口 5 项）、`33a1c34`（OOV 800B 探针因果相位对齐与 Colab Cell 5 裁决单补齐）、`02e6967`（第七轮 `grouped_mm`/L4 重算拆块/Rust 环复位收口）及本轮第八轮深层 Dense-MoE（300M-16L / 650M-20L）与 2 层细粒度 Checkpoint 提交
 - **背景**：在正式租用 Colab RTX Pro 6000 / A100 启动 `killgate_5k` 与 `206M` 长程预训练前，对 DCPA-Flat v3.3 Python 训练栈与 Rust `no_std` 推理栈做了一次端到端独立审计与二次复核，集中清除会导致表征坍缩、错位绑定、死参数、显存/算力空转以及门控对比失真的 P0/P1 隐患。
 - **原则**：所有涉及前向语义的改动均同步落地至 Rust `no_std` 引擎（保持 `0 allocs/byte`、`BrainSnapshotV3` 字节布局零膨胀、Gate 6 双栈对齐 `max_abs_err <= 1.5e-6`），并严格执行 5 条实现级护栏防止修旧 Bug 引入新 Bug。
 
@@ -219,3 +219,20 @@
    - 在 `predict_segment_prior`（`s_idx == 0`）与 `absorb_segment`（`reset_s` 且位于 `push_stem` 之前）同步调用 `self.rings.reset()`（原地 `fill` 清零，严格 `0 allocs/byte`），杜绝不调 `reset_session()` 连续切换文档时前序文档词干/语义环槽位跨文档串扰。
 4. **消除 16 次无用 eval Inductor 重编译、释放插件前残留梯度并清零 Run A 12.96 万次同步（P1-2）** — [run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)、[model_flat.py](../../dcpa-train-py/dcpa/model_flat.py)
    - `_train_flat_branch` 在主训计时结束后、9-batch eval 之前立即 `disable_compiled_submodules()` + `del opt; empty_cache(device)`，省去 Run B/C 共 16 次无收益 eval 编译并回收 `~384 MiB` 优化器显存；`freeze_base_for_plugin_training()` 先调 `self.zero_grad(set_to_none=True)` 回收 `~196 MiB` 残留梯度；`_make_batch_stream` 新增 `to_device` 开关，Run A 在 CPU 上完成 `_pack_legacy_varlen_microbatches` 切片后再做单次异步 H2D，彻底清零 129,600 次 GPU 同步。
+
+---
+
+## 十、2026-11-29 深层 Dense-MoE 规格（300M-16L / 650M-20L）、WSD 调度与 L > 8 两层细粒度 Checkpoint
+
+在保持 `48M 5k Killgate` 与 `206M` 8 层路径 **100% 零改动** 的前提下，面向有限预算与旗舰深度扩展，补齐深层 Dense-MoE 双档配置、WSD 调度与深层细粒度显存控制：
+
+1. **新增有限预算甜点档 `DCPA-Flat-300M-16L` Dense-MoE 与旗舰档 `DCPA-Flat-650M-20L` 双栈预设** — [dcpa_flat_300m_v3.yaml](../../configs/v3/dcpa_flat_300m_v3.yaml)、[dcpa_flat_650m_v3.yaml](../../configs/v3/dcpa_flat_650m_v3.yaml)、[interfaces.py](../../dcpa-train-py/dcpa/interfaces.py)、[config.rs](../../dcpa-core-rs/src/flat/config.rs)、[mod.rs](../../dcpa-core-rs/src/flat/mod.rs)、[train_flat.py](../../train/train_flat.py)
+   - **`flat_300m` / `flat_300m_16l`（甜点主推）**：`16L (1+4+8+3)`、`D=768`（`D/L=48.0`）、`K=8`、`local_window_layers=(0, 5, 8, 11)`、`E=8 Top-2`（`shared=1024, routed=768`），实测 **`298.56M` 总可训 / `111.40M` 活跃（`37.3%`）**；`BrainSnapshotV3 = 114.4 KB`（与 8L 206M **严格 0 B 膨胀**）；配 `grad_accum=4`（`524 KB/step`）+ WSD `15%` 余弦退火、`120 GB` 起飞流（可中途零浪费续训至 `240 GB`）。
+   - **`flat_650m` / `flat_650m_20l`（大预算旗舰）**：`20L (1+5+10+4)`、`D=1024`（`D/L=51.2`）、`K=10`、`local_window_layers=(0, 6, 9, 12, 15)`、`E=8 Top-2`（`shared=1280, routed=1024`），实测 **`655.10M` 总可训 / `237.45M` 活跃（`36.2%`）**、`BrainSnapshotV3 = 179,498 B (175.3 KiB)`；同步将配置注释对齐为与 `wsd_lr_multiplier` 实现一致的 `cosine-decay`，并在 `CorticalStackFlat` 启用 `n_layers > 8` 残差深度初始化缩放 `sqrt(8 / L)`（8L 路径保持 `1.0` 零漂移）。
+   - 双栈配置校验同步支持可配置 `local_window_layers`（要求第 0 层与预测段层合法）、`top_k_experts <= 8`、`train_flat.py` 接入 `lr_schedule: wsd` 与 `grad_checkpoint: auto`（覆盖 `cfg.n_layers > 8`）。
+2. **`CorticalStackFlat` 深层（`n_layers > 8`）每 2 层细粒度 Checkpoint 与 `fullgraph=True` 静态编译分块** — [cortical_moe.py](../../dcpa-train-py/dcpa/modules/cortical_moe.py)、[test_flat_v3_interfaces.py](../../tests/test_flat_v3_interfaces.py)
+   - 当 `cfg.n_layers > 8` 时启用 `_deep_chunked_ckpt`：将 `post_g1` 与 `predict` 自动切分为静态 2 层块（16L 为 `post_g1: [(1,3),(3,5)]`、`pred: [(5,7),(7,9),(9,11),(11,13)]`；20L 为 `post_g1: [(1,3),(3,5),(5,6)]`、`pred: [(6,8),(8,10),(10,12),(12,14),(14,16)]`）+ 独立 `_forward_refine_only_impl` 精修块，确保任意块反向重算最多同时驻留 **2 层全量层 + 至多 1 层局部窗口层**，`tau_think` EMA 仍在 checkpoint 外单次更新；`n_layers <= 8`（`48M / 206M / micro`）走原 4 块路径 **100% 比特级零改动**。
+   - **实测验证**：
+     - `16L-micro` 保存激活：`85.36 MB -> 12.65 MB`（**-85.2%**），`loss_diff = 0.00e+00`，`tau_think` 与全参数梯度完全对齐，`torch.compile(backend="aot_eager", fullgraph=True, dynamic=False)` 零图断且零 `_orig_mod.` 键污染；
+     - `20L-micro` 保存激活：`98.23 MB -> 12.72 MB`（**-87.1%**），`loss_diff = 0.00e+00`；
+     - 全量回归：`cargo check -p dcpa-core-rs --no-default-features`（0 警告）、`cargo test --workspace`（14/14）、全套 pytest（**59/59**，含 `test_flat_300m_16l`、`test_flat_650m_20l`、`test_flat_ws1..ws6`、`test_sanity`）、Gate 6 跨栈对齐（`cos_sim=1.0000000`, `0 allocs/byte`, `anchor_drift=0.000e0`）、`run_flat_killgate_5k.py --smoke` 与 `train_flat.py --smoke --config configs/v3/dcpa_flat_300m_v3.yaml` 全数通过。

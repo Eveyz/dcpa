@@ -90,7 +90,9 @@ def build_flat_config_from_yaml(raw: dict[str, Any], preset_override: Optional[s
         base = DCPAFlatConfig.flat_48m()
     elif preset_name == "flat_206m":
         base = DCPAFlatConfig.flat_206m()
-    elif preset_name == "flat_650m":
+    elif preset_name in ("flat_300m", "flat_300m_16l"):
+        base = DCPAFlatConfig.flat_300m()
+    elif preset_name in ("flat_650m", "flat_650m_20l"):
         base = DCPAFlatConfig.flat_650m()
     else:
         raise ValueError(f"Unknown DCPA-Flat preset: {preset_name!r}")
@@ -165,6 +167,24 @@ def cosine_lr_multiplier(step: int, warmup_steps: int, total_steps: int, min_rat
         return float(step + 1) / float(warmup_steps)
     denom = max(total_steps - warmup_steps, 1)
     prog = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
+    return float(min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog)))
+
+
+def wsd_lr_multiplier(
+    step: int,
+    warmup_steps: int,
+    total_steps: int,
+    min_ratio: float = 0.05,
+    decay_fraction: float = 0.15,
+) -> float:
+    """Warmup-Stable-Decay (WSD) schedule: linear warmup -> constant peak -> cosine/sqrt gold decay."""
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    decay_steps = max(1, int(round(float(total_steps) * max(0.01, min(0.50, float(decay_fraction))))))
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return 1.0
+    prog = min(1.0, max(0.0, float(step - decay_start) / float(max(total_steps - decay_start, 1))))
     return float(min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog)))
 
 
@@ -367,7 +387,7 @@ def evaluate_val_bpc(
 def main() -> None:
     ap = argparse.ArgumentParser(description="DCPA-Flat v3.3 Production 5-Stage Trainer")
     ap.add_argument("--config", default="configs/v3/dcpa_flat_206m_v3.yaml")
-    ap.add_argument("--preset", default=None, help="Optional override: flat_micro | flat_48m | flat_206m | flat_650m")
+    ap.add_argument("--preset", default=None, help="Optional override: flat_micro | flat_48m | flat_206m | flat_300m | flat_650m")
     ap.add_argument("--data-dir", default=None, help="Local NVMe dir containing train.bin/train.idx/val.bin/val.idx")
     ap.add_argument("--cap-data-dir", default=None, help="Optional NVMe dir containing cap_* shards")
     ap.add_argument("--sft-data-dir", default=None, help="Optional NVMe dir containing sft_train.bin/idx")
@@ -412,6 +432,8 @@ def main() -> None:
     total_steps = 4 if args.smoke else int(args.total_steps or t_cfg.get("total_steps", 100_000))
     warmup_steps = 1 if args.smoke else int(t_cfg.get("warmup_steps", 2000))
     min_lr_ratio = float(t_cfg.get("min_lr_ratio", 0.10))
+    lr_schedule_mode = str(t_cfg.get("lr_schedule", "cosine")).strip().lower()
+    wsd_decay_frac = float(t_cfg.get("wsd_decay_fraction", 0.15))
     grad_accum = 1 if args.smoke else int(args.grad_accum_steps or hw_cfg.get("grad_accum_steps", 1))
     eval_every = 2 if args.smoke else int(t_cfg.get("eval_every_steps", 1000))
     save_every_steps = 2 if args.smoke else int(t_cfg.get("save_every_steps", 1000))
@@ -428,8 +450,8 @@ def main() -> None:
         elif gc_mode in ("off", "false", "0", "no"):
             use_ckpt = False
         else:
-            # Auto-enable Carrier chunk checkpointing on <= 40GB GPUs OR >= 206M models (saves ~30.2 GB FP32!)
-            use_ckpt = bool(device.type == "cuda" and (hw.vram_gb < 45.0 or cfg.d_concept >= 768))
+            # Auto-enable chunk checkpointing on <= 40GB GPUs OR >= 206M / deep (>8L) models
+            use_ckpt = bool(device.type == "cuda" and (hw.vram_gb < 45.0 or cfg.d_concept >= 768 or cfg.n_layers > 8))
 
     schedule = build_stage_schedule(raw_yaml, total_steps=total_steps, cfg=cfg)
     if args.smoke:
@@ -566,7 +588,18 @@ def main() -> None:
             cfg.grid_segs = st.grid_segs
 
             # Smooth stage-transition micro-warmup (prevents cold-layer gradient shock on Stage 1->2 & 3->4)
-            lr_mult = cosine_lr_multiplier(step, warmup_steps=warmup_steps, total_steps=total_steps, min_ratio=min_lr_ratio)
+            if lr_schedule_mode == "wsd":
+                lr_mult = wsd_lr_multiplier(
+                    step,
+                    warmup_steps=warmup_steps,
+                    total_steps=total_steps,
+                    min_ratio=min_lr_ratio,
+                    decay_fraction=wsd_decay_frac,
+                )
+            else:
+                lr_mult = cosine_lr_multiplier(
+                    step, warmup_steps=warmup_steps, total_steps=total_steps, min_ratio=min_lr_ratio
+                )
             if not args.smoke and stage_enter_step > 0 and (step - stage_enter_step) < 500:
                 stage_ramp = float(step - stage_enter_step + 1) / 500.0
                 lr_mult *= 0.1 + 0.9 * stage_ramp

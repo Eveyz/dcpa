@@ -388,6 +388,7 @@ def test_pluggable_moe_zero_drift_hot_mount_and_balance_bias() -> None:
     x_batch = torch.stack([u_non_target * 2.0, -u_target * 1.5, u_target * 2.0], dim=0)  # [3, D]
     with torch.no_grad():
         y_base, counts_base = moe(x_batch)
+        y_nt_ref, _ = moe(x_batch[:2])
 
     # Mount plugin pack keyed on +u_target with tau = 0.50 (> 0.35) and non-zero w_d
     pack = PluginExpertPack(
@@ -413,9 +414,11 @@ def test_pluggable_moe_zero_drift_hot_mount_and_balance_bias() -> None:
     assert delta_target > 1e-4, f"Expected non-zero injection on target input, got {delta_target}"
 
     # Pure non-target batch exercises the 0-FLOP early skip path in eval mode
+    # Compare at identical batch size N=2 for strict bit-exactness (x86_64 MKL SGEMM tiling can differ 1 ULP between N=2 vs N=3)
     with torch.no_grad():
-        y_nt_base, _ = moe(x_batch[:2])
-    assert torch.equal(y_nt_base, y_base[:2])
+        y_nt_mounted, _ = moe(x_batch[:2])
+    assert torch.equal(y_nt_mounted, y_nt_ref)
+    assert torch.allclose(y_nt_mounted, y_base[:2], atol=1e-6)
 
     # Unmount restores bit-exact baseline on ALL inputs (including target!)
     assert moe.unmount_expert_pack("sql_pack_v1") is True

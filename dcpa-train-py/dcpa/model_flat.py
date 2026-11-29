@@ -604,14 +604,15 @@ class DCPAModelFlat(nn.Module):
             seg_v_denom = seg_v_f.sum().clamp_min(1.0)
 
             # JEPA predictive target loss using parameter-free Unit-RMSNorm (norm = sqrt(D), O(1) MSE, collapse-proof)
-            jepa_hat = self._unit_rmsnorm(self.jepa_pred(pred_out.z_hat), eps=cfg.eps)
+            # Explicitly cast `.float()` inside fp32_island so outer CUDA BF16 autocast never hits BFloat16 != float!
+            jepa_hat = self._unit_rmsnorm(self.jepa_pred(pred_out.z_hat.float()), eps=cfg.eps)
             jepa_tgt = self._unit_rmsnorm(x3.detach(), eps=cfg.eps)
             seg_jepa_err = (jepa_hat - jepa_tgt).pow(2).mean(dim=-1)  # [P, S] O(1)
             loss_jepa = (seg_jepa_err * seg_v_f).sum() / seg_v_denom
 
             # Decoupled pre-refinement (L6) JEPA difficulty term to avoid L7-L8 thermostat feedback
             with torch.no_grad():
-                jepa_hat_6 = self._unit_rmsnorm(self.jepa_pred(pred_out.z_hat_6.detach()), eps=cfg.eps)
+                jepa_hat_6 = self._unit_rmsnorm(self.jepa_pred(pred_out.z_hat_6.detach().float()), eps=cfg.eps)
                 seg_jepa_err_6 = (jepa_hat_6 - jepa_tgt).pow(2).mean(dim=-1)
 
             # R5: Self-supervised cognitive uncertainty regression target from per-segment NLL + pre-refine JEPA error

@@ -181,6 +181,7 @@ class _BatchStreamPool:
         domain_weights: Optional[dict[int, float]],
         seed: int,
         smoke: bool,
+        resume_salt: int = 0,
     ) -> None:
         self.data_dir = data_dir
         self.cap_data_dir = cap_data_dir
@@ -188,8 +189,9 @@ class _BatchStreamPool:
         self.cfg = cfg
         self.domain_weights = domain_weights
         self.seed = int(seed)
+        self.resume_salt = int(resume_salt)
         self.smoke = bool(smoke)
-        self._rng = random.Random(seed + 1337)
+        self._rng = random.Random(self.seed + 1337 + self.resume_salt)
         self._iter_cache: dict[tuple[str, int, int], Iterator[StaticGridBatch]] = {}
 
         self.cap_pairs: list[tuple[Path, Path]] = []
@@ -235,7 +237,7 @@ class _BatchStreamPool:
             num_batches=None,
             num_workers=nw,
             pin_memory=use_cuda_workers,
-            seed=self.seed + salt,
+            seed=self.seed + salt + self.resume_salt,
         )
         return iter(loader)
 
@@ -381,7 +383,8 @@ def main() -> None:
         elif gc_mode in ("off", "false", "0", "no"):
             use_ckpt = False
         else:
-            use_ckpt = bool(device.type == "cuda" and hw.vram_gb < 45.0)
+            # Auto-enable Carrier chunk checkpointing on <= 40GB GPUs OR >= 206M models (saves ~30.2 GB FP32!)
+            use_ckpt = bool(device.type == "cuda" and (hw.vram_gb < 45.0 or cfg.d_concept >= 768))
 
     schedule = build_stage_schedule(raw_yaml, total_steps=total_steps, cfg=cfg)
     if args.smoke:
@@ -482,11 +485,12 @@ def main() -> None:
         domain_weights=domain_weights,
         seed=args.seed,
         smoke=args.smoke,
+        resume_salt=int(start_step) * 9973,
     )
 
     metrics_jsonl = logs_dir / "metrics_flat.jsonl"
     active_stage_mode: Optional[FlatStageMode] = None
-    stage_enter_step: int = start_step
+    stage_enter_step: int = resolve_stage_for_step(schedule, start_step).start_step
     win_bytes = 0
     win_t0 = time.perf_counter()
 
@@ -666,15 +670,16 @@ def main() -> None:
         # Auto-export Rust-ready Flat v3.3 weights on completion (unwrap any torch.compile wrappers first)
         model.disable_compiled_submodules()
         export_dir = Path(args.export_dir) if args.export_dir else (local_cache / "export")
+        # Always export FP32 weights so DG orthogonal buffers (`q_rot/r_lex/r_sem`) & Rust Gate 6 golden match <1e-5
         export_paths = export_flat_v3_and_golden(
             model,
             export_dir,
-            export_dtype=torch.bfloat16 if use_bf16 else torch.float32,
+            export_dtype=torch.float32,
         )
         print(f"[Export] Saved Rust-ready Flat v3.3 bundle -> {export_dir}", flush=True)
         if args.drive_export_dir:
             d_exp = Path(args.drive_export_dir)
-            for k in ("config", "weights", "meta"):
+            for k in ("config", "weights", "golden", "meta"):
                 if k in export_paths:
                     sync_file_to_drive(export_paths[k], d_exp, dest_name=export_paths[k].name)
             print(f"[Export] Mirrored Flat v3.3 export to Drive -> {d_exp}", flush=True)

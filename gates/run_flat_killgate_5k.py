@@ -53,7 +53,14 @@ from dcpa.interfaces import (
 from dcpa.model import DCPAModel
 from dcpa.model_flat import DCPAModelFlat
 from dcpa.train_plugin import train_additive_plugin_pack
-from utils.device import amp_autocast, configure_cuda_tf32, get_device, is_bf16_enabled, synchronize
+from utils.device import (
+    amp_autocast,
+    configure_cuda_tf32,
+    detect_hardware_profile,
+    get_device,
+    is_bf16_enabled,
+    synchronize,
+)
 
 
 @dataclass
@@ -176,10 +183,13 @@ def _eval_flat_bpc(model: DCPAModelFlat, batches: list[StaticGridBatch], *, use_
 def _legacy_lane_inputs(b: StaticGridBatch, num_lang_domains: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extract pad-masked `(raw_bytes, true_lane_lang_ids, valid_loss_weights)` for fair Run A legacy evaluation."""
     raw = b.x_bytes
+    T = raw.shape[1]
     first_doc_ids = b.doc_id_byte[:, 0].clamp(0, b.doc_meta.shape[0] - 1).to(torch.long)
     langs = b.doc_meta[first_doc_ids, 0].to(dtype=torch.long).clamp(0, num_lang_domains - 1)
-    # Strictly zero out lane-tail 0x00 padding AND multi-doc stitch boundaries for fair apples-to-apples CE!
-    valid_mask = (b.doc_id_byte >= 0).float() * b.loss_weight.float()
+    # Strictly zero out lane-tail 0x00 padding AND embedded multi-doc stitch first bytes (t > 0) for fair CE!
+    pos_gt0 = torch.arange(T, device=raw.device) > 0
+    is_stitch_start = b.doc_start_byte & pos_gt0.unsqueeze(0)
+    valid_mask = ((b.doc_id_byte >= 0) & (~is_stitch_start)).float() * b.loss_weight.float()
     return raw, langs, valid_mask
 
 
@@ -309,6 +319,7 @@ def _train_flat_branch(
     device: torch.device,
     use_bf16: bool = False,
     compile_chunks: bool = False,
+    use_checkpoint: bool = False,
 ) -> tuple[DCPAModelFlat, RunMetrics]:
     """Train one DCPA-Flat branch starting from the shared Step-800 sensory warmup snapshot."""
     torch.manual_seed(42)
@@ -340,7 +351,7 @@ def _train_flat_branch(
         _apply_micro_warmup(opt, base_lrs, s_idx, lr_warmup)
         opt.zero_grad(set_to_none=True)
         with amp_autocast(device, enabled=use_bf16):
-            out = model(b, stage="cortex", hip_enabled=False)
+            out = model(b, stage="cortex", hip_enabled=False, use_checkpoint=use_checkpoint)
         out.loss_total.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
         opt.step()
@@ -394,20 +405,39 @@ def _train_legacy_branch(
     steps: int,
     device: torch.device,
     use_bf16: bool = False,
+    warmup_steps: int = 0,
+    warmup_factory: Any = None,
 ) -> RunMetrics:
-    """Run A: legacy `DCPAModel` baseline over the same pad-masked data stream & steps."""
+    """Run A: legacy `DCPAModel` baseline over matching sensory warmup + pad/stitch-masked stream."""
     torch.manual_seed(42)
     model = DCPAModel(legacy_cfg).to(device=device)
     model.train()
     opt = _make_adamw(model.parameter_groups(), device)
     base_lrs = [float(pg["lr"]) for pg in opt.param_groups]
-    lr_warmup = min(200, max(1, int(steps) // 10)) if int(steps) >= 20 else 0
 
+    # Matched Stage-A sensory warmup on the identical seed_offset=0 stream for apples-to-apples budget vs Run B/C
+    if warmup_steps > 0 and warmup_factory is not None:
+        for b in warmup_factory(warmup_steps):
+            raw, langs, lw = _legacy_lane_inputs(b, legacy_cfg.num_lang_domains)
+            opt.zero_grad(set_to_none=True)
+            with amp_autocast(device, enabled=use_bf16):
+                out = model(raw, lang_ids=langs, stage="A", use_broca_cq=False, loss_weights=lw)
+            out.loss_total.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), legacy_cfg.grad_clip_norm)
+            opt.step()
+
+    lr_warmup = min(200, max(1, int(steps) // 10)) if int(steps) >= 20 else 0
     total_bytes = 0
+    steady_bytes = 0
+    steady_start = min(20, max(0, int(steps) // 5))
     synchronize(device)
     t0 = time.perf_counter()
-    last_loss = 0.0
+    t_steady = t0
+    last_loss_t: Optional[torch.Tensor] = None
     for s_idx, b in enumerate(batch_factory(steps)):
+        if s_idx == steady_start:
+            synchronize(device)
+            t_steady = time.perf_counter()
         _apply_micro_warmup(opt, base_lrs, s_idx, lr_warmup)
         raw, langs, lw = _legacy_lane_inputs(b, legacy_cfg.num_lang_domains)
         opt.zero_grad(set_to_none=True)
@@ -416,18 +446,23 @@ def _train_legacy_branch(
         out.loss_total.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), legacy_cfg.grad_clip_norm)
         opt.step()
-        total_bytes += int(raw.numel())
-        last_loss = float(out.loss_lang.item())
+        n_b = int(raw.numel())
+        total_bytes += n_b
+        if s_idx >= steady_start:
+            steady_bytes += n_b
+        last_loss_t = out.loss_lang.detach()
 
     synchronize(device)
-    dt = max(time.perf_counter() - t0, 1e-6)
-    kb_s = (total_bytes / 1024.0) / dt
+    t_end = time.perf_counter()
+    kb_s = (total_bytes / 1024.0) / max(t_end - t0, 1e-6)
+    steady_kb_s = (steady_bytes / 1024.0) / max(t_end - t_steady, 1e-6) if steady_bytes > 0 else kb_s
+    last_loss = float(last_loss_t.item()) if last_loss_t is not None else 0.0
 
     return RunMetrics(
         name="Run_A_Legacy_Baseline",
         steps_run=int(steps),
         avg_kb_s=kb_s,
-        steady_kb_s=kb_s,
+        steady_kb_s=steady_kb_s,
         train_bpc_final=last_loss / math.log(2.0),
         val_bpc_en_zh=_eval_legacy_bpc(model, val_en_zh, use_bf16=use_bf16),
         val_bpc_code=_eval_legacy_bpc(model, val_code, use_bf16=use_bf16),
@@ -455,6 +490,8 @@ def run_killgate(
     device = torch.device("cpu") if smoke else get_device()
     configure_cuda_tf32(device, allow=True)
     use_bf16 = False if smoke else is_bf16_enabled(device, enabled=True)
+    hw = detect_hardware_profile(preferred="cpu" if smoke else "auto")
+    use_ckpt = bool(not smoke and device.type == "cuda" and hw.vram_gb < 45.0)
     if smoke:
         cfg_c = DCPAFlatConfig.flat_micro()
         cfg_b = DCPAFlatConfig.flat_micro()
@@ -538,9 +575,18 @@ def run_killgate(
     del warmup_model, w_opt
 
     # Three-way homologous fork on identical deterministic post-warmup stream (seed_offset=1000)
+    warmup_stream = lambda n: _train_stream(n, seed_offset=0)
     fork_stream = lambda n: _train_stream(n, seed_offset=1000)
     run_a = _train_legacy_branch(
-        legacy_cfg, fork_stream, val_en_zh, val_code, steps=eff_steps, device=device, use_bf16=use_bf16
+        legacy_cfg,
+        fork_stream,
+        val_en_zh,
+        val_code,
+        steps=eff_steps,
+        device=device,
+        use_bf16=use_bf16,
+        warmup_steps=eff_warmup,
+        warmup_factory=warmup_stream,
     )
     _, run_b = _train_flat_branch(
         "Run_B_Flat_Pure_K8",
@@ -553,6 +599,7 @@ def run_killgate(
         device=device,
         use_bf16=use_bf16,
         compile_chunks=(compile_chunks and not smoke),
+        use_checkpoint=use_ckpt,
     )
     model_c, run_c = _train_flat_branch(
         "Run_C_Flat_W128_3Layer",
@@ -565,6 +612,7 @@ def run_killgate(
         device=device,
         use_bf16=use_bf16,
         compile_chunks=(compile_chunks and not smoke),
+        use_checkpoint=use_ckpt,
     )
 
     # Unwrap compiled submodules before variable-shape Gate B (P=2, S=512) & Gate E plugin training
@@ -587,9 +635,29 @@ def run_killgate(
         experts_per_layer=1,
     )
 
+    cmp_dict = {
+        "run_c_vs_a_en_zh_bpc_delta": run_a.val_bpc_en_zh - run_c.val_bpc_en_zh,
+        "run_c_vs_a_code_bpc_delta": run_a.val_bpc_code - run_c.val_bpc_code,
+        "run_c_vs_b_en_zh_bpc_delta": run_b.val_bpc_en_zh - run_c.val_bpc_en_zh,
+        "run_c_vs_b_code_bpc_delta": run_b.val_bpc_code - run_c.val_bpc_code,
+    }
+    gate_verdicts = {
+        "gate_a_overflow": bool(run_c.overflow_byte_ratio < 0.01),
+        "gate_b_stability": bool(gate_b["passed"]),
+        "gate_c_slots_balance": bool(run_c.empty_write_rate >= 0.85 and run_c.expert_cv <= 0.35),
+        "gate_d_bpc_and_unc": bool(
+            cmp_dict["run_c_vs_a_en_zh_bpc_delta"] >= 0.20
+            and cmp_dict["run_c_vs_a_code_bpc_delta"] >= 0.15
+            and run_c.unc_nll_corr >= 0.25
+        ),
+        "gate_e_zero_drift": bool(plugin_report.passed_zero_drift),
+    }
+    gate_verdicts["all_passed"] = all(gate_verdicts.values())
+
     summary: dict[str, Any] = {
         "mode": "smoke" if smoke else "full_5k",
         "device": str(device),
+        "use_checkpoint": use_ckpt,
         "param_counts_run_c": model_c.count_parameters(),
         "runs": {
             "run_a": asdict(run_a),
@@ -598,12 +666,8 @@ def run_killgate(
         },
         "gate_b_stress": gate_b,
         "gate_e_plugin": asdict(plugin_report),
-        "comparisons": {
-            "run_c_vs_a_en_zh_bpc_delta": run_a.val_bpc_en_zh - run_c.val_bpc_en_zh,
-            "run_c_vs_a_code_bpc_delta": run_a.val_bpc_code - run_c.val_bpc_code,
-            "run_c_vs_b_en_zh_bpc_delta": run_b.val_bpc_en_zh - run_c.val_bpc_en_zh,
-            "run_c_vs_b_code_bpc_delta": run_b.val_bpc_code - run_c.val_bpc_code,
-        },
+        "comparisons": cmp_dict,
+        "gate_verdicts": gate_verdicts,
     }
 
     if out_json:
@@ -643,6 +707,10 @@ def main() -> None:
     print(json.dumps(res, indent=2))
     assert res["gate_b_stress"]["passed"], f"Gate B failed: {res['gate_b_stress']}"
     assert res["gate_e_plugin"]["passed_zero_drift"], f"Gate E zero-drift failed: {res['gate_e_plugin']}"
+    for rkey, rdata in res["runs"].items():
+        assert math.isfinite(rdata["val_bpc_en_zh"]) and math.isfinite(rdata["val_bpc_code"]), (
+            f"Non-finite validation BPC in {rkey}: {rdata}"
+        )
 
 
 if __name__ == "__main__":

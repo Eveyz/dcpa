@@ -149,3 +149,22 @@
 ### 留待 5k 门禁通过后、206M 五阶段大训前实施（不阻塞 5k 门禁）
 - **Stage 4 海马体 35GB Autograd 显存炸弹排雷**：利用 `evict_weight` 严格仅 `(u*, v*)` 2 槽非零的数学性质，将理解侧缓冲与表达侧三角求解从 `K=8` 无损化简为 `2` 槽（显存降 4 倍、表达侧求解从 `256³` 降为 `64³`），叠加 `C=32` 块级 Checkpointing、删死张量 `prec_bu_seq`、以及 `is_assim` 保护高显著度 `elig_f`（同步 Rust `absorb_segment`）。
 - **Stage 4 Window Dropout / 长距 Wug 混采** + **Stage 5 同步冻结 `sgsc.theta_raw` 与词干投影** + **Stage 4 海马体新解冻参数组 2x–3x LR 补偿**。
+
+---
+
+## 六、2026-11-29 上卡前实测专项排雷（6 项纯 Python 硬伤修复）
+
+在切付费 GPU（L4 / A100 / RTX Pro 6000）跑 5k 门禁前，通过严格去噪实测审查定位并清除了以下 6 项确定性缺陷（全部纯 Python，零 Rust/权重格式改动）：
+
+1. **修复 CUDA BF16 首步必崩（P0-1）** — [model_flat.py](../../dcpa-train-py/dcpa/model_flat.py)
+   - `with fp32_island(device):` 内 `self.jepa_pred(pred_out.z_hat)` 与 `self.jepa_pred(pred_out.z_hat_6.detach())` 显式补齐 `.float()`，彻底消除外层 BF16 autocast 切入 `cortex / hippocampus / full` 时的 `RuntimeError: BFloat16 != float`。
+2. **修复 CUDA 导出截断破坏 `q_rot` 正交性与 Drive 漏传 `golden.safetensors`（P0-2）** — [train_flat.py](../../train/train_flat.py)
+   - `export_flat_v3_and_golden` 固定 `export_dtype=torch.float32`，保住海马体正交投影矩阵 `q_rot/r_lex/r_sem` 精度与 Rust `dcpa-cli verify-golden-flat` `< 1e-5` 校验；Drive 同步清单补回 `"golden"`。
+3. **补齐 5k Killgate 的 Run A 公平性与门禁裁决输出（P0-3）** — [run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)
+   - `_legacy_lane_inputs` 遮蔽内嵌文档拼接首字节 `doc_start_byte & (pos > 0)`；Run A 增加与 Run B/C 对等的 `eff_warmup` 步 `stage="A"` 同流预热并移除热循环每步 `.item()` 同步（省去 5,000 次阻塞 D2H）；JSON 报告新增 `gate_verdicts`（Gates A–E 达标布尔表）并断言非 NaN。
+4. **修复 Colab `--resume auto` 重复喂首段语料与误触 500 步 LR 塌陷（P0-4）** — [train_flat.py](../../train/train_flat.py)
+   - `_BatchStreamPool` 混入 `resume_salt = start_step * 9973` 使每次断点续训生成独立随机文档置换；`stage_enter_step` 改为 `resolve_stage_for_step(schedule, start_step).start_step`。
+5. **扩大 `Carrier G1/G2` 检查点自动保护（P1-1，净省 ~30.2 GB）** — [train_flat.py](../../train/train_flat.py)、[run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)
+   - `train_flat.py` 在 `hw.vram_gb < 45.0 or cfg.d_concept >= 768` 时自动开启 `use_checkpoint=True`（206M 在 A100 80G / RTX Pro 6000 96G 上净省 `30.16 GB` FP32 激活）；`run_flat_killgate_5k.py` 在 `< 45 GB` 显卡（如 L4 24GB）自动开启 `use_checkpoint=True` 防 5k OOM。
+6. **消除 `update_balance_bias` 每步 8 次隐藏 GPU 同步（P1-2）** — [cortical_moe.py](../../dcpa-train-py/dcpa/modules/cortical_moe.py)
+   - 用纯设备端 `torch.where(total > 0.0, cand, ...)` 替代 `float(c.sum())`，100% 位级等价并省去 206M 训练期约 `2.44M` 次 `cudaStreamSynchronize`。

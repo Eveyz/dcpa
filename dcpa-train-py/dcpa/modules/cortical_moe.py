@@ -228,16 +228,14 @@ class DecoupledPluggableMoE(nn.Module):
 
     @torch.no_grad()
     def update_balance_bias(self, counts: torch.Tensor, lr: Optional[float] = None) -> None:
-        """Update non-grad selection-only balance bias `b_bal` from observed per-expert token counts."""
+        """Update non-grad selection-only balance bias `b_bal` on-device (zero host-device sync!)."""
         step_lr = float(self.router_bias_lr if lr is None else lr)
         c = counts.detach().to(device=self.b_bal.device, dtype=torch.float32)
-        total = float(c.sum())
-        if total <= 0.0:
-            return
+        total = c.sum()
         target = total / float(self.num_experts)
-        updated = self.b_bal.float() + step_lr * torch.sign(target - c)
-        updated = (updated - updated.mean()).clamp(-2.0, 2.0)
-        self.b_bal.copy_(updated.to(self.b_bal.dtype))
+        cand = self.b_bal.float() + step_lr * torch.sign(target - c)
+        cand = (cand - cand.mean()).clamp(-2.0, 2.0)
+        self.b_bal.copy_(torch.where(total > 0.0, cand, self.b_bal.float()).to(self.b_bal.dtype))
 
     def _compute_plugin_residual(self, x_n: torch.Tensor, base_dtype: torch.dtype) -> torch.Tensor:
         """Compute strictly orthogonal additive dead-zone plugin residual `[N, D]`."""

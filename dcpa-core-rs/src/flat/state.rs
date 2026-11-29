@@ -311,6 +311,7 @@ pub struct BrainSnapshotV3 {
     pub sgsc: FlatSgscState,
     pub g1: CarrierGraphStateRs,
     pub g2: CarrierGraphStateRs,
+    pub elig: FlatEligState,
     pub rings: FlatRingState,
     pub prev_rot_stem: Vec<f32>, // [d_s]
     pub prev_x3: Vec<f32>,       // [D]
@@ -324,6 +325,7 @@ impl BrainSnapshotV3 {
             sgsc: FlatSgscState::new(cfg),
             g1: CarrierGraphStateRs::new(cfg),
             g2: CarrierGraphStateRs::new(cfg),
+            elig: FlatEligState::new(cfg),
             rings: FlatRingState::new(cfg),
             prev_rot_stem: vec![0.0f32; cfg.d_s],
             prev_x3: vec![0.0f32; cfg.d_concept],
@@ -337,6 +339,7 @@ impl BrainSnapshotV3 {
         self.sgsc.copy_from(&src.sgsc);
         self.g1.copy_from(&src.g1);
         self.g2.copy_from(&src.g2);
+        self.elig.copy_from(&src.elig);
         self.rings.copy_from(&src.rings);
         self.prev_rot_stem.copy_from_slice(&src.prev_rot_stem);
         self.prev_x3.copy_from_slice(&src.prev_x3);
@@ -350,6 +353,8 @@ impl BrainSnapshotV3 {
         let single_carrier =
             cfg.k_slots * cfg.d_concept * 2 + cfg.k_slots * cfg.k_slots * cfg.d_r * 2 + cfg.k_slots * 4 + 1;
         let carriers_bytes = 2 * single_carrier;
+        // Per-slot eligibility traces paired 1-to-1 with G2 slots (u16 idx + bf16 val + bf16 f + f32 eta)
+        let elig_bytes = cfg.k_slots * cfg.s_active * 4 + cfg.k_slots * cfg.d_s * 2 + cfg.k_slots * 4;
         let stem_ring_bytes = cfg.window_size * cfg.d_s * 2;
         let sem_ring_bytes = if cfg.share_stem_ring {
             0
@@ -362,6 +367,7 @@ impl BrainSnapshotV3 {
         let scalar_bytes = 8;
         sgsc_bytes
             + carriers_bytes
+            + elig_bytes
             + stem_ring_bytes
             + sem_ring_bytes
             + ring_meta_bytes

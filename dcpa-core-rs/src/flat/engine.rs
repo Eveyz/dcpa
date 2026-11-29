@@ -171,6 +171,7 @@ impl DcpaFlatEngine {
         snap.sgsc.copy_from(&self.sgsc);
         snap.g1.copy_from(&self.g1);
         snap.g2.copy_from(&self.g2);
+        snap.elig.copy_from(&self.elig);
         snap.rings.copy_from(&self.rings);
         snap.prev_rot_stem.copy_from_slice(&self.prev_stem);
         snap.prev_x3.copy_from_slice(&self.prev_x3);
@@ -184,6 +185,7 @@ impl DcpaFlatEngine {
         self.sgsc.copy_from(&snap.sgsc);
         self.g1.copy_from(&snap.g1);
         self.g2.copy_from(&snap.g2);
+        self.elig.copy_from(&snap.elig);
         self.rings.copy_from(&snap.rings);
         self.prev_stem.copy_from_slice(&snap.prev_rot_stem);
         self.prev_x3.copy_from_slice(&snap.prev_x3);

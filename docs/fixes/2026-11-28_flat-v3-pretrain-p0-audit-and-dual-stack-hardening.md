@@ -168,3 +168,20 @@
    - `train_flat.py` 在 `hw.vram_gb < 45.0 or cfg.d_concept >= 768` 时自动开启 `use_checkpoint=True`（206M 在 A100 80G / RTX Pro 6000 96G 上净省 `30.16 GB` FP32 激活）；`run_flat_killgate_5k.py` 在 `< 45 GB` 显卡（如 L4 24GB）自动开启 `use_checkpoint=True` 防 5k OOM。
 6. **消除 `update_balance_bias` 每步 8 次隐藏 GPU 同步（P1-2）** — [cortical_moe.py](../../dcpa-train-py/dcpa/modules/cortical_moe.py)
    - 用纯设备端 `torch.where(total > 0.0, cand, ...)` 替代 `float(c.sum())`，100% 位级等价并省去 206M 训练期约 `2.44M` 次 `cudaStreamSynchronize`。
+
+---
+
+## 七、2026-11-29 L4/A100/96G 显存悬崖与 Gate E / Run A / Rust 快照闭环修复（5 项）
+
+针对 5k 门禁上卡前的仿射精确显存审计，彻底消除连 80G/96G 显卡也会触发 OOM 的 Gate E 炸弹以及 L4 24GB 显存悬崖：
+
+1. **修复 Gate E / `train_plugin.py` 触发 `30–357 GiB` 显存爆炸（P0-1）** — [cortical_moe.py](../../dcpa-train-py/dcpa/modules/cortical_moe.py)、[train_plugin.py](../../dcpa-train-py/dcpa/train_plugin.py)
+   - 为 `DecoupledPluggableMoE` 的逐行索引路径 `w_gu_f[e_ids]` 增加 `and not torch.is_grad_enabled() and N <= 256` 守卫（保住 Gate 6 单步/小流式对齐，把 `N=20,480` 全部切回只保存 `12 MiB` 权重视图的静态 BMM）；同时在插件早退检测加 `not torch.is_grad_enabled()` 消除插件训练每步 16 次 D2H 同步；`train_plugin.py` 在 CUDA 上透传 `use_checkpoint=True`。
+2. **重构 Run A 旧基线为原生 `B=1` 变长微批 + 关 Trace/Sync（P0-2）** — [run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)
+   - 新增 `_pack_legacy_varlen_microbatches` 将 `StaticGridBatch` 按 8/16 车道微批无损展平为 `(raw_1d, doc_cu_seqlens, doc_lang_ids, doc_style_ids, loss_w_1d)` 并传入 `record_traces=False, sync_metrics=False`（配合 `bcg_grad_checkpointing=True`），激活显存从 `21.5–43.9 GiB` 降至 `3.5–6.9 GiB`，彻底消除 5,800 次同步与 76.6% 语种错配，使 Gate D 与 Run B/C 逐文档、逐字节 100% 公平对齐。
+3. **`CorticalStackFlat` 补齐三段 `use_checkpoint` + 显式释放 `model_b`（P0-3）** — [cortical_moe.py](../../dcpa-train-py/dcpa/modules/cortical_moe.py)、[model_flat.py](../../dcpa-train-py/dcpa/model_flat.py)、[utils/device.py](../../utils/device.py)、[run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)
+   - 为 `forward_pre_g1 / forward_post_g1 / forward_predict_and_refine` 接入 `torch.utils.checkpoint(..., use_reentrant=False)`，并将 `self.tau_think.copy_()` 原地 EMA 更新严格移至 checkpoint 外部（防反传重算双倍更新），`P=32` 动态激活从 `19.76 GiB` 降至 `5.64 GiB`；`utils/device.py` 新增 `empty_cache(device)`（遵守铁律 #1），Run B 结束后立即 `del model_b; empty_cache(device)`。
+4. **对齐 Gate E 真实 SQL 分片与规格书门禁红线（P1-2）** — [run_flat_killgate_5k.py](../../gates/run_flat_killgate_5k.py)
+   - 传入 `--val-bin` 时从真实 `sql_struct`（`lang_id=4`）采样喂给 Gate E，增判 `target_bpc_after < target_bpc_before` 防死插件假通过；正式 5k `gate_verdicts` 与规格书/Colab 面板红线（`steady_kb_s >= 360`, `ovf < 0.001`, `ret64 >= 0.05`, `expert_cv <= 0.15`, `unc_nll_corr >= 0.40`）1-to-1 对齐。
+5. **补齐 Rust `BrainSnapshotV3` 的 `FlatEligState` 快照字段（P1-1）** — [state.rs](../../dcpa-core-rs/src/flat/state.rs)、[engine.rs](../../dcpa-core-rs/src/flat/engine.rs)、[mod.rs](../../dcpa-core-rs/src/flat/mod.rs)
+   - 在 `BrainSnapshotV3`、`capture_snapshot` 与 `restore_snapshot` 中纳入 `elig: FlatEligState`（调用预分配 `copy_from`，严格 `0 allocs/byte`，不改 `.safetensors` 权重格式），杜绝分支回滚后海马体资格迹跨分支错绑。

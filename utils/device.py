@@ -522,6 +522,15 @@ def synchronize(device: torch.device) -> None:
             torch.mps.synchronize()
 
 
+def empty_cache(device: torch.device) -> None:
+    """Release unused accelerator allocator cache safely across CUDA, MPS, and CPU (Iron Law #1)."""
+    if device.type == "cuda" and is_cuda_available():
+        torch.cuda.empty_cache()
+    elif device.type == "mps" and is_mps_available():
+        if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
+
+
 def select_hardware_tier(
     device_type: str,
     vram_gb: float,

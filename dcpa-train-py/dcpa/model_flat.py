@@ -478,6 +478,7 @@ class DCPAModelFlat(nn.Module):
             seg_doc_id=bridge.seg_doc_id,
             seg_end_depth=bridge.seg_end_depth,
             seg_valid=bridge.seg_valid,
+            use_checkpoint=use_checkpoint,
         )
 
         # 3. Carrier G1: free-flowing post-update contractive graph scan
@@ -494,6 +495,7 @@ class DCPAModelFlat(nn.Module):
             g1_out=g1_scan,
             seg_l_reg=bridge.seg_l_reg,
             seg_valid=bridge.seg_valid,
+            use_checkpoint=use_checkpoint,
         )
 
         # 5. Carrier G2 (+ R4 causal chunk-interleaved Hippocampus when enabled)
@@ -555,6 +557,7 @@ class DCPAModelFlat(nn.Module):
             seg_end_depth=bridge.seg_end_depth,
             seg_l_reg=bridge.seg_l_reg,
             seg_valid=bridge.seg_valid,
+            use_checkpoint=use_checkpoint,
         )
 
         # Collect all 8 layers' base expert load counts for post-step non-grad `b_bal` update

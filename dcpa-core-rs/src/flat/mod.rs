@@ -70,6 +70,10 @@ mod tests {
         s1.sgsc.h[0] = 3.25;
         s1.g1.slots[5] = -0.42;
         s1.g2.slot0_pinned = true;
+        s1.elig.elig_idx[3] = 123;
+        s1.elig.elig_val[3] = 0.65;
+        s1.elig.elig_f[5] = -0.33;
+        s1.elig.elig_eta[2] = 0.81;
         s1.rings.ring_pos[3] = 17;
         s1.rings.ring_valid[3] = true;
         s1.prev_rot_stem[1] = 0.77;
@@ -81,6 +85,10 @@ mod tests {
         assert_eq!(s2.sgsc.h[0], 3.25);
         assert_eq!(s2.g1.slots[5], -0.42);
         assert!(s2.g2.slot0_pinned);
+        assert_eq!(s2.elig.elig_idx[3], 123);
+        assert_eq!(s2.elig.elig_val[3], 0.65);
+        assert_eq!(s2.elig.elig_f[5], -0.33);
+        assert_eq!(s2.elig.elig_eta[2], 0.81);
         assert_eq!(s2.rings.ring_pos[3], 17);
         assert!(s2.rings.ring_valid[3]);
         assert_eq!(s2.prev_rot_stem[1], 0.77);

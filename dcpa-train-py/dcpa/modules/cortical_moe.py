@@ -40,6 +40,7 @@ from typing import Any, Literal, Optional, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from dcpa.interfaces import (
     CarrierGraphState,
@@ -258,7 +259,8 @@ class DecoupledPluggableMoE(nn.Module):
             top_g, top_p = torch.topk(g_all, k=k_plug, dim=-1)  # [N, k_plug]
 
         # Eval / single-token streaming fast path: skip ALL plugin matmuls when no plugin activates (0 FLOPs!)
-        if not self.training and not torch.compiler.is_compiling():
+        # Guard with `not torch.is_grad_enabled()` so plugin training never triggers 16 blocking D2H syncs/step.
+        if not self.training and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
             if not bool((top_g > 0.0).any()):
                 return torch.zeros((N, D), device=dev, dtype=base_dtype)
 
@@ -272,7 +274,7 @@ class DecoupledPluggableMoE(nn.Module):
             g_pack = g_selected[:, offset : offset + e_p]  # [N, e_p] fp32
             offset += e_p
 
-            if not self.training and not torch.compiler.is_compiling():
+            if not self.training and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
                 if not bool((g_pack > 0.0).any()):
                     continue
 
@@ -384,8 +386,16 @@ class DecoupledPluggableMoE(nn.Module):
                 .index_add(0, tok_sorted, y_sorted.float() * gate_sorted)
                 .to(x.dtype)
             )
-        elif not self.training and x_n.dtype == torch.float32 and not torch.compiler.is_compiling():
-            # Row-independent fp32 path for exact Gate 6 batch-vs-streaming parity
+        elif (
+            not self.training
+            and not torch.is_grad_enabled()
+            and x_n.dtype == torch.float32
+            and not torch.compiler.is_compiling()
+            and N <= 256
+        ):
+            # Row-independent fp32 path strictly for small Gate 6 / streaming parity (`N <= 256`, no_grad).
+            # Larger eval/plugin grids (e.g. N=20,480 in Gate E) MUST use static `[E, N, D]` BMM below
+            # instead of gathering `w_gu_f[e_ids]` which would materialize 30–315 GiB of duplicated weights!
             y_routed_f = torch.zeros((N, D), device=dev, dtype=torch.float32)
             w_gu_f = self.w_gu.float()
             w_d_f = self.w_d.float()
@@ -1086,10 +1096,16 @@ class CorticalStackFlat(nn.Module):
         seg_doc_id: torch.Tensor,
         seg_end_depth: torch.Tensor,
         seg_valid: torch.Tensor,
+        use_checkpoint: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """L1 (layer 0): causal `W=128` local window over `f_stem` (if enabled) + MoE."""
         fn = self._compiled_pre_g1 if self._compiled_pre_g1 is not None else self._forward_pre_g1_impl
-        x1, counts0 = fn(x0, f_stem, seg_doc_id, seg_end_depth, seg_valid)
+        if use_checkpoint and torch.is_grad_enabled():
+            x1, counts0 = torch_checkpoint(
+                fn, x0, f_stem, seg_doc_id, seg_end_depth, seg_valid, use_reentrant=False
+            )
+        else:
+            x1, counts0 = fn(x0, f_stem, seg_doc_id, seg_end_depth, seg_valid)
         return x1, {"expert_counts": [counts0]}
 
     # ------------------------------------------------------------------
@@ -1104,7 +1120,7 @@ class CorticalStackFlat(nn.Module):
         g1_occ: torch.Tensor,
         seg_l_reg: torch.Tensor,
         seg_valid: torch.Tensor,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor], list[torch.Tensor], torch.Tensor]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
         P, S, _ = x1.shape
         kv_g1 = self.build_graph_kv(g1_slots, g1_edges, g1_occ, which="g1")
         valid_flat = seg_valid.reshape(P * S)
@@ -1126,7 +1142,8 @@ class CorticalStackFlat(nn.Module):
         else:
             c_kv_sem = None
 
-        return x3, c_kv_sem, counts_list, torch.stack(max_slot_attn_list, dim=0).amax(dim=0)
+        counts_stacked = torch.stack(counts_list, dim=0)
+        return x3, c_kv_sem, counts_stacked, torch.stack(max_slot_attn_list, dim=0).amax(dim=0)
 
     def forward_post_g1(
         self,
@@ -1134,14 +1151,27 @@ class CorticalStackFlat(nn.Module):
         g1_out: CarrierScanOut,
         seg_l_reg: torch.Tensor,
         seg_valid: torch.Tensor,
+        use_checkpoint: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], dict[str, Any]]:
         """L2–L3 (layers 1–2): shared `G1` KV graph cross-attention + MoE + optional `c_kv_sem`."""
         fn = self._compiled_post_g1 if self._compiled_post_g1 is not None else self._forward_post_g1_impl
-        x3, c_kv_sem, counts_list, max_slot_attn = fn(
-            x1, g1_out.slots_seq, g1_out.edges_seq, g1_out.occ_seq, seg_l_reg, seg_valid
-        )
+        if use_checkpoint and torch.is_grad_enabled():
+            x3, c_kv_sem, counts_stacked, max_slot_attn = torch_checkpoint(
+                fn,
+                x1,
+                g1_out.slots_seq,
+                g1_out.edges_seq,
+                g1_out.occ_seq,
+                seg_l_reg,
+                seg_valid,
+                use_reentrant=False,
+            )
+        else:
+            x3, c_kv_sem, counts_stacked, max_slot_attn = fn(
+                x1, g1_out.slots_seq, g1_out.edges_seq, g1_out.occ_seq, seg_l_reg, seg_valid
+            )
         aux = {
-            "expert_counts": counts_list,
+            "expert_counts": list(counts_stacked.unbind(0)),
             "max_slot_attn": max_slot_attn,
         }
         return x3, c_kv_sem, aux
@@ -1163,7 +1193,16 @@ class CorticalStackFlat(nn.Module):
         seg_end_depth: torch.Tensor,
         seg_l_reg: torch.Tensor,
         seg_valid: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         P, S, D = x_seed.shape
         N_flat = P * S
         dev = x_seed.device
@@ -1248,15 +1287,12 @@ class CorticalStackFlat(nn.Module):
             refine_mask = refine_mask_flat.view(P, S)
             refine_gate = refine_gate_flat.view(P, S)
 
-            # EMA update scalar buffer `tau_think` at exact valid-segment percentile index `target_k - 1`
+            # Extract detached EMA probe `(kth_valid, kth_val)` for strictly-once update OUTSIDE checkpoint!
             # Uses static-shape 1D `gather` (zero unbacked symbols under `fullgraph=True, dynamic=False`!)
             with torch.no_grad():
                 target_pos = (target_k - 1).clamp(0, k_ref - 1).unsqueeze(0)
                 kth_valid = valid_sel.gather(0, target_pos).squeeze(0)
                 kth_val = top_u.gather(0, target_pos).squeeze(0).detach().float()
-                tau_f = self.tau_think.float()
-                new_tau = self.cfg.tau_think_ema * tau_f + (1.0 - self.cfg.tau_think_ema) * kth_val
-                self.tau_think.copy_(torch.where(kth_valid, new_tau, tau_f).to(self.tau_think.dtype))
         else:
             # Eval / streaming / Gate 6 mode: strictly per-position threshold gating (zero batch coupling!)
             with fp32_island(dev):
@@ -1280,8 +1316,11 @@ class CorticalStackFlat(nn.Module):
 
             delta_full = (h - z_flat).view(P, S, D)
             z_hat = z_hat_6 + (refine_gate.unsqueeze(-1) * delta_full.float()).to(z_hat_6.dtype)
+            kth_valid = torch.zeros((), device=dev, dtype=torch.bool)
+            kth_val = self.tau_think.detach().float()
 
-        return z_hat_6, z_hat, u_n, refine_mask, refine_gate, self.tau_think.detach().clone(), counts_list
+        counts_stacked = torch.stack(counts_list, dim=0)
+        return z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_stacked, kth_valid, kth_val
 
     def forward_predict_and_refine(
         self,
@@ -1294,30 +1333,54 @@ class CorticalStackFlat(nn.Module):
         seg_end_depth: torch.Tensor,
         seg_l_reg: torch.Tensor,
         seg_valid: torch.Tensor,
+        use_checkpoint: bool = False,
     ) -> CorticalPredOut:
         """L4–L6 full prediction (with unified 265-col softmax on L4/L6 if enabled) + R5 L7–L8 refine."""
         fn = self._compiled_pred_ref if self._compiled_pred_ref is not None else self._forward_predict_and_refine_impl
-        z_hat_6, z_hat, u_n, refine_mask, refine_gate, tau_out, counts_list = fn(
-            x_seed,
-            x3_prev,
-            g2_prior.slots_seq,
-            g2_prior.edges_seq,
-            g2_prior.occ_seq,
-            ring_kv,
-            seg_doc_id,
-            seg_start_depth,
-            seg_end_depth,
-            seg_l_reg,
-            seg_valid,
-        )
+        if use_checkpoint and torch.is_grad_enabled():
+            z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_stacked, kth_valid, kth_val = torch_checkpoint(
+                fn,
+                x_seed,
+                x3_prev,
+                g2_prior.slots_seq,
+                g2_prior.edges_seq,
+                g2_prior.occ_seq,
+                ring_kv,
+                seg_doc_id,
+                seg_start_depth,
+                seg_end_depth,
+                seg_l_reg,
+                seg_valid,
+                use_reentrant=False,
+            )
+        else:
+            z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_stacked, kth_valid, kth_val = fn(
+                x_seed,
+                x3_prev,
+                g2_prior.slots_seq,
+                g2_prior.edges_seq,
+                g2_prior.occ_seq,
+                ring_kv,
+                seg_doc_id,
+                seg_start_depth,
+                seg_end_depth,
+                seg_l_reg,
+                seg_valid,
+            )
+        # Perform in-place EMA buffer mutation strictly ONCE outside `torch_checkpoint` (never doubled in backward!)
+        if self.training:
+            with torch.no_grad():
+                tau_f = self.tau_think.float()
+                new_tau = self.cfg.tau_think_ema * tau_f + (1.0 - self.cfg.tau_think_ema) * kth_val.detach().float()
+                self.tau_think.copy_(torch.where(kth_valid, new_tau, tau_f).to(self.tau_think.dtype))
         return CorticalPredOut(
             z_hat_6=z_hat_6,
             z_hat=z_hat,
             u_n=u_n,
             refine_mask=refine_mask,
             refine_gate=refine_gate,
-            tau_think=tau_out,
-            expert_counts=counts_list,
+            tau_think=self.tau_think.detach().clone(),
+            expert_counts=list(counts_stacked.unbind(0)),
         )
 
     # ------------------------------------------------------------------

@@ -270,7 +270,7 @@ def train_additive_plugin_pack(
         pack = plugin_mod.to_pack()
         model.mount_expert_pack(pack)
         tb = target_batches[step_i % len(target_batches)]
-        out = model(tb, stage="cortex", hip_enabled=False)
+        out = model(tb, stage="cortex", hip_enabled=False, use_checkpoint=(device.type == "cuda"))
 
         # Anchor repulsion penalty keeps proto_keys safely inside dead-zone for all non-target anchors
         rep_loss = torch.zeros((), device=device, dtype=torch.float32)

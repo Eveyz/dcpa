@@ -652,6 +652,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
 
     metrics_jsonl = logs_dir / "metrics_flat.jsonl"
     active_stage_mode: Optional[FlatStageMode] = None
+    active_stage_name: Optional[str] = None
     stage_enter_step: int = resolve_stage_for_step(schedule, start_step).start_step
     win_bytes = 0
     win_t0 = time.perf_counter()
@@ -674,17 +675,20 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
 
         for step in range(start_step, total_steps):
             st = resolve_stage_for_step(schedule, step)
+            is_stage_first_step = st.name != active_stage_name
+            if is_stage_first_step:
+                active_stage_name = st.name
             if st.mode != active_stage_mode:
                 if active_stage_mode is not None:
                     stage_enter_step = step
                 model.set_stage_mode(st.mode)
                 active_stage_mode = st.mode
-                if dist_ctx.is_primary:
-                    print(
-                        f"[Stage Transition] step={step} -> {st.name} (mode={st.mode}, grid=[{st.grid_lanes}, {st.grid_bytes}], "
-                        f"S={st.grid_segs}, hip={st.hip_enabled}, cap_mix={st.cap_mix_prob:.2f})",
-                        flush=True,
-                    )
+            if is_stage_first_step and dist_ctx.is_primary:
+                print(
+                    f"[Stage Transition] step={step} -> {st.name} (mode={st.mode}, grid=[{st.grid_lanes}, {st.grid_bytes}], "
+                    f"S={st.grid_segs}, hip={st.hip_enabled}, cap_mix={st.cap_mix_prob:.2f})",
+                    flush=True,
+                )
 
             cfg.grid_lanes = st.grid_lanes
             cfg.grid_bytes = st.grid_bytes
@@ -765,6 +769,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
 
             is_log_step = (
                 (completed_step == 1)
+                or is_stage_first_step
                 or (completed_step % 10 == 0)
                 or (completed_step % eval_every == 0)
                 or is_final

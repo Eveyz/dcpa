@@ -365,11 +365,28 @@ def get_deterministic_test_device() -> torch.device:
     return get_device(preferred="auto", deterministic=True)
 
 
-def is_bf16_enabled(device: torch.device, enabled: bool = True) -> bool:
-    """Only enable bfloat16 autocast on CUDA devices supporting bf16; pure float32 on MPS/CPU."""
-    if not enabled or device.type != "cuda" or not is_cuda_available():
+def _cuda_supports_native_bf16(device: torch.device) -> bool:
+    """Return True only for native CUDA BF16 hardware (SM >= 8.0, excluding Turing T4 software emulation)."""
+    if device.type != "cuda" or not is_cuda_available():
         return False
-    return bool(torch.cuda.is_bf16_supported())
+    try:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        major, _ = torch.cuda.get_device_capability(dev_idx)
+        if major < 8:
+            return False
+    except Exception:
+        pass
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
+def is_bf16_enabled(device: torch.device, enabled: bool = True) -> bool:
+    """Only enable bfloat16 autocast on CUDA devices supporting native bf16; pure float32 on T4/MPS/CPU."""
+    if not enabled:
+        return False
+    return _cuda_supports_native_bf16(device)
 
 
 def amp_autocast(
@@ -382,13 +399,13 @@ def amp_autocast(
     Strictly activates `torch.amp.autocast('cuda', ...)` only when `device.type == 'cuda'`.
     When `enabled=False` on CUDA, explicitly returns `torch.amp.autocast(device_type='cuda', enabled=False)`
     so nested float32 precision islands genuinely override an outer bfloat16 autocast block.
-    Safely falls back to `contextlib.nullcontext()` (pure float32) on MPS and CPU.
+    Safely falls back to `contextlib.nullcontext()` (pure float32) on T4, MPS, and CPU.
     """
     if device.type != "cuda" or not is_cuda_available():
         return contextlib.nullcontext()
     if not enabled:
         return torch.amp.autocast(device_type="cuda", enabled=False)
-    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+    if dtype == torch.bfloat16 and not _cuda_supports_native_bf16(device):
         return contextlib.nullcontext()
     return torch.amp.autocast(device_type="cuda", dtype=dtype, enabled=True)
 
@@ -638,7 +655,7 @@ def detect_hardware_profile(
                 vram_gb = float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / float(1024**3)
             except Exception:
                 pass
-        bf16_ok = bool(torch.cuda.is_bf16_supported())
+        bf16_ok = _cuda_supports_native_bf16(device)
         prof = select_hardware_tier(
             device_type="cuda",
             vram_gb=vram_gb,

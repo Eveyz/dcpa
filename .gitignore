@@ -17,6 +17,8 @@ data/corpus/
 data/smoke_corpus/
 data/stage*/
 artifacts/
+pocs/data/
+pocs/runs/
 wandb/
 dcpa_colab_bundle.zip
 *.safetensors

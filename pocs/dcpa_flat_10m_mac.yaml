@@ -1,0 +1,128 @@
+# DCPA-Flat-10M Mac M3 Pro Overnight Configuration (~10.76M trainable, ~5.15M active)
+# Designed for Apple M3 Pro (18 GB unified memory): ~8 hours overnight for 12,000 steps (192 MB stream)
+# Measured M3 Pro MPS throughput: ~7.2 KB/s (cortex), ~5.3 KB/s (full w/ Hippocampus)
+
+schema_version: 3
+architecture: dcpa_flat_v3_3
+experiment_name: dcpa_flat_v3_10m_mac_overnight
+preset: flat_micro
+
+model:
+  vocab_size: 256
+  grid_lanes: 16
+  grid_bytes: 1024
+  grid_segs: 192
+  max_seg_len: 16
+  d_s: 128
+  d_concept: 256
+  n_heads: 4
+  k_slots: 8
+  d_r: 32
+  d_merge: 128
+  c_scan: 16
+  occ_min: 0.05
+  occ_max: 0.95
+  occ_relax: 0.995
+  slot_keep_max: 0.990
+  full_gate_center: 0.20
+  full_gate_temp: 0.05
+  edge_decay: 0.97
+  carrier_grad_guard: none
+  n_layers: 8
+  n_pre_g1_layers: 1
+  n_post_g1_layers: 2
+  n_predict_full_layers: 3
+  n_refine_layers: 2
+  refine_frac: 0.25
+  use_local_window_layers: true
+  local_window_layers: [0, 3, 5]
+  window_size: 64
+  share_stem_ring: false
+  d_sem_ring: 64
+  num_experts: 4
+  top_k_experts: 1
+  shared_hidden: 256
+  routed_hidden: 256
+  plugin_top_k: 2
+  plugin_tau_min: 0.35
+  d_h: 1024
+  s_active: 16
+  dg_whiten_hidden: 128
+  hip_chunk_size: 16
+  lambda_jepa: 0.35
+  lambda_var: 0.50
+  lambda_halt: 0.20
+  lambda_rate: 2.0
+  lr_micro: 8.0e-4
+  lr_concept: 6.0e-4
+  lr_scalar_gate: 1.5e-3
+  weight_decay: 0.03
+
+data:
+  idx_format: "<QIBBBB"
+  loss_mask_fixed_point_scale: 0.1
+  domain_weights:
+    0: 0.25  # en
+    1: 0.35  # zh
+    2: 0.10  # formal
+    3: 0.20  # python
+    4: 0.04  # sql_struct
+    5: 0.06  # javascript
+
+hardware:
+  bf16: false
+  allow_tf32: false
+  compile_chunks: false
+  grad_checkpoint: off
+  grad_accum_steps: 1
+
+wandb:
+  enabled: false
+  project: dcpa-flat-mac
+  mode: offline
+  log_every_steps: 10
+
+training:
+  total_steps: 12000
+  warmup_steps: 400
+  min_lr_ratio: 0.10
+  lr_micro: 8.0e-4
+  lr_concept: 6.0e-4
+  lr_scalar_gate: 1.5e-3
+  weight_decay: 0.03
+  grad_clip_norm: 1.0
+  eval_every_steps: 500
+  save_every_steps: 500
+  save_every_minutes: 15.0
+  max_healthy_grad_norm: 1000.0
+  stages:
+    stage1_sensory:
+      fraction: 0.08
+      mode: sensory
+      grid: {P: 32, T: 512, S: 128}
+      hip_enabled: false
+      cap_mix_prob: 0.0
+    stage2_cortex_skeleton:
+      fraction: 0.38
+      mode: cortex
+      grid: {P: 16, T: 1024, S: 192}
+      hip_enabled: false
+      cap_mix_prob: 0.15
+    stage3_deep_reasoning:
+      fraction: 0.25
+      mode: cortex
+      grid: {P: 16, T: 1024, S: 192}
+      hip_enabled: false
+      cap_mix_prob: 0.35
+    stage4_hippocampus:
+      fraction: 0.16
+      mode: hippocampus
+      grid: {P: 16, T: 1024, S: 192}
+      hip_enabled: true
+      cap_mix_prob: 0.40
+    stage5_polish_sft:
+      fraction: 0.13
+      mode: full
+      grid: {P: 16, T: 1024, S: 192}
+      hip_enabled: true
+      cap_mix_prob: 0.65

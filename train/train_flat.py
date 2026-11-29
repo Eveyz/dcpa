@@ -428,6 +428,13 @@ def main() -> None:
     ap.add_argument("--grad-checkpoint", choices=("auto", "on", "off"), default=None)
     ap.add_argument("--compile-chunks", action="store_true", default=None)
     ap.add_argument("--no-compile-chunks", dest="compile_chunks", action="store_false")
+    ap.add_argument(
+        "--compile-scope",
+        choices=("all", "carrier"),
+        default=None,
+        help="all: compile all submodules; carrier: skip 4 giant multi-layer cortical compiles (fast on 2-4 vCPU hosts)",
+    )
+    ap.add_argument("--c-scan", type=int, default=None, help="Override CarrierGraph chunk unroll size (e.g. 4 or 8)")
     ap.add_argument("--use-local-window-layers", choices=("true", "false"), default=None)
     ap.add_argument("--carrier-grad-guard", choices=("none", "router_sg", "soft_clip"), default=None)
     ap.add_argument("--device", default="auto")
@@ -483,6 +490,8 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
         cfg.use_local_window_layers = args.use_local_window_layers == "true"
     if args.carrier_grad_guard is not None:
         cfg.carrier_grad_guard = args.carrier_grad_guard  # type: ignore[assignment]
+    if args.c_scan is not None:
+        cfg.c_scan = max(1, int(args.c_scan))
 
     lr_mult_user = float(args.lr_scale) if args.lr_scale is not None else 1.0
     if lr_mult_user <= 0.0:
@@ -611,7 +620,16 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
         if args.smoke
         else (args.compile_chunks if args.compile_chunks is not None else bool(hw_cfg.get("compile_chunks", True)))
     )
-    compiled_mods = model.enable_compiled_submodules(device) if want_compile else []
+    eff_compile_scope = (
+        args.compile_scope
+        if args.compile_scope is not None
+        else str(hw_cfg.get("compile_scope", "all")).strip().lower()
+    )
+    compiled_mods = (
+        model.enable_compiled_submodules(device, compile_cortical=(eff_compile_scope != "carrier"))
+        if want_compile
+        else []
+    )
 
     wb_settings = resolve_wandb_settings(
         yaml_wandb_cfg=raw_yaml.get("wandb"),

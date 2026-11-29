@@ -322,6 +322,7 @@ class DCPAModelFlat(nn.Module):
         *,
         mode: str = "default",
         cache_size_limit: int = 64,
+        compile_cortical: bool = True,
     ) -> list[str]:
         """Selectively `torch.compile` static-grid submodules (CUDA only) while preserving clean checkpointing."""
         if device.type != "cuda" or not hasattr(torch, "compile"):
@@ -338,8 +339,9 @@ class DCPAModelFlat(nn.Module):
         compiled.append("carrier_g1.chunk")
         self.carrier_g2.enable_compiled_chunk(**compile_kw)
         compiled.append("carrier_g2.chunk")
-        self.cortical.enable_compiled_methods(**compile_kw)
-        compiled.append("cortical")
+        if compile_cortical:
+            self.cortical.enable_compiled_methods(**compile_kw)
+            compiled.append("cortical")
         self.copy_ring = torch.compile(self.copy_ring, **compile_kw)  # type: ignore[assignment]
         compiled.append("copy_ring")
         self.pmd = torch.compile(self.pmd, **compile_kw)  # type: ignore[assignment]

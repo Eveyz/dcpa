@@ -19,7 +19,7 @@ model:
   k_slots: 8
   d_r: 32
   d_merge: 192
-  c_scan: 16
+  c_scan: 4                  # Small static chunk avoids >10m Inductor unroll compile stalls on 2-vCPU Colab T4
   occ_min: 0.05
   occ_max: 0.95
   occ_relax: 0.995
@@ -73,6 +73,7 @@ hardware:
   bf16: true                 # Automatically falls back to FP32 on T4 (sm_75)
   allow_tf32: true
   compile_chunks: true
+  compile_scope: carrier     # Compiles sgsc + carrier_g1/g2 + copy_ring + pmd without freezing 2-vCPU Colab on 4 giant MoE graphs
   grad_checkpoint: on
   grad_accum_steps: 2        # 2 x (16 x 2048) = 64 KB/step global batch
 

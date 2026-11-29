@@ -16,6 +16,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import torch
+import torch.distributed as dist
 import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +59,18 @@ from utils.device import (
     restore_rng_state,
     seed_everything,
     synchronize,
+)
+from utils.distributed import (
+    DistContext,
+    all_reduce_gradients_coalesced,
+    all_reduce_metrics_dict,
+    broadcast_model_state,
+    cleanup_distributed_context,
+    dist_barrier,
+    init_distributed_context,
+    maybe_relaunch_distributed,
+    sync_bool_any,
+    sync_tensor_avg_,
 )
 from utils.wandb_tracker import WandbTracker, resolve_wandb_settings
 
@@ -188,6 +202,13 @@ def wsd_lr_multiplier(
     return float(min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog)))
 
 
+def _resolve_wall_limit_hours(kaggle: bool, max_wall_hours: Optional[float]) -> float:
+    """Resolve optional wall-clock stop limit (disabled unless --kaggle or --max-wall-hours is given)."""
+    if max_wall_hours is not None:
+        return max(0.0, float(max_wall_hours))
+    return 10.5 if kaggle else 0.0
+
+
 class _BatchStreamPool:
     """Manages StaticGridByteDataset iterators for base corpus, capability shards, and Stage 5 SFT."""
 
@@ -202,6 +223,8 @@ class _BatchStreamPool:
         seed: int,
         smoke: bool,
         resume_salt: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> None:
         self.data_dir = data_dir
         self.cap_data_dir = cap_data_dir
@@ -210,8 +233,10 @@ class _BatchStreamPool:
         self.domain_weights = domain_weights
         self.seed = int(seed)
         self.resume_salt = int(resume_salt)
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
         self.smoke = bool(smoke)
-        self._rng = random.Random(self.seed + 1337 + self.resume_salt)
+        self._rng = random.Random(self.seed + 1337 + self.resume_salt + self.rank * 7919)
         self._iter_cache: dict[tuple[str, int, int], Iterator[StaticGridBatch]] = {}
         self._active_grid: Optional[tuple[int, int]] = None
 
@@ -269,7 +294,8 @@ class _BatchStreamPool:
         # Low-frequency capability/SFT auxiliary streams (3%-7% mix) read local NVMe memmap in <0.3ms;
         # keep them in-process (`num_workers=0, pin_memory=False`) so peak workers stay <= 4 (not 32).
         spawn_workers = bool(use_cuda_workers and not self.smoke and not is_aux)
-        nw = min(4, max(2, (os.cpu_count() or 2) // 2)) if spawn_workers else 0
+        per_rank_cpus = max(2, (os.cpu_count() or 2) // max(1, self.world_size))
+        nw = min(4, per_rank_cpus) if spawn_workers else 0
         loader = build_static_grid_dataloader(
             bin_path=bin_p,
             idx_path=idx_p,
@@ -280,7 +306,7 @@ class _BatchStreamPool:
             num_batches=None,
             num_workers=nw,
             pin_memory=spawn_workers,
-            seed=self.seed + salt + self.resume_salt,
+            seed=self.seed + salt + self.resume_salt + self.rank * 104729,
         )
         return iter(loader)
 
@@ -343,7 +369,7 @@ class _BatchStreamPool:
             grid_bytes=T,
             doc_meta_cap_per_lane=self.cfg.doc_meta_cap_per_lane,
             num_batches=n_batches,
-            seed=9999,
+            seed=9999 + self.rank * 37,
         )
         return [b.to(device=device) for b in ds]
 
@@ -405,7 +431,22 @@ def main() -> None:
     ap.add_argument("--use-local-window-layers", choices=("true", "false"), default=None)
     ap.add_argument("--carrier-grad-guard", choices=("none", "router_sg", "soft_clip"), default=None)
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--gpus", default="auto", help="auto | all | 1 | N GPUs for single-node multi-GPU training")
+    ap.add_argument("--gpu-ids", default=None, help="Comma-separated CUDA device indices (e.g. '0,1')")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--lr-scale", type=float, default=None, help="Explicit multiplier applied to all base LRs")
+    ap.add_argument("--no-auto-lr-scale", action="store_true", help="Disable sqrt(world_size) LR scaling under multi-GPU")
+    ap.add_argument(
+        "--kaggle",
+        action="store_true",
+        help="Opt-in Kaggle runtime preset (enables 10.5h graceful save-and-exit guard unless --max-wall-hours is set)",
+    )
+    ap.add_argument(
+        "--max-wall-hours",
+        type=float,
+        default=None,
+        help="Opt-in wall-clock limit in hours for graceful checkpoint+exit (0 disables; defaults to 10.5 with --kaggle)",
+    )
     ap.add_argument("--smoke", action="store_true", help="Fast 4-step end-to-end smoke + checkpoint + export check")
     ap.add_argument("--wandb", action="store_true", default=None)
     ap.add_argument("--no-wandb", dest="wandb", action="store_false")
@@ -413,6 +454,28 @@ def main() -> None:
     ap.add_argument("--wandb-run-name", default=None)
     args = ap.parse_args()
 
+    run_t0 = time.monotonic()
+    if not args.smoke:
+        relaunch_rc = maybe_relaunch_distributed(
+            __file__,
+            sys.argv[1:],
+            gpus=args.gpus,
+            gpu_ids=args.gpu_ids,
+            device=args.device,
+        )
+        if relaunch_rc is not None:
+            sys.exit(relaunch_rc)
+
+    dist_ctx, dist_init_here = (
+        (DistContext(), False) if args.smoke else init_distributed_context(preferred_device=args.device)
+    )
+    try:
+        _train_main(args, dist_ctx=dist_ctx, run_t0=run_t0)
+    finally:
+        cleanup_distributed_context(dist_init_here)
+
+
+def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: float) -> None:
     raw_yaml = load_yaml_config(args.config)
     preset = "flat_micro" if args.smoke else args.preset
     cfg = build_flat_config_from_yaml(raw_yaml, preset_override=preset)
@@ -421,11 +484,36 @@ def main() -> None:
     if args.carrier_grad_guard is not None:
         cfg.carrier_grad_guard = args.carrier_grad_guard  # type: ignore[assignment]
 
-    device = torch.device("cpu") if args.smoke else get_device(preferred=args.device)
-    hw = detect_hardware_profile("cpu" if args.smoke else args.device)
+    lr_mult_user = float(args.lr_scale) if args.lr_scale is not None else 1.0
+    if lr_mult_user <= 0.0:
+        raise ValueError(f"--lr-scale must be > 0, got {lr_mult_user}")
+    lr_mult_dist = (
+        min(2.0, math.sqrt(float(dist_ctx.world_size)))
+        if (dist_ctx.is_distributed and not args.no_auto_lr_scale and args.lr_scale is None)
+        else 1.0
+    )
+    eff_lr_scale = lr_mult_user * lr_mult_dist
+    if eff_lr_scale != 1.0:
+        cfg.lr_micro *= eff_lr_scale
+        cfg.lr_concept *= eff_lr_scale
+        cfg.lr_scalar_gate *= eff_lr_scale
+
+    if args.smoke:
+        device = torch.device("cpu")
+        hw = detect_hardware_profile("cpu")
+    elif dist_ctx.is_distributed and dist_ctx.backend == "nccl":
+        device = torch.device("cuda", dist_ctx.local_rank)
+        hw = detect_hardware_profile(f"cuda:{dist_ctx.local_rank}")
+    else:
+        device = get_device(preferred=args.device)
+        hw = detect_hardware_profile(args.device)
+
     configure_cuda_tf32(device, allow=bool(raw_yaml.get("hardware", {}).get("allow_tf32", True)))
     use_bf16 = is_bf16_enabled(device, enabled=bool(raw_yaml.get("hardware", {}).get("bf16", True)))
     seed_everything(args.seed, device=device)
+
+    max_wall_hours = 0.0 if args.smoke else _resolve_wall_limit_hours(bool(args.kaggle), args.max_wall_hours)
+    max_wall_sec = max_wall_hours * 3600.0 if max_wall_hours > 0.0 else 0.0
 
     t_cfg = raw_yaml.get("training", {})
     hw_cfg = raw_yaml.get("hardware", {})
@@ -505,13 +593,18 @@ def main() -> None:
                 try:
                     optimizer.load_state_dict(ck["optimizer"])
                 except Exception as opt_exc:
-                    print(f"[Resume][WARN] Optimizer state skipped ({opt_exc}); starting fresh AdamW moments.", flush=True)
+                    if dist_ctx.is_primary:
+                        print(f"[Resume][WARN] Optimizer state skipped ({opt_exc}); starting fresh AdamW moments.", flush=True)
             start_step = int(ck.get("step", res.step))
             best_val_bpc = float(ck.get("best_val_bpc", float("inf")))
             resumed_wandb_id = ck.get("wandb_run_id")
             if "rng_state" in ck:
                 restore_rng_state(ck["rng_state"])
-            print(f"[Resume] Restored DCPA-Flat checkpoint at step={start_step} ({res.reason})", flush=True)
+            if dist_ctx.is_primary:
+                print(f"[Resume] Restored DCPA-Flat checkpoint at step={start_step} ({res.reason})", flush=True)
+
+    if dist_ctx.is_distributed:
+        broadcast_model_state(model, dist_ctx, src=0)
 
     want_compile = (
         False
@@ -529,7 +622,7 @@ def main() -> None:
     )
     tracker = WandbTracker(
         enabled=wb_settings["enabled"],
-        is_primary=True,
+        is_primary=dist_ctx.is_primary,
         project=wb_settings["project"],
         entity=wb_settings["entity"],
         run_name=wb_settings["run_name"],
@@ -538,7 +631,7 @@ def main() -> None:
         log_every_steps=wb_settings["log_every_steps"],
         logs_dir=logs_dir,
         drive_logs_dir=drive_logs_dir,
-        config_payload={"model": cfg.to_dict(), "params": param_info, "total_steps": total_steps},
+        config_payload={"model": cfg.to_dict(), "params": param_info, "total_steps": total_steps, "world_size": dist_ctx.world_size},
     )
     tracker.start(resumed_run_id=resumed_wandb_id, resume_step=start_step)
 
@@ -553,6 +646,8 @@ def main() -> None:
         seed=args.seed,
         smoke=args.smoke,
         resume_salt=int(start_step) * 9973,
+        rank=dist_ctx.rank,
+        world_size=dist_ctx.world_size,
     )
 
     metrics_jsonl = logs_dir / "metrics_flat.jsonl"
@@ -560,15 +655,22 @@ def main() -> None:
     stage_enter_step: int = resolve_stage_for_step(schedule, start_step).start_step
     win_bytes = 0
     win_t0 = time.perf_counter()
+    last_completed_step = start_step
+    stop_reason = "completed"
 
-    with RunLogTee(logs_dir, drive_logs_dir=drive_logs_dir) as log_tee:
-        print(
-            f"[DCPA-Flat v3.3] device={device} ({hw.device_name}, {hw.vram_gb:.1f}GB) | "
-            f"bf16={use_bf16} | compile={compiled_mods or 'eager'} | grad_ckpt={use_ckpt} | grad_accum={grad_accum} | "
-            f"trainable={param_info['trainable_total']/1e6:.2f}M | active={param_info['active_avg_per_seg']/1e6:.2f}M | "
-            f"steps={start_step}..{total_steps}",
-            flush=True,
-        )
+    log_tee_obj = RunLogTee(logs_dir, drive_logs_dir=drive_logs_dir) if dist_ctx.is_primary else None
+    with (log_tee_obj if log_tee_obj is not None else contextlib.nullcontext()):
+        if dist_ctx.is_primary:
+            dist_desc = f"world={dist_ctx.world_size} ({dist_ctx.backend})" if dist_ctx.is_distributed else "single"
+            wall_desc = f" | wall_limit={max_wall_hours:.2f}h" if max_wall_sec > 0.0 else ""
+            lr_desc = f" | lr_scale={eff_lr_scale:.3f}" if eff_lr_scale != 1.0 else ""
+            print(
+                f"[DCPA-Flat v3.3] dist={dist_desc} | device={device} ({hw.device_name}, {hw.vram_gb:.1f}GB) | "
+                f"bf16={use_bf16} | compile={compiled_mods or 'eager'} | grad_ckpt={use_ckpt} | grad_accum={grad_accum}{lr_desc}{wall_desc} | "
+                f"trainable={param_info['trainable_total']/1e6:.2f}M | active={param_info['active_avg_per_seg']/1e6:.2f}M | "
+                f"steps={start_step}..{total_steps}",
+                flush=True,
+            )
 
         for step in range(start_step, total_steps):
             st = resolve_stage_for_step(schedule, step)
@@ -577,11 +679,12 @@ def main() -> None:
                     stage_enter_step = step
                 model.set_stage_mode(st.mode)
                 active_stage_mode = st.mode
-                print(
-                    f"[Stage Transition] step={step} -> {st.name} (mode={st.mode}, grid=[{st.grid_lanes}, {st.grid_bytes}], "
-                    f"S={st.grid_segs}, hip={st.hip_enabled}, cap_mix={st.cap_mix_prob:.2f})",
-                    flush=True,
-                )
+                if dist_ctx.is_primary:
+                    print(
+                        f"[Stage Transition] step={step} -> {st.name} (mode={st.mode}, grid=[{st.grid_lanes}, {st.grid_bytes}], "
+                        f"S={st.grid_segs}, hip={st.hip_enabled}, cap_mix={st.cap_mix_prob:.2f})",
+                        flush=True,
+                    )
 
             cfg.grid_lanes = st.grid_lanes
             cfg.grid_bytes = st.grid_bytes
@@ -633,13 +736,41 @@ def main() -> None:
                         for li, c in enumerate(out.expert_counts):
                             acc_expert_counts[li] = acc_expert_counts[li] + c.detach()
 
+            if dist_ctx.is_distributed:
+                all_reduce_gradients_coalesced(
+                    list(model.parameters()),
+                    dist_ctx,
+                    use_bf16_comm=use_bf16,
+                )
+                if acc_expert_counts is not None:
+                    for c in acc_expert_counts:
+                        dist.all_reduce(c, op=dist.ReduceOp.SUM)
+
             grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
             completed_step = step + 1
-            win_bytes += step_bytes
+            last_completed_step = completed_step
+            win_bytes += step_bytes * dist_ctx.world_size
 
-            due, reason = trigger.should_save(completed_step)
+            due, reason = trigger.should_save(completed_step) if dist_ctx.is_primary else (False, "")
+            if dist_ctx.is_distributed:
+                due = sync_bool_any(due, dist_ctx, device)
+
             is_final = completed_step == total_steps
-            is_log_step = (completed_step == 1) or (completed_step % 10 == 0) or (completed_step % eval_every == 0) or is_final or due
+            wall_limit_hit = False
+            if max_wall_sec > 0.0 and not is_final:
+                if dist_ctx.is_primary:
+                    wall_limit_hit = (time.monotonic() - run_t0) >= max_wall_sec
+                if dist_ctx.is_distributed:
+                    wall_limit_hit = sync_bool_any(wall_limit_hit, dist_ctx, device)
+
+            is_log_step = (
+                (completed_step == 1)
+                or (completed_step % 10 == 0)
+                or (completed_step % eval_every == 0)
+                or is_final
+                or due
+                or wall_limit_hit
+            )
 
             # Single D2H sync per optimizer step with full Watchdog health & `max_healthy_gn` coverage
             loss_t = last_out.loss_total.detach() if last_out is not None else torch.tensor(float("nan"), device=device)
@@ -654,118 +785,157 @@ def main() -> None:
                 grad_norm = 0.0
                 loss_val = 0.0
 
+            if dist_ctx.is_distributed:
+                step_healthy = not sync_bool_any(not step_healthy, dist_ctx, device)
+
             if step_healthy:
                 optimizer.step()
                 if last_out is not None:
                     model.post_optimizer_step(last_out, expert_counts_override=acc_expert_counts)
+                if dist_ctx.is_distributed and hasattr(model, "cortical") and hasattr(model.cortical, "tau_think"):
+                    sync_tensor_avg_(model.cortical.tau_think, dist_ctx)
             else:
                 optimizer.zero_grad(set_to_none=True)
-                print(
-                    f"[Watchdog][SKIP] step={completed_step} unhealthy loss={loss_val:.4f} grad_norm={grad_norm:.2f} "
-                    "(skipping optimizer step & Drive write)",
-                    flush=True,
-                )
+                if dist_ctx.is_primary:
+                    print(
+                        f"[Watchdog][SKIP] step={completed_step} unhealthy loss={loss_val:.4f} grad_norm={grad_norm:.2f} "
+                        "(skipping optimizer step & Drive write)",
+                        flush=True,
+                    )
 
             val_bpc: Optional[float] = None
             is_best = False
             if completed_step % eval_every == 0 or is_final:
                 v_batches = stream_pool.eval_batches(st.grid_lanes, st.grid_bytes, st.grid_segs, device=device, n_batches=2 if args.smoke else 4)
                 val_bpc = evaluate_val_bpc(model, v_batches, st, use_bf16=use_bf16, device=device)
+                if dist_ctx.is_distributed:
+                    val_bpc = all_reduce_metrics_dict({"val_bpc": val_bpc}, dist_ctx, device)["val_bpc"]
                 if math.isfinite(val_bpc) and val_bpc < best_val_bpc:
                     best_val_bpc = val_bpc
                     is_best = True
 
             if is_log_step:
                 synchronize(device)
-                dt = max(time.perf_counter() - win_t0, 1e-6)
-                kb_s = (win_bytes / 1024.0) / dt
-                win_bytes = 0
-                win_t0 = time.perf_counter()
-
                 m = last_out.materialize_metrics() if last_out is not None else {}
-                train_bpc = float(m.get("loss_lang", 0.0)) / math.log(2.0)
-                v_str = f" | val_bpc={val_bpc:.4f}" if val_bpc is not None else ""
-                print(
-                    f"[Step {completed_step:>6d}/{total_steps} | {st.name}] "
-                    f"bpc={train_bpc:.4f}{v_str} | jepa={m.get('loss_jepa', 0.0):.4f} | unc={m.get('loss_unc', 0.0):.4f} | "
-                    f"ovf={m.get('overflow_byte_ratio', 0.0):.4f} | gn={grad_norm:.2f} | {kb_s:.1f} KB/s",
-                    flush=True,
-                )
+                if dist_ctx.is_distributed:
+                    avg_pack = all_reduce_metrics_dict({"__loss_val__": loss_val, **m}, dist_ctx, device)
+                    loss_val = float(avg_pack.pop("__loss_val__", loss_val))
+                    m = avg_pack
 
-                rec = {
-                    "step": completed_step,
-                    "stage": st.name,
-                    "train_bpc": train_bpc,
-                    "val_bpc": val_bpc,
-                    "grad_norm": grad_norm,
-                    "kb_s": kb_s,
-                    "lr": optimizer.param_groups[0]["lr"],
-                    **{k: float(v) for k, v in m.items()},
-                }
-                with metrics_jsonl.open("a", encoding="utf-8") as mf:
-                    mf.write(json.dumps(rec) + "\n")
+                if dist_ctx.is_primary:
+                    dt = max(time.perf_counter() - win_t0, 1e-6)
+                    kb_s = (win_bytes / 1024.0) / dt
+                    win_bytes = 0
+                    win_t0 = time.perf_counter()
 
-                if tracker.active and (tracker.should_log_step(completed_step, total_steps=total_steps) or val_bpc is not None):
-                    wb_payload = {
-                        "train/bpc": train_bpc,
-                        "train/loss_total": loss_val,
-                        "train/loss_jepa": float(m.get("loss_jepa", 0.0)),
-                        "train/loss_unc": float(m.get("loss_unc", 0.0)),
-                        "train/overflow_ratio": float(m.get("overflow_byte_ratio", 0.0)),
-                        "train/grad_norm": grad_norm,
-                        "perf/kb_per_sec": kb_s,
-                        "perf/tau_think": float(m.get("tau_think", 0.0)),
+                    train_bpc = float(m.get("loss_lang", 0.0)) / math.log(2.0)
+                    v_str = f" | val_bpc={val_bpc:.4f}" if val_bpc is not None else ""
+                    print(
+                        f"[Step {completed_step:>6d}/{total_steps} | {st.name}] "
+                        f"bpc={train_bpc:.4f}{v_str} | jepa={m.get('loss_jepa', 0.0):.4f} | unc={m.get('loss_unc', 0.0):.4f} | "
+                        f"ovf={m.get('overflow_byte_ratio', 0.0):.4f} | gn={grad_norm:.2f} | {kb_s:.1f} KB/s",
+                        flush=True,
+                    )
+
+                    rec = {
+                        "step": completed_step,
+                        "stage": st.name,
+                        "train_bpc": train_bpc,
+                        "val_bpc": val_bpc,
+                        "grad_norm": grad_norm,
+                        "kb_s": kb_s,
+                        "lr": optimizer.param_groups[0]["lr"],
+                        **{k: float(v) for k, v in m.items()},
                     }
-                    if val_bpc is not None:
-                        wb_payload["val/bpc"] = val_bpc
-                    tracker._run.log(wb_payload, step=completed_step)  # type: ignore[union-attr]
+                    with metrics_jsonl.open("a", encoding="utf-8") as mf:
+                        mf.write(json.dumps(rec) + "\n")
 
-            if (due or is_best or is_final) and step_healthy:
-                payload = {
-                    "schema_version": 3,
-                    "architecture": "dcpa_flat_v3_3",
-                    "step": completed_step,
-                    "stage_name": st.name,
-                    "cfg": cfg.to_dict(),
-                    "model": get_clean_state_dict(model),
-                    "optimizer": optimizer.state_dict(),
-                    "best_val_bpc": best_val_bpc,
-                    "wandb_run_id": tracker.run_id,
-                    "rng_state": capture_rng_state(),
-                }
-                sync_mgr.save_ping_pong(
-                    payload=payload,
-                    step=completed_step,
-                    stage_id=st.name,
-                    reason="final" if is_final else ("best" if is_best else reason),
-                    is_best=is_best,
-                )
+                    if tracker.active and (tracker.should_log_step(completed_step, total_steps=total_steps) or val_bpc is not None):
+                        wb_payload = {
+                            "train/bpc": train_bpc,
+                            "train/loss_total": loss_val,
+                            "train/loss_jepa": float(m.get("loss_jepa", 0.0)),
+                            "train/loss_unc": float(m.get("loss_unc", 0.0)),
+                            "train/overflow_ratio": float(m.get("overflow_byte_ratio", 0.0)),
+                            "train/grad_norm": grad_norm,
+                            "perf/kb_per_sec": kb_s,
+                            "perf/tau_think": float(m.get("tau_think", 0.0)),
+                        }
+                        if val_bpc is not None:
+                            wb_payload["val/bpc"] = val_bpc
+                        tracker._run.log(wb_payload, step=completed_step)  # type: ignore[union-attr]
+
+            if (due or is_best or is_final or wall_limit_hit) and step_healthy:
+                if dist_ctx.is_primary:
+                    save_reason = "final" if is_final else ("wall_limit" if wall_limit_hit else ("best" if is_best else reason))
+                    payload = {
+                        "schema_version": 3,
+                        "architecture": "dcpa_flat_v3_3",
+                        "step": completed_step,
+                        "stage_name": st.name,
+                        "cfg": cfg.to_dict(),
+                        "model": get_clean_state_dict(model),
+                        "optimizer": optimizer.state_dict(),
+                        "best_val_bpc": best_val_bpc,
+                        "wandb_run_id": tracker.run_id,
+                        "rng_state": capture_rng_state(),
+                    }
+                    sync_mgr.save_ping_pong(
+                        payload=payload,
+                        step=completed_step,
+                        stage_id=st.name,
+                        reason=save_reason,
+                        is_best=is_best,
+                    )
+                    if drive_logs_dir is not None:
+                        sync_file_to_drive(metrics_jsonl, drive_logs_dir, dest_name="metrics_flat.jsonl")
+                    if log_tee_obj is not None:
+                        log_tee_obj.sync_to_drive(force=(is_final or wall_limit_hit))
                 trigger.mark_saved(completed_step)
-                if drive_logs_dir is not None:
-                    sync_file_to_drive(metrics_jsonl, drive_logs_dir, dest_name="metrics_flat.jsonl")
-                log_tee.sync_to_drive(force=is_final)
+                dist_barrier(dist_ctx)
+
+            if wall_limit_hit:
+                stop_reason = "wall_limit"
+                if dist_ctx.is_primary:
+                    elapsed_h = (time.monotonic() - run_t0) / 3600.0
+                    print(
+                        f"[WallLimit] Elapsed {elapsed_h:.2f}h >= {max_wall_hours:.2f}h at step={completed_step}; "
+                        "saved resumable checkpoint and exiting cleanly.",
+                        flush=True,
+                    )
+                break
 
         # Shut down persistent DataLoader workers cleanly before final export
         stream_pool.close()
+        dist_barrier(dist_ctx)
 
-        # Auto-export Rust-ready Flat v3.3 weights on completion (unwrap any torch.compile wrappers first)
-        model.disable_compiled_submodules()
-        export_dir = Path(args.export_dir) if args.export_dir else (local_cache / "export")
-        # Always export FP32 weights so DG orthogonal buffers (`q_rot/r_lex/r_sem`) & Rust Gate 6 golden match <1e-5
-        export_paths = export_flat_v3_and_golden(
-            model,
-            export_dir,
-            export_dtype=torch.float32,
+        if dist_ctx.is_primary:
+            # Auto-export Rust-ready Flat v3.3 weights on completion (unwrap any torch.compile wrappers first)
+            model.disable_compiled_submodules()
+            export_dir = Path(args.export_dir) if args.export_dir else (local_cache / "export")
+            # Always export FP32 weights so DG orthogonal buffers (`q_rot/r_lex/r_sem`) & Rust Gate 6 golden match <1e-5
+            export_paths = export_flat_v3_and_golden(
+                model,
+                export_dir,
+                export_dtype=torch.float32,
+            )
+            print(f"[Export] Saved Rust-ready Flat v3.3 bundle -> {export_dir}", flush=True)
+            if args.drive_export_dir:
+                d_exp = Path(args.drive_export_dir)
+                for k in ("config", "weights", "golden", "meta"):
+                    if k in export_paths:
+                        sync_file_to_drive(export_paths[k], d_exp, dest_name=export_paths[k].name)
+                print(f"[Export] Mirrored Flat v3.3 export to Drive -> {d_exp}", flush=True)
+        dist_barrier(dist_ctx)
+
+    if dist_ctx.is_primary:
+        tracker.finish(
+            summary_extra={
+                "best_val_bpc": best_val_bpc,
+                "completed_steps": last_completed_step,
+                "stop_reason": stop_reason,
+            }
         )
-        print(f"[Export] Saved Rust-ready Flat v3.3 bundle -> {export_dir}", flush=True)
-        if args.drive_export_dir:
-            d_exp = Path(args.drive_export_dir)
-            for k in ("config", "weights", "golden", "meta"):
-                if k in export_paths:
-                    sync_file_to_drive(export_paths[k], d_exp, dest_name=export_paths[k].name)
-            print(f"[Export] Mirrored Flat v3.3 export to Drive -> {d_exp}", flush=True)
-
-    tracker.finish(summary_extra={"best_val_bpc": best_val_bpc, "completed_steps": total_steps})
 
 
 if __name__ == "__main__":

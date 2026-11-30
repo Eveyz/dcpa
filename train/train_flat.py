@@ -627,6 +627,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
 
     start_step = 0
     best_val_bpc = float("inf")
+    ema_bpc: Optional[float] = None
     resumed_wandb_id: Optional[str] = None
 
     if args.resume != "none":
@@ -657,6 +658,8 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                         print(f"[Resume][WARN] GradScaler state skipped ({sc_exc}); starting fresh scale.", flush=True)
             start_step = int(ck.get("step", res.step))
             best_val_bpc = float(ck.get("best_val_bpc", float("inf")))
+            if ck.get("ema_bpc") is not None and math.isfinite(float(ck["ema_bpc"])):
+                ema_bpc = float(ck["ema_bpc"])
             resumed_wandb_id = ck.get("wandb_run_id")
             if "rng_state" in ck:
                 restore_rng_state(ck["rng_state"])
@@ -724,6 +727,8 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
     active_stage_name: Optional[str] = None
     stage_enter_step: int = resolve_stage_for_step(schedule, start_step).start_step
     win_bytes = 0
+    win_lang_sum_t: Optional[torch.Tensor] = None
+    win_lang_cnt = 0
     win_t0 = time.perf_counter()
     last_completed_step = start_step
     stop_reason = "completed"
@@ -805,6 +810,9 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 else:
                     loss_scaled.backward()
                 last_out = out
+                lang_det = out.loss_lang.detach().float()
+                win_lang_sum_t = lang_det.clone() if win_lang_sum_t is None else (win_lang_sum_t + lang_det)
+                win_lang_cnt += 1
                 if out.expert_counts:
                     if acc_expert_counts is None:
                         acc_expert_counts = [c.detach().clone() for c in out.expert_counts]
@@ -910,9 +918,19 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             if is_log_step:
                 synchronize(device)
                 m = last_out.materialize_metrics() if last_out is not None else {}
+                win_lang_mean = (
+                    float((win_lang_sum_t / float(win_lang_cnt)).item())
+                    if (win_lang_sum_t is not None and win_lang_cnt > 0)
+                    else float(m.get("loss_lang", 0.0))
+                )
+                win_lang_sum_t = None
+                win_lang_cnt = 0
                 if dist_ctx.is_distributed:
-                    avg_pack = all_reduce_metrics_dict({"__loss_val__": loss_val, **m}, dist_ctx, device)
+                    avg_pack = all_reduce_metrics_dict(
+                        {"__loss_val__": loss_val, "__win_lang__": win_lang_mean, **m}, dist_ctx, device
+                    )
                     loss_val = float(avg_pack.pop("__loss_val__", loss_val))
+                    win_lang_mean = float(avg_pack.pop("__win_lang__", win_lang_mean))
                     m = avg_pack
 
                 if dist_ctx.is_primary:
@@ -921,11 +939,18 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                     win_bytes = 0
                     win_t0 = time.perf_counter()
 
-                    train_bpc = float(m.get("loss_lang", 0.0)) / math.log(2.0)
-                    v_str = f" | val_bpc={val_bpc:.4f}" if val_bpc is not None else ""
+                    train_bpc = win_lang_mean / math.log(2.0)
+                    if step_healthy and math.isfinite(train_bpc):
+                        ema_bpc = train_bpc if ema_bpc is None else (0.9 * ema_bpc + 0.1 * train_bpc)
+                    ema_val = ema_bpc if ema_bpc is not None else train_bpc
+                    v_str = (
+                        f" | val_bpc={val_bpc:.4f} (best={best_val_bpc:.4f})"
+                        if val_bpc is not None
+                        else ""
+                    )
                     print(
                         f"[Step {completed_step:>6d}/{total_steps} | {st.name}] "
-                        f"bpc={train_bpc:.4f}{v_str} | jepa={m.get('loss_jepa', 0.0):.4f} | unc={m.get('loss_unc', 0.0):.4f} | "
+                        f"bpc={train_bpc:.4f} | ema={ema_val:.4f}{v_str} | jepa={m.get('loss_jepa', 0.0):.4f} | unc={m.get('loss_unc', 0.0):.4f} | "
                         f"ovf={m.get('overflow_byte_ratio', 0.0):.4f} | gn={grad_norm:.2f} | {kb_s:.1f} KB/s",
                         flush=True,
                     )
@@ -934,6 +959,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                         "step": completed_step,
                         "stage": st.name,
                         "train_bpc": train_bpc,
+                        "ema_bpc": ema_val,
                         "val_bpc": val_bpc,
                         "grad_norm": grad_norm,
                         "kb_s": kb_s,
@@ -946,6 +972,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                     if tracker.active and (tracker.should_log_step(completed_step, total_steps=total_steps) or val_bpc is not None):
                         wb_payload = {
                             "train/bpc": train_bpc,
+                            "train/ema_bpc": ema_val,
                             "train/loss_total": loss_val,
                             "train/loss_jepa": float(m.get("loss_jepa", 0.0)),
                             "train/loss_unc": float(m.get("loss_unc", 0.0)),
@@ -971,6 +998,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                         "optimizer": optimizer.state_dict(),
                         "grad_scaler": scaler.state_dict() if use_fp16 else None,
                         "best_val_bpc": best_val_bpc,
+                        "ema_bpc": ema_bpc,
                         "wandb_run_id": tracker.run_id,
                         "rng_state": capture_rng_state(),
                     }

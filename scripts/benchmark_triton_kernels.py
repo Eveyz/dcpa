@@ -516,7 +516,9 @@ def run_correctness_suite(device: torch.device, dtypes: list[torch.dtype]) -> li
                 _record(f"K5.carrier_{tag}.slots(K=10,D=768)", dt, ref_scan.slots_seq, got_scan.slots_seq, relax=True)
                 _record(f"K5.carrier_{tag}.edges(K=10,D=768)", dt, ref_scan.edges_seq, got_scan.edges_seq, relax=True)
                 _record(f"K5.carrier_{tag}.occ(K=10,D=768)", dt, ref_scan.occ_seq, got_scan.occ_seq, relax=True)
-                _record(f"K5.carrier_{tag}.evict_tgt(K=10,D=768)", dt, ref_scan.evict_target_seq, got_scan.evict_target_seq, relax=True)
+                if ref_scan.evict_target is not None:
+                    assert got_scan.evict_target is not None
+                    _record(f"K5.carrier_{tag}.evict_tgt(K=10,D=768)", dt, ref_scan.evict_target, got_scan.evict_target, relax=True)
                 assert torch.equal(ref_scan.final_state.slot0_pinned, got_scan.final_state.slot0_pinned)
 
             # Direct Kernel 5 `inplace=True` buffer mutation parity check (uint8-backed slot0_pinned)

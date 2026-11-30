@@ -121,13 +121,29 @@ def _collect_config_dict_keys(tree: ast.Module) -> dict[str, set[str]]:
     return mapping
 
 
+def _2d_broadcast_axis_of_subscript(node: ast.AST) -> tuple[str, int] | None:
+    """If `node` is `var[:, None]` -> `(var, 0)` (col-broadcast); `var[None, :]` -> `(var, 1)` (row-broadcast)."""
+    if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and isinstance(node.slice, ast.Tuple)):
+        return None
+    if len(node.slice.elts) != 2:
+        return None
+    e0, e1 = node.slice.elts
+    is_none_0 = isinstance(e0, ast.Constant) and e0.value is None
+    is_none_1 = isinstance(e1, ast.Constant) and e1.value is None
+    if isinstance(e0, ast.Slice) and is_none_1:
+        return (node.value.id, 0)
+    if is_none_0 and isinstance(e1, ast.Slice):
+        return (node.value.id, 1)
+    return None
+
+
 def _audit_triton_module(
     path: Path,
     *,
     min_kernels: int,
     min_launches: int,
-    extra_kernel_param_map: dict[str, tuple[list[str], set[str], set[str]]] | None = None,
-) -> dict[str, tuple[list[str], set[str], set[str]]]:
+    extra_kernel_param_map: dict[str, tuple[list[str], set[str], set[str], bool]] | None = None,
+) -> dict[str, tuple[list[str], set[str], set[str], bool]]:
     """Rigorously audit every `@triton.jit` kernel and launch site in a Python module."""
     src = path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(path))
@@ -135,7 +151,8 @@ def _audit_triton_module(
     assert len(kernels) >= min_kernels, f"{path.name}: expected >= {min_kernels} kernels, found {len(kernels)}"
 
     config_keys_map = _collect_config_dict_keys(tree)
-    kernel_param_map: dict[str, tuple[list[str], set[str], set[str]]] = dict(extra_kernel_param_map or {})
+    kernel_param_map: dict[str, tuple[list[str], set[str], set[str], bool]] = dict(extra_kernel_param_map or {})
+    triton_launch_meta = {"num_warps", "num_stages", "num_ctas"}
 
     forbidden_nodes = (
         ast.ListComp,
@@ -152,7 +169,7 @@ def _audit_triton_module(
         ast.Dict,
         ast.Set,
     )
-    fragile_tl_attrs = {"rsqrt", "clamp", "tanh"}
+    fragile_tl_attrs = {"rsqrt", "clamp", "tanh", "int1"}
 
     for fn in kernels:
         param_names = [a.arg for a in fn.args.args]
@@ -162,8 +179,9 @@ def _audit_triton_module(
                 constexpr_names.add(a.arg)
 
         reset_vals, restore_vals, cfg_var = _extract_autotune_info(fn)
+        is_autotuned = cfg_var is not None
         auto_keys = config_keys_map.get(cfg_var, set()) if cfg_var is not None else set()
-        kernel_param_map[fn.name] = (param_names, constexpr_names, auto_keys)
+        kernel_param_map[fn.name] = (param_names, constexpr_names, auto_keys, is_autotuned)
 
         # 1. Every autotuned config key must be a `tl.constexpr` parameter of the kernel
         for ak in auto_keys:
@@ -178,7 +196,7 @@ def _audit_triton_module(
         for rz in reset_vals:
             assert rz in param_names, f"{fn.name}: reset_to_zero `{rz}` is not a parameter of {fn.name}!"
 
-        # 3. Walk kernel body for Triton-illegal Python constructs
+        # 3. Walk kernel body for Triton-illegal Python constructs & broadcast/dtype traps
         for node in ast.walk(fn):
             assert not isinstance(node, forbidden_nodes), (
                 f"{fn.name}:{getattr(node, 'lineno', '?')} uses Triton-unsupported {type(node).__name__}"
@@ -188,12 +206,23 @@ def _audit_triton_module(
                 assert node.lower is None and node.upper is None and node.step is None, (
                     f"{fn.name}:{node.lineno} uses dynamic slice inside @triton.jit"
                 )
-            # No Python `and`/`or`/`not` on runtime Triton tensors (only constexpr or compile-time ints)
+            # Catch 2D row/col broadcast typos like `mask_m[:, None] & mask_n[:, None]`!
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr)):
+                lhs_b = _2d_broadcast_axis_of_subscript(node.left)
+                rhs_b = _2d_broadcast_axis_of_subscript(node.right)
+                if lhs_b is not None and rhs_b is not None:
+                    l_var, l_ax = lhs_b
+                    r_var, r_ax = rhs_b
+                    if l_var.endswith(("_m", "_i")) and r_var.endswith(("_n", "_j")):
+                        assert l_ax != r_ax, (
+                            f"{fn.name}:{node.lineno} incompatible 2D tile broadcast `{l_var}` and `{r_var}` on same axis!"
+                        )
+            # No Python `and`/`or`/`not` on runtime Triton tensors (strictly constexpr only!)
             if isinstance(node, ast.BoolOp):
                 for val in node.values:
                     for sub in ast.walk(val):
                         if isinstance(sub, ast.Name):
-                            assert sub.id in constexpr_names or sub.id in ("k", "True", "False"), (
+                            assert sub.id in constexpr_names or sub.id in ("True", "False"), (
                                 f"{fn.name}:{node.lineno} uses Python BoolOp on runtime tensor `{sub.id}`"
                             )
             if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -216,7 +245,7 @@ def _audit_triton_module(
                         raise AssertionError(
                             f"{fn.name}:{sub.lineno} calls `.to()` directly on loop var `{loop_var}`"
                         )
-            # No version-fragile `tl.rsqrt`, `tl.clamp`, `tl.math.tanh`, or `torch.*` calls
+            # No version-fragile `tl.rsqrt`, `tl.clamp`, `tl.math.tanh`, `tl.int1`, or `torch.*` calls
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Attribute):
                     if node.func.attr in fragile_tl_attrs:
@@ -251,8 +280,12 @@ def _audit_triton_module(
             and node.func.value.id in kernel_param_map
         ):
             kname = node.func.value.id
-            params, _, auto_keys = kernel_param_map[kname]
-            kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+            params, _, auto_keys, is_autotuned = kernel_param_map[kname]
+            all_kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+            meta_kws = all_kw_names & triton_launch_meta
+            if is_autotuned:
+                assert not meta_kws, f"{path.name}: autotuned {kname}:{node.lineno} must not pass manual {meta_kws}"
+            kw_names = all_kw_names - triton_launch_meta
             overlap = kw_names & auto_keys
             assert not overlap, f"{path.name}: launch of {kname}:{node.lineno} passes autotuned keys manually: {overlap}"
             expected_total = len(params) - len(auto_keys)
@@ -788,3 +821,125 @@ def test_scan_block_d_and_async_prefetcher_passthrough() -> None:
         assert calls == 1
         assert b.x_bytes.device.type == dev.type
         pf.reset()
+
+
+@pytest.mark.parametrize("device", _local_devices())
+def test_inplace_semantics_parity_and_aliasing_guards(device: torch.device, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CPU/MPS fallbacks honor exact in-place semantics in eval while blocking aliased / requires_grad inputs."""
+    from dcpa.ops.triton_fused import _env_triton_fused_default
+
+    monkeypatch.setenv("DCPA_TRITON_FUSED", "0")
+    assert _env_triton_fused_default() is False
+    monkeypatch.setenv("DCPA_TRITON_FUSED", "1")
+    assert _env_triton_fused_default() is True
+
+    torch.manual_seed(2027)
+    # 1. Exact in-place data_ptr() & storage mutation on CPU/MPS under inference_mode
+    with torch.inference_mode():
+        w = torch.ones((64,), device=device)
+        res = torch.randn((8, 64), device=device)
+        res_orig = res.clone()
+        delta = torch.randn((8, 64), device=device)
+        delta_orig = delta.clone()
+        delta_ptr = delta.data_ptr()
+        s_out, y_norm = fused_residual_rmsnorm_inplace(res, delta, w, 1e-6, mutate_target="delta")
+        assert s_out.data_ptr() == delta_ptr
+        assert torch.allclose(delta, res_orig + delta_orig, atol=1e-6)
+        assert torch.equal(res, res_orig)
+
+        gu = torch.randn((8, 128), device=device)
+        gu_orig = gu.clone()
+        sw = fused_swiglu_inplace_left(gu)
+        assert sw.data_ptr() == gu.data_ptr()
+        g_ref, u_ref = gu_orig.chunk(2, dim=-1)
+        assert torch.allclose(sw, F.silu(g_ref) * u_ref, atol=1e-6)
+        assert torch.allclose(gu[:, :64], F.silu(g_ref) * u_ref, atol=1e-6)
+
+        q = torch.randn((2, 7, 4, 24), device=device)
+        q_orig = q.clone()
+        pos = torch.arange(7, device=device, dtype=torch.int32).unsqueeze(0).expand(2, 7)
+        dep = torch.zeros((2, 7), device=device, dtype=torch.int32)
+        q_rot = apply_concept_rope_2d(q, pos, dep, inplace=True)
+        assert q_rot.data_ptr() == q.data_ptr()
+        assert not torch.equal(q, q_orig)
+
+        h = torch.randn((2, 9, 64), device=device)
+        h_orig = h.clone()
+        hp = torch.ones((2, 9), device=device, dtype=torch.int32)
+        h_rot = apply_holographic_rope(h, hp, max_pos=16, inplace=True)
+        assert h_rot.data_ptr() == h.data_ptr()
+        assert not torch.equal(h, h_orig)
+
+        xm = torch.randn((11, 64), device=device)
+        xm_ptr = xm.data_ptr()
+        ys = torch.randn((11, 64), device=device)
+        yr = torch.randn((22, 64), device=device)
+        pm = torch.randperm(22, device=device)
+        gb = torch.rand((11, 2), device=device)
+        ym = fused_moe_unpermute_residual(xm, ys, yr, pm, gb, inplace_x=True)
+        assert ym.data_ptr() == xm_ptr
+
+        # Overlapping slice aliasing must NOT corrupt storage via race-prone in-place writes
+        shared_buf = torch.randn((9, 64), device=device)
+        shared_orig = shared_buf.clone()
+        s_alias, _ = fused_residual_rmsnorm_inplace(
+            shared_buf[:-1], shared_buf[1:], w, 1e-6, mutate_target="delta"
+        )
+        assert torch.allclose(s_alias, shared_orig[:-1] + shared_orig[1:], atol=1e-6)
+        assert torch.equal(shared_buf, shared_orig)
+
+    # 2. Outer autograd tensor (`requires_grad=True`) inside `with torch.no_grad():` MUST NOT be mutated in-place!
+    x_leaf = torch.randn((5, 64), device=device, requires_grad=True)
+    x_act = x_leaf * 2.0  # requires_grad == True
+    x_act_snap = x_act.detach().clone()
+    w_g = torch.ones((64,), device=device)
+    with torch.no_grad():
+        y_no_mut = fused_rmsnorm_inplace(x_act, w_g, 1e-6)
+        assert y_no_mut.data_ptr() != x_act.data_ptr()
+        assert torch.equal(x_act, x_act_snap)
+    x_act.pow(2).sum().backward()
+    assert x_leaf.grad is not None and torch.isfinite(x_leaf.grad).all()
+
+
+def test_hippocampus_compiled_step_compact_toggle_and_streaming_alias() -> None:
+    """Verify compiled Hippocampus step safely handles `compact_two_slot=False` override & streaming alias."""
+    torch.manual_seed(2028)
+    cfg = DCPAFlatConfig.flat_micro()
+    model = DCPAModelFlat(cfg).eval()
+    doc_b = torch.randint(32, 122, (48,), dtype=torch.uint8)
+    s_seq = model.forward_streaming_sequence(doc_b, hip_enabled=True)
+    s_doc = model.run_streaming_document(doc_b, hip_enabled=True)
+    assert torch.allclose(s_seq["byte_logits"], s_doc["byte_logits"], atol=1e-6)
+
+    model.hippocampus.enable_compiled_interleaved_step(
+        model._g2_carrier_step_adapter,
+        backend="aot_eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    try:
+        P, S = cfg.grid_lanes, cfg.hip_chunk_size
+        x3 = torch.randn((P, S, cfg.d_concept))
+        fs = torch.randn((P, S, cfg.d_s))
+        sn = torch.rand((P, S)) * 0.4
+        mi = torch.rand((P, S)) * 3.0 + 1.0
+        doc = torch.zeros((P, S), dtype=torch.int32)
+        rst = torch.zeros((P, S), dtype=torch.bool)
+        rst[:, 0] = True
+        val = torch.ones((P, S), dtype=torch.bool)
+        pin = torch.zeros((P, S), dtype=torch.bool)
+        unpin = torch.zeros((P, S), dtype=torch.bool)
+        g2_0 = model.carrier_g2.init_state(P, dtype=torch.float32)
+
+        with torch.no_grad():
+            out_2 = model.hippocampus.forward_interleaved_with_carrier_g2(
+                x3, fs, sn, mi, doc, rst, val, pin, unpin, g2_0, model._g2_carrier_step_adapter, compact_two_slot=True
+            )
+            out_k = model.hippocampus.forward_interleaved_with_carrier_g2(
+                x3, fs, sn, mi, doc, rst, val, pin, unpin, g2_0, model._g2_carrier_step_adapter, compact_two_slot=False
+            )
+        assert out_2.write_events.beta.shape[2] == 2
+        assert out_k.write_events.beta.shape[2] == cfg.k_slots
+        assert (out_2.c_fused_seq - out_k.c_fused_seq).abs().max().item() < 1e-5
+    finally:
+        model.hippocampus.disable_compiled_interleaved_step()

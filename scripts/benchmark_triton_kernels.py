@@ -134,6 +134,18 @@ def _measure_memcpy_hbm_bw(device: torch.device) -> float:
     return (bytes_rw / (ms * 1e-3)) / 1e9
 
 
+def _has_native_bf16(device: torch.device) -> bool:
+    """Return True only when the GPU has hardware BF16 Tensor Cores (SM >= 8.0),
+    excluding software-emulated BF16 on Turing (T4 SM 7.5)."""
+    major, _ = torch.cuda.get_device_capability(device)
+    if major < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def print_hardware_info(device: torch.device) -> dict[str, Any]:
     props = torch.cuda.get_device_properties(device)
     triton_ver = "N/A"
@@ -142,12 +154,13 @@ def print_hardware_info(device: torch.device) -> dict[str, Any]:
 
         triton_ver = getattr(triton, "__version__", "unknown")
     emp_bw = _measure_memcpy_hbm_bw(device)
+    native_bf16 = _has_native_bf16(device)
     info = {
         "gpu_name": props.name,
         "compute_capability": f"{props.major}.{props.minor}",
         "multi_processor_count": int(props.multi_processor_count),
         "total_vram_gib": round(props.total_memory / (1024**3), 2),
-        "bf16_supported": bool(torch.cuda.is_bf16_supported()),
+        "bf16_supported": native_bf16,
         "pytorch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "triton_version": triton_ver,
@@ -176,20 +189,22 @@ def benchmark_cuda_fn(
     ctx = torch.inference_mode() if inference_mode else torch.enable_grad()
     with ctx:
         for _ in range(warmup):
-            _ = fn()
+            out = fn()
+            del out
         torch.cuda.synchronize(device)
 
         torch.cuda.reset_peak_memory_stats(device)
         mem_before = torch.cuda.memory_allocated(device)
+        s_ev = torch.cuda.Event(enable_timing=True)
+        e_ev = torch.cuda.Event(enable_timing=True)
         times_ms: list[float] = []
         for _ in range(iters):
-            s_ev = torch.cuda.Event(enable_timing=True)
-            e_ev = torch.cuda.Event(enable_timing=True)
             s_ev.record()
-            _ = fn()
+            out = fn()
             e_ev.record()
             torch.cuda.synchronize(device)
             times_ms.append(float(s_ev.elapsed_time(e_ev)))
+            del out
         peak_delta_mib = max(0.0, (torch.cuda.max_memory_allocated(device) - mem_before) / (1024.0**2))
     return float(statistics.median(times_ms)), peak_delta_mib
 
@@ -501,7 +516,49 @@ def run_correctness_suite(device: torch.device, dtypes: list[torch.dtype]) -> li
                 _record(f"K5.carrier_{tag}.slots(K=10,D=768)", dt, ref_scan.slots_seq, got_scan.slots_seq, relax=True)
                 _record(f"K5.carrier_{tag}.edges(K=10,D=768)", dt, ref_scan.edges_seq, got_scan.edges_seq, relax=True)
                 _record(f"K5.carrier_{tag}.occ(K=10,D=768)", dt, ref_scan.occ_seq, got_scan.occ_seq, relax=True)
+                _record(f"K5.carrier_{tag}.evict_tgt(K=10,D=768)", dt, ref_scan.evict_target_seq, got_scan.evict_target_seq, relax=True)
                 assert torch.equal(ref_scan.final_state.slot0_pinned, got_scan.final_state.slot0_pinned)
+
+            # Direct Kernel 5 `inplace=True` buffer mutation parity check (uint8-backed slot0_pinned)
+            P_ip, K_ip, D_ip, dr_ip = 7, 10, 768, 16
+            sl_0 = F.normalize(torch.randn((P_ip, K_ip, D_ip), device=device, dtype=dt), dim=-1) * 0.6
+            ed_0 = torch.tanh(torch.randn((P_ip, K_ip, K_ip, dr_ip), device=device, dtype=dt) * 0.2)
+            oc_0 = torch.empty((P_ip, K_ip), device=device, dtype=torch.float32).uniform_(0.1, 0.85)
+            pn_0 = torch.tensor([i % 2 == 0 for i in range(P_ip)], device=device, dtype=torch.bool)
+            rt_0 = (0.05 + 0.98 * (oc_0 - 0.05)).clamp(0.05, 0.95)
+            ui_0 = F.normalize(torch.randn((P_ip, D_ip), device=device, dtype=torch.float32), dim=-1) * 0.8
+            sm_0 = F.normalize(torch.randn((P_ip, D_ip), device=device, dtype=torch.float32), dim=-1) * 0.8
+            lm_0 = torch.empty((P_ip, K_ip), device=device, dtype=torch.float32).uniform_(0.2, 0.9)
+            eo_0 = torch.tanh(torch.randn((P_ip, K_ip, dr_ip), device=device, dtype=torch.float32))
+            ei_0 = torch.tanh(torch.randn((P_ip, K_ip, dr_ip), device=device, dtype=torch.float32))
+            ks_0 = torch.randint(0, K_ip, (P_ip,), device=device, dtype=torch.int64)
+            kc_0 = torch.randint(0, K_ip, (P_ip,), device=device, dtype=torch.int64)
+            us_0 = torch.zeros((P_ip,), device=device, dtype=torch.int64)
+            vs_0 = torch.ones((P_ip,), device=device, dtype=torch.int64)
+            ga_0 = torch.rand((P_ip, 1), device=device, dtype=torch.float32)
+            sf_0 = torch.rand((P_ip,), device=device, dtype=torch.float32)
+            ro_0 = torch.empty((P_ip,), device=device, dtype=torch.float32).uniform_(0.2, 0.88)
+            eta_0 = torch.tensor(0.12, device=device, dtype=torch.float32)
+            vb_0 = torch.tensor([i != 3 for i in range(P_ip)], device=device, dtype=torch.bool)
+            pt_0 = torch.tensor([i == 1 for i in range(P_ip)], device=device, dtype=torch.bool)
+            with triton_fused_override(True):
+                oop_res = fused_carrier_state_update(
+                    sl_0.clone(), ed_0.clone(), oc_0.clone(), pn_0.clone(),
+                    rt_0, ui_0, sm_0, lm_0, eo_0, ei_0, ks_0, kc_0, us_0, vs_0,
+                    ga_0, sf_0, ro_0, eta_0, vb_0, pin_trig=pt_0, pin_enabled=True,
+                    occ_min=0.05, occ_max=0.95, write_occ=0.75, edge_decay=0.97, eps=1e-6, inplace=False,
+                )
+                sl_ip, ed_ip, oc_ip, pn_ip = sl_0.clone(), ed_0.clone(), oc_0.clone(), pn_0.clone()
+                ip_res = fused_carrier_state_update(
+                    sl_ip, ed_ip, oc_ip, pn_ip,
+                    rt_0, ui_0, sm_0, lm_0, eo_0, ei_0, ks_0, kc_0, us_0, vs_0,
+                    ga_0, sf_0, ro_0, eta_0, vb_0, pin_trig=pt_0, pin_enabled=True,
+                    occ_min=0.05, occ_max=0.95, write_occ=0.75, edge_decay=0.97, eps=1e-6, inplace=True,
+                )
+            assert oop_res is not None and ip_res is not None
+            assert ip_res[0].data_ptr() == sl_ip.data_ptr() and ip_res[3].data_ptr() == pn_ip.data_ptr()
+            assert torch.equal(oop_res[3], ip_res[3])
+            _record("K5.carrier_direct_inplace_vs_oop", dt, oop_res[0], ip_res[0])
 
         # --- Stage 4 Hippocampus 2-Slot Compaction vs Dense K-Slot Parity (FP32) ---
         cfg_h = DCPAFlatConfig.flat_micro()
@@ -645,7 +702,47 @@ def run_training_grad_parity_suite(device: torch.device, dtypes: list[torch.dtyp
         _check("Train.Op1.L4_Unified.dV_g", dt, vg_r.grad, vg_t.grad, relax=True)
         _check("Train.Op1.L4_Unified.dSink", dt, sk_r.grad, sk_t.grad, relax=True)
 
-        # --- Op 2: Flash CopyRing (non-pow2 d_k=24, d_s=192, H=8) ---
+        # Op 1A: L1 inclusive window (strict_past=False, no graph/sink) + ragged partial tile S_rag=99!
+        S_rag = 99
+        doc_rag = doc[:, :S_rag].contiguous()
+        val_rag = val[:, :S_rag].contiguous()
+        q1_0 = q0[:, :S_rag].contiguous()
+        k1_0 = k0[:, :S_rag].contiguous()
+        v1_0 = v0[:, :S_rag].contiguous()
+        go1_0 = g_out[:, :S_rag].contiguous()
+
+        def _ref_l1_rag(q_i, k_i, v_i):
+            idx_s = torch.arange(S_rag, device=device)
+            diff_m = idx_s[:, None] - idx_s[None, :]
+            in_w = (diff_m >= 0) & (diff_m < W)
+            same = (doc_rag[:, :, None] == doc_rag[:, None, :]) & (doc_rag[:, :, None] >= 0) & val_rag[:, :, None]
+            dfb = (diff_m == 0)[None, :, :] & ((~val_rag[:, :, None]) | (doc_rag[:, :, None] < 0))
+            m_full = (same & in_w[None, :, :]) | dfb  # [P, S_rag, S_rag]
+            qh = q_i.permute(0, 2, 1, 3)
+            kh = k_i.permute(0, 2, 1, 3)
+            vh = v_i.permute(0, 2, 1, 3)
+            sc = torch.matmul(qh, kh.transpose(-2, -1)).float() * scale
+            sc = torch.where(m_full.unsqueeze(1), sc, torch.full_like(sc, -1.0e9))
+            att = F.softmax(sc, dim=-1).to(dt)
+            return torch.matmul(att, vh).permute(0, 2, 1, 3).contiguous()
+
+        q1r, k1r, v1r = q1_0.clone().requires_grad_(True), k1_0.clone().requires_grad_(True), v1_0.clone().requires_grad_(True)
+        o1r = _ref_l1_rag(q1r, k1r, v1r)
+        o1r.backward(go1_0)
+
+        q1t, k1t, v1t = q1_0.clone().requires_grad_(True), k1_0.clone().requires_grad_(True), v1_0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            o1t = flash_window_graph_attn_autograd(
+                q1t, k1t, v1t, doc_rag, val_rag, window_size=W, scale=scale, strict_past=False
+            )
+        assert o1t is not None
+        o1t.backward(go1_0)
+        _check("Train.Op1A.L1_Ragged(S=99).fwd", dt, o1r, o1t, relax=True)
+        _check("Train.Op1A.L1_Ragged(S=99).dQ", dt, q1r.grad, q1t.grad, relax=True)
+        _check("Train.Op1A.L1_Ragged(S=99).dK", dt, k1r.grad, k1t.grad, relax=True)
+        _check("Train.Op1A.L1_Ragged(S=99).dV", dt, v1r.grad, v1t.grad, relax=True)
+
+        # --- Op 2: Flash CopyRing (non-pow2 d_k=24, d_s=192, H=8, plus partial-tile S_rag=99 check!) ---
         d_k_c, d_s_c = 24, 192
         scale_c = 1.0 / math.sqrt(float(d_k_c))
         qc0 = torch.randn((P, S, H, d_k_c), device=device, dtype=dt) * 0.5
@@ -691,6 +788,43 @@ def run_training_grad_parity_suite(device: torch.device, dtypes: list[torch.dtyp
         _check("Train.Op2.CopyRing.dK", dt, kcr.grad, kct.grad, relax=True)
         _check("Train.Op2.CopyRing.dV(f_stem)", dt, fsr.grad, fst.grad, relax=True)
         _check("Train.Op2.CopyRing.dSink", dt, skr.grad, skt.grad, relax=True)
+
+        # Op 2 partial boundary tile test (`S_rag = 99`, non-multiple of BLOCK_M=16 & BLOCK_N=32)
+        def _ref_cr_rag(q_i, k_i, v_i, sk_i):
+            idx_s = torch.arange(S_rag, device=device)
+            diff_m = idx_s[:, None] - idx_s[None, :]
+            vw = (
+                (doc_rag[:, :, None] == doc_rag[:, None, :])
+                & (doc_rag[:, :, None] >= 0)
+                & (diff_m >= 1)[None, :, :]
+                & (diff_m <= W)[None, :, :]
+            ).unsqueeze(1)
+            qh = q_i.permute(0, 2, 1, 3)
+            kh = k_i.permute(0, 2, 1, 3)
+            sw = torch.matmul(qh, kh.transpose(-2, -1)).float() * scale_c
+            sw = torch.where(vw, sw, torch.full_like(sw, float("-inf")))
+            sc = sk_i.view(1, H, 1, 1).expand(P, H, S_rag, 1)
+            aw = F.softmax(torch.cat([sw, sc], dim=-1), dim=-1)[..., :S_rag].mean(dim=1)
+            return torch.matmul(aw.to(dt), v_i)
+
+        qcr_g = qc0[:, :S_rag].contiguous().requires_grad_(True)
+        kcr_g = kc0[:, :S_rag].contiguous().requires_grad_(True)
+        fsr_g = fs0[:, :S_rag].contiguous().requires_grad_(True)
+        skr_g = skc0.clone().requires_grad_(True)
+        gc_rag = gc_out[:, :S_rag].contiguous()
+        _ref_cr_rag(qcr_g, kcr_g, fsr_g, skr_g).backward(gc_rag)
+
+        qct_g = qc0[:, :S_rag].contiguous().requires_grad_(True)
+        kct_g = kc0[:, :S_rag].contiguous().requires_grad_(True)
+        fst_g = fs0[:, :S_rag].contiguous().requires_grad_(True)
+        skt_g = skc0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            oct_g = flash_copy_ring_attn_autograd(qct_g, kct_g, fst_g, doc_rag, skt_g, window_size=W, scale=scale_c)
+        assert oct_g is not None
+        oct_g.backward(gc_rag)
+        _check("Train.Op2.CopyRing_Ragged(S=99).dQ", dt, qcr_g.grad, qct_g.grad, relax=True)
+        _check("Train.Op2.CopyRing_Ragged(S=99).dK", dt, kcr_g.grad, kct_g.grad, relax=True)
+        _check("Train.Op2.CopyRing_Ragged(S=99).dV", dt, fsr_g.grad, fst_g.grad, relax=True)
 
         # --- Op 3: Fused Cosine-Linear-CE (V=256, D=192, h_eps=1e-2, w_eps=1e-6) ---
         N_ce, D_ce = 4097, 192  # non-pow2 N and D!
@@ -853,26 +987,47 @@ def run_kernel_benchmarks(
     N_flat = P * S  # 20,480
     D, H, Dh, d_s, H_r = 768, 12, 64, 192, 768
 
-    # K1: Residual + RMSNorm (20480 x 768); small delta avoids FP16 overflow across repeated in-place bench iters
-    x1 = torch.randn((N_flat, D), device=device, dtype=dtype) * 1e-3
-    dx1 = torch.randn((N_flat, D), device=device, dtype=dtype) * 1e-3
+    # K1: Residual + RMSNorm (20480 x 768); alternate +x1/-x1 on in-place bench so dx1 NEVER overflows/drifts!
+    x1_pos = torch.randn((N_flat, D), device=device, dtype=dtype) * 0.1
+    x1_neg = -x1_pos
+    dx1 = torch.randn((N_flat, D), device=device, dtype=dtype)
     w1 = torch.ones((D,), device=device, dtype=torch.float32)
+    k1_step = 0
+
+    def _pyt_k1_oop() -> tuple[torch.Tensor, torch.Tensor]:
+        s = x1_pos + dx1
+        return s, fused_rmsnorm(s, w1, 1e-6)
+
+    def _tri_k1_ip() -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal k1_step
+        src = x1_pos if (k1_step & 1) == 0 else x1_neg
+        k1_step += 1
+        return fused_residual_rmsnorm_inplace(src, dx1, w1, 1e-6, mutate_target="delta")
+
     _bench(
         "K1.Residual+RMSNorm(20480x768)",
         bytes_eff=4.0 * N_flat * D * elem_b,  # read x, read dx, write sum, write norm
-        fn_pyt=lambda: fused_residual_rmsnorm_inplace(x1, dx1, w1, 1e-6),
-        fn_tri=lambda: fused_residual_rmsnorm_inplace(x1, dx1, w1, 1e-6, mutate_target="delta"),
+        fn_pyt=_pyt_k1_oop,
+        fn_tri=_tri_k1_ip,
     )
 
-    # K2A: Concept-RoPE 2D (32 x 640 x 12 x 64)
+    # K2A: Concept-RoPE 2D (32 x 640 x 12 x 64); alternate forward/inverse so in-place q2 norm never drifts!
     q2 = torch.randn((P, S, H, Dh), device=device, dtype=dtype)
     pos2 = torch.arange(S, device=device, dtype=torch.int32).unsqueeze(0).expand(P, S)
     dep2 = torch.randint(0, 32, (P, S), device=device, dtype=torch.int32)
+    k2_step = 0
+
+    def _tri_k2_ip() -> torch.Tensor:
+        nonlocal k2_step
+        inv = (k2_step & 1) == 1
+        k2_step += 1
+        return apply_concept_rope_2d(q2, pos2, dep2, inverse=inv, inplace=True)
+
     _bench(
         "K2.ConceptRoPE2D_ip(32x640x12x64)",
         bytes_eff=2.0 * P * S * H * Dh * elem_b,
         fn_pyt=lambda: apply_concept_rope_2d(q2, pos2, dep2, inplace=False),
-        fn_tri=lambda: apply_concept_rope_2d(q2, pos2, dep2, inplace=True),
+        fn_tri=_tri_k2_ip,
     )
 
     # K2B: Gather + Inverse Holo-RoPE (32 x 4096 x 192)
@@ -896,18 +1051,30 @@ def run_kernel_benchmarks(
         fn_tri=lambda: fused_masked_swiglu(gu3, active_row=act3),
     )
 
-    # K3B: Atomic-Free MoE Unpermute + 3-Way Residual (top_k=2, 20480 x 768); small deltas avoid FP16 overflow
-    x3 = torch.randn((N_flat, D), device=device, dtype=dtype) * 1e-3
-    ys3 = torch.randn((N_flat, D), device=device, dtype=dtype) * 1e-3
-    yr3 = torch.randn((N_flat * 2, D), device=device, dtype=dtype) * 1e-3
+    # K3B: Atomic-Free MoE Unpermute + 3-Way Residual (top_k=2, 20480 x 768); alternate +ys/-ys to stay bounded!
+    x3 = torch.randn((N_flat, D), device=device, dtype=dtype)
+    ys3_pos = torch.randn((N_flat, D), device=device, dtype=dtype) * 0.1
+    ys3_neg = -ys3_pos
+    yr3_pos = torch.randn((N_flat * 2, D), device=device, dtype=dtype) * 0.1
+    yr3_neg = -yr3_pos
     perm3 = torch.randperm(N_flat * 2, device=device, dtype=torch.int64)
     gb3 = torch.rand((N_flat, 2), device=device, dtype=torch.float32)
     sm3 = torch.ones((N_flat,), device=device, dtype=torch.bool)
+    k3_step = 0
+
+    def _tri_k3_ip() -> torch.Tensor:
+        nonlocal k3_step
+        even = (k3_step & 1) == 0
+        k3_step += 1
+        return fused_moe_unpermute_residual(
+            x3, ys3_pos if even else ys3_neg, yr3_pos if even else yr3_neg, perm3, gb3, sample_mask=sm3, inplace_x=True
+        )
+
     _bench(
         "K3.MoE_Unperm+Res(k=2,20480x768)",
         bytes_eff=5.0 * N_flat * D * elem_b,
-        fn_pyt=lambda: fused_moe_unpermute_residual(x3, ys3, yr3, perm3, gb3, sample_mask=sm3, inplace_x=False),
-        fn_tri=lambda: fused_moe_unpermute_residual(x3, ys3, yr3, perm3, gb3, sample_mask=sm3, inplace_x=True),
+        fn_pyt=lambda: fused_moe_unpermute_residual(x3, ys3_pos, yr3_pos, perm3, gb3, sample_mask=sm3, inplace_x=False),
+        fn_tri=_tri_k3_ip,
     )
 
     # K4A: Unified L4/L6 Window (W=128) + Graph (K=8) + Sink (32 x 640 x 12 x 64)
@@ -1154,14 +1321,14 @@ def run_e2e_benchmarks(
     doc_stream = torch.randint(32, 126, (128,), device=device, dtype=torch.uint8)
     with triton_fused_override(False):
         t_dec_pyt, m_dec_pyt = benchmark_cuda_fn(
-            lambda: model.run_streaming_document(doc_stream, hip_enabled=True),
+            lambda: model.forward_streaming_sequence(doc_stream, hip_enabled=True),
             warmup=2,
             iters=5,
             device=device,
         )
     with triton_fused_override(True):
         t_dec_tri, m_dec_tri = benchmark_cuda_fn(
-            lambda: model.run_streaming_document(doc_stream, hip_enabled=True),
+            lambda: model.forward_streaming_sequence(doc_stream, hip_enabled=True),
             warmup=2,
             iters=5,
             device=device,
@@ -1222,12 +1389,13 @@ def main() -> int:
     hw = print_hardware_info(device)
 
     bench_dtype = _dtype_from_str(args.dtype)
-    if bench_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
-        print("WARNING: GPU does not support native BF16; falling back to FP16 for benchmark.")
+    native_bf16 = _has_native_bf16(device)
+    if bench_dtype == torch.bfloat16 and not native_bf16:
+        print("WARNING: GPU lacks native BF16 Tensor Cores (SM < 8.0, e.g. T4); falling back to FP16 for benchmark.")
         bench_dtype = torch.float16
 
     test_dtypes = [torch.float32, torch.float16]
-    if torch.cuda.is_bf16_supported():
+    if native_bf16:
         test_dtypes.append(torch.bfloat16)
 
     correctness = run_correctness_suite(device, test_dtypes)

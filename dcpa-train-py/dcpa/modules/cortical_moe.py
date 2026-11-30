@@ -52,6 +52,9 @@ from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.rope import apply_concept_rope_2d
 from dcpa.ops.triton_fused import (
+    _can_mutate_inplace,
+    _has_unique_element_storage,
+    _tensors_share_storage,
     fused_masked_swiglu,
     fused_moe_unpermute_residual,
     fused_swiglu_inplace_left,
@@ -432,6 +435,15 @@ class DecoupledPluggableMoE(nn.Module):
                 y_routed_f = y_routed_f + g_base[:, k_i : k_i + 1] * yk
             y_routed = y_routed_f.to(x.dtype)
             y_base = x + y_shared + y_routed
+            if (
+                inplace_x
+                and _can_mutate_inplace(x)
+                and _has_unique_element_storage(x)
+                and (not _tensors_share_storage(x, y_shared))
+                and (not _tensors_share_storage(x, x_n))
+            ):
+                x.copy_(y_base)
+                y_base = x
         else:
             gate_full = torch.zeros((N, E), device=dev, dtype=torch.float32).scatter_add(1, top_idx, g_base)
             x_e = x_n.unsqueeze(0).expand(E, -1, -1)  # [E, N, D]
@@ -439,6 +451,15 @@ class DecoupledPluggableMoE(nn.Module):
             y_all = torch.bmm(F.silu(g_all) * u_all, w_d_t)  # [E, N, D]
             y_routed = torch.einsum("ne,end->nd", gate_full, y_all.float()).to(x.dtype)
             y_base = x + y_shared + y_routed
+            if (
+                inplace_x
+                and _can_mutate_inplace(x)
+                and _has_unique_element_storage(x)
+                and (not _tensors_share_storage(x, y_shared))
+                and (not _tensors_share_storage(x, x_n))
+            ):
+                x.copy_(y_base)
+                y_base = x
 
         # 4. Orthogonal Additive Dead-Zone Plugin Pool (0.0 bit-exact drift when inactive!)
         if len(self._plugin_packs) == 0:

@@ -896,7 +896,8 @@ class ContractiveGraphCarrier(nn.Module):
                 free_mask_always=free_mask_always,
                 pin_trig=p_t,
                 unpin_trig=u_t,
-                allow_inplace=(not self.return_prior) and (not self.pin_enabled),
+                # Keep `slots_pre` immutable here because it is returned as `et_t` (`evict_target_seq`)!
+                allow_inplace=False,
             )
             slots_arr[t] = out_t.slots
             edges_arr[t] = out_t.edges

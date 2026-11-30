@@ -37,7 +37,9 @@ import torch.nn.functional as F
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.triton_fused import (
     HAS_TRITON,
+    _as_u8_mask,
     _next_pow2_min,
+    _use_ieee_dot_for_tensor,
     is_triton_fused_enabled,
 )
 
@@ -156,7 +158,7 @@ if HAS_TRITON:
         not_val_q = val_q_raw == 0
 
         if HAS_SINK:
-            b_s = tl.load(sink_ptr + pid_h).to(tl.float32)
+            b_s = tl.maximum(tl.load(sink_ptr + pid_h).to(tl.float32), -1.0e20)
             m_i = tl.full([BLOCK_M], b_s, dtype=tl.float32)
             l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
         else:
@@ -445,7 +447,7 @@ if HAS_TRITON:
                 vg = tl.load(vg_base + kg * stride_vg_k, mask=mask_m[:, None] & mask_d[None, :], other=0.0).to(
                     tl.float32
                 )
-                p_g = tl.where(mask_m, tl.exp(sg - lse), 0.0)
+                p_g = tl.where(mask_m, tl.exp(tl.where(mask_m, sg - lse, -1.0e20)), 0.0)
                 dp_g = tl.sum(do_f32 * vg, axis=1)
                 ds_g = p_g * (dp_g - di)
                 tl.store(dsg_base + kg * stride_dsg_k, ds_g, mask=mask_m)
@@ -457,8 +459,8 @@ if HAS_TRITON:
                 )
 
         if HAS_SINK:
-            b_s = tl.load(sink_ptr + pid_h).to(tl.float32)
-            p_sink = tl.where(mask_m, tl.exp(b_s - lse), 0.0)
+            b_s = tl.maximum(tl.load(sink_ptr + pid_h).to(tl.float32), -1.0e20)
+            p_sink = tl.where(mask_m, tl.exp(tl.where(mask_m, b_s - lse, -1.0e20)), 0.0)
             dsink_blk = tl.sum(-p_sink * di, axis=0)
             tl.store(dsink_part_ptr + pid_p * stride_dsp_p + pid_h * stride_dsp_h + pid_m.to(tl.int64), dsink_blk)
 
@@ -665,7 +667,7 @@ if HAS_TRITON:
 
         total_out = tl.zeros([BLOCK_M, BLOCK_DS], dtype=tl.float32)
 
-        for h in tl.static_range(0, H):
+        for h in range(0, H):
             q_tile = tl.load(
                 q_ptr
                 + pid_p * stride_q_p
@@ -675,7 +677,7 @@ if HAS_TRITON:
                 mask=mask_m[:, None] & mask_dk[None, :],
                 other=0.0,
             )
-            b_s = tl.load(sink_ptr + h).to(tl.float32)
+            b_s = tl.maximum(tl.load(sink_ptr + h).to(tl.float32), -1.0e20)
             m_i = tl.full([BLOCK_M], b_s, dtype=tl.float32)
             l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
             acc_h = tl.zeros([BLOCK_M, BLOCK_DS], dtype=tl.float32)
@@ -696,7 +698,7 @@ if HAS_TRITON:
                 diff = offs_m[:, None] - offs_n[None, :]
                 valid_tile = (
                     mask_m[:, None]
-                    & mask_n[:, None]
+                    & mask_n[None, :]
                     & (doc_q[:, None] == doc_k[None, :])
                     & (doc_q[:, None] >= 0)
                     & (diff >= 1)
@@ -846,7 +848,7 @@ if HAS_TRITON:
             diff = offs_m[:, None] - offs_n[None, :]
             valid_tile = (
                 mask_m[:, None]
-                & mask_n[:, None]
+                & mask_n[None, :]
                 & (doc_q[:, None] == doc_k[None, :])
                 & (doc_q[:, None] >= 0)
                 & (diff >= 1)
@@ -861,8 +863,8 @@ if HAS_TRITON:
             di_acc,
             mask=mask_m,
         )
-        b_s = tl.load(sink_ptr + pid_h).to(tl.float32)
-        p_sink = tl.where(mask_m, tl.exp(b_s - lse), 0.0)
+        b_s = tl.maximum(tl.load(sink_ptr + pid_h).to(tl.float32), -1.0e20)
+        p_sink = tl.where(mask_m, tl.exp(tl.where(mask_m, b_s - lse, -1.0e20)), 0.0)
         tl.store(
             dsink_part_ptr + pid_p * stride_dsp_p + pid_h * stride_dsp_h + pid_m.to(tl.int64),
             tl.sum(-p_sink * di_acc, axis=0),
@@ -890,7 +892,7 @@ if HAS_TRITON:
             diff = offs_m[:, None] - offs_n[None, :]
             valid_tile = (
                 mask_m[:, None]
-                & mask_n[:, None]
+                & mask_n[None, :]
                 & (doc_q[:, None] == doc_k[None, :])
                 & (doc_q[:, None] >= 0)
                 & (diff >= 1)
@@ -977,7 +979,7 @@ if HAS_TRITON:
         q_hi = tl.minimum(S, k_start + BLOCK_N + WINDOW_SIZE)
         do_base = do_ptr + pid_p * stride_do_p
 
-        for h in tl.static_range(0, H):
+        for h in range(0, H):
             k_tile = tl.load(
                 k_ptr + pid_p * stride_k_p + offs_n[:, None].to(tl.int64) * stride_k_s + h * stride_k_h + offs_dk[None, :],
                 mask=mask_n[:, None] & mask_dk[None, :],
@@ -1015,7 +1017,7 @@ if HAS_TRITON:
                 diff = offs_m[:, None] - offs_n[None, :]
                 valid_tile = (
                     mask_m[:, None]
-                    & mask_n[:, None]
+                    & mask_n[None, :]
                     & (doc_q[:, None] == doc_k[None, :])
                     & (doc_q[:, None] >= 0)
                     & (diff >= 1)
@@ -1048,7 +1050,7 @@ if HAS_TRITON:
         triton.Config({"BLOCK_M": 64}, num_warps=4, num_stages=1),
     ]
 
-    @triton.autotune(configs=_COS_CE_CONFIGS, key=["D"])
+    @triton.autotune(configs=_COS_CE_CONFIGS, key=["N", "D"])
     @triton.jit
     def _cosine_ce_fwd_kernel(
         h_ptr,
@@ -1080,7 +1082,8 @@ if HAS_TRITON:
         inv_h = 1.0 / tl.sqrt(tl.sum(h * h, axis=1) + h_eps)
         h_n = h * inv_h[:, None]
         temp = tl.load(temp_ptr).to(tl.float32)
-        tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=0).to(tl.int32)
+        tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=-100).to(tl.int32)
+        valid_t = mask_m & (tgt >= 0) & (tgt < 256)
 
         m_i = tl.full([BLOCK_M], -1.0e20, dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -1103,11 +1106,11 @@ if HAS_TRITON:
             tgt_logit = tgt_logit + tl.sum(tl.where(is_tgt, logits, 0.0), axis=1)
 
         lse = m_i + tl.log(tl.maximum(l_i, 1.0e-20))
-        ce = lse - tgt_logit
+        ce = tl.where(valid_t, lse - tgt_logit, 0.0)
         tl.store(ce_out_ptr + offs_m.to(tl.int64), ce, mask=mask_m)
         tl.store(lse_out_ptr + offs_m.to(tl.int64), lse, mask=mask_m)
 
-    @triton.autotune(configs=_COS_CE_CONFIGS, key=["D"], reset_to_zero=["dtemp_part_ptr"])
+    @triton.autotune(configs=_COS_CE_CONFIGS, key=["N", "D"], reset_to_zero=["dtemp_part_ptr"])
     @triton.jit
     def _cosine_ce_bwd_dh_kernel(
         h_ptr,
@@ -1142,9 +1145,11 @@ if HAS_TRITON:
         inv_h = 1.0 / tl.sqrt(tl.sum(h * h, axis=1) + h_eps)
         h_n = h * inv_h[:, None]
         temp = tl.load(temp_ptr).to(tl.float32)
-        tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=0).to(tl.int32)
+        tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=-100).to(tl.int32)
+        valid_t = mask_m & (tgt >= 0) & (tgt < 256)
         lse = tl.load(lse_ptr + offs_m.to(tl.int64), mask=mask_m, other=0.0).to(tl.float32)
-        gce = tl.load(gce_ptr + offs_m.to(tl.int64), mask=mask_m, other=0.0).to(tl.float32)
+        gce_raw = tl.load(gce_ptr + offs_m.to(tl.int64), mask=mask_m, other=0.0).to(tl.float32)
+        gce = tl.where(valid_t, gce_raw, 0.0)
 
         dhn_acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
         dtemp_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -1231,14 +1236,16 @@ if HAS_TRITON:
             inv_h = 1.0 / tl.sqrt(tl.sum(h * h, axis=1) + h_eps)
             h_n = h * inv_h[:, None]
 
-            tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=-1).to(tl.int32)
+            tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=-100).to(tl.int32)
+            valid_t = mask_m & (tgt >= 0) & (tgt < 256)
             lse = tl.load(lse_ptr + offs_m.to(tl.int64), mask=mask_m, other=0.0).to(tl.float32)
-            gce = tl.load(gce_ptr + offs_m.to(tl.int64), mask=mask_m, other=0.0).to(tl.float32)
+            gce_raw = tl.load(gce_ptr + offs_m.to(tl.int64), mask=mask_m, other=0.0).to(tl.float32)
+            gce = tl.where(valid_t, gce_raw, 0.0)
 
             raw_cos = _tl_dot_safe(h_n, tl.trans(w_tile), True).to(tl.float32)
             probs = tl.exp(raw_cos * temp - lse[:, None])
             is_tgt = (offs_v[None, :] == tgt[:, None]).to(tl.float32)
-            d_logits = tl.where(mask_m[:, None], gce[:, None] * (probs - is_tgt) * temp, 0.0)
+            d_logits = tl.where(valid_t[:, None], gce[:, None] * (probs - is_tgt) * temp, 0.0)
             dw_acc = dw_acc + _tl_dot_safe(tl.trans(d_logits), h_n, True).to(tl.float32)
 
         tl.store(
@@ -1252,6 +1259,7 @@ if HAS_TRITON:
     # -----------------------------------------------------------------------
 
     _BWD_ROW_CONFIGS = [
+        triton.Config({}, num_warps=2, num_stages=1),
         triton.Config({}, num_warps=4, num_stages=1),
         triton.Config({}, num_warps=8, num_stages=1),
     ]
@@ -1540,8 +1548,9 @@ def _flash_win_graph_fwd_op(
         return out, lse
 
     block_d = _next_pow2_min(Dh, 16)
-    use_ieee = q.dtype == torch.float32
+    use_ieee = _use_ieee_dot_for_tensor(q)
     has_g = k_graph > 0
+    val_u8 = _as_u8_mask(seg_valid)
     sink_c = b_sink.contiguous()
     grid = lambda meta: (triton.cdiv(S, meta["BLOCK_M"]), P * H)
     _flash_win_graph_fwd_lse_kernel[grid](
@@ -1549,7 +1558,7 @@ def _flash_win_graph_fwd_op(
         k,
         v,
         seg_doc_id,
-        seg_valid,
+        val_u8,
         scores_g,
         v_g,
         sink_c,
@@ -1566,8 +1575,8 @@ def _flash_win_graph_fwd_op(
         v.stride(2),
         seg_doc_id.stride(0),
         seg_doc_id.stride(1),
-        seg_valid.stride(0),
-        seg_valid.stride(1),
+        val_u8.stride(0),
+        val_u8.stride(1),
         scores_g.stride(0) if has_g else 0,
         scores_g.stride(1) if has_g else 0,
         scores_g.stride(2) if has_g else 0,
@@ -1637,20 +1646,21 @@ def _flash_win_graph_bwd_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     P, S, H, Dh = q.shape
     do = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
-    dq = torch.empty_like(q)
-    dk = torch.empty_like(k)
-    dv = torch.empty_like(v)
+    dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    dk = torch.empty(k.shape, device=k.device, dtype=k.dtype)
+    dv = torch.empty(v.shape, device=v.device, dtype=v.dtype)
     has_g = k_graph > 0
-    dsg = torch.empty_like(scores_g) if has_g else torch.empty((1,), device=q.device, dtype=torch.float32)
+    dsg = torch.empty(scores_g.shape, device=q.device, dtype=scores_g.dtype) if has_g else torch.empty((1,), device=q.device, dtype=torch.float32)
     dvg = torch.empty(v_g.shape, device=q.device, dtype=v_g.dtype) if has_g else torch.empty((1,), device=q.device, dtype=q.dtype)
-    dsink = torch.zeros_like(b_sink)
+    dsink = torch.zeros(b_sink.shape, device=b_sink.device, dtype=b_sink.dtype)
 
     if S == 0 or P == 0:
         return dq, dk, dv, dsg, dvg, dsink
 
     di = (do.float() * out.float()).sum(dim=-1).contiguous()  # [P, S, H] fp32
     block_d = _next_pow2_min(Dh, 16)
-    use_ieee = q.dtype == torch.float32
+    use_ieee = _use_ieee_dot_for_tensor(q)
+    val_u8 = _as_u8_mask(seg_valid)
     sink_c = b_sink.contiguous()
 
     # Worst-case partial sink slots for min BLOCK_M = 16
@@ -1666,7 +1676,7 @@ def _flash_win_graph_bwd_op(
         lse,
         di,
         seg_doc_id,
-        seg_valid,
+        val_u8,
         scores_g,
         v_g,
         sink_c,
@@ -1691,8 +1701,8 @@ def _flash_win_graph_bwd_op(
         lse.stride(2),
         seg_doc_id.stride(0),
         seg_doc_id.stride(1),
-        seg_valid.stride(0),
-        seg_valid.stride(1),
+        val_u8.stride(0),
+        val_u8.stride(1),
         scores_g.stride(0) if has_g else 0,
         scores_g.stride(1) if has_g else 0,
         scores_g.stride(2) if has_g else 0,
@@ -1735,7 +1745,7 @@ def _flash_win_graph_bwd_op(
         lse,
         di,
         seg_doc_id,
-        seg_valid,
+        val_u8,
         dk,
         dv,
         q.stride(0),
@@ -1755,8 +1765,8 @@ def _flash_win_graph_bwd_op(
         lse.stride(2),
         seg_doc_id.stride(0),
         seg_doc_id.stride(1),
-        seg_valid.stride(0),
-        seg_valid.stride(1),
+        val_u8.stride(0),
+        val_u8.stride(1),
         dk.stride(0),
         dk.stride(1),
         dk.stride(2),
@@ -1878,7 +1888,7 @@ def _flash_copy_ring_fwd_op(
 
     block_dk = _next_pow2_min(d_k, 16)
     block_ds = _next_pow2_min(d_s, 16)
-    use_ieee = q.dtype == torch.float32
+    use_ieee = _use_ieee_dot_for_tensor(q)
     sink_c = b_sink.contiguous()
     grid = lambda meta: (triton.cdiv(S, meta["BLOCK_M"]), P)
     _copy_ring_fwd_lse_kernel[grid](
@@ -1947,16 +1957,16 @@ def _flash_copy_ring_bwd_op(
     P, S, H, d_k = q.shape
     d_s = int(f_stem.shape[-1])
     do = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
-    dq = torch.empty_like(q)
-    dk = torch.empty_like(k)
-    dv = torch.empty_like(f_stem)
-    dsink = torch.zeros_like(b_sink)
+    dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    dk = torch.empty(k.shape, device=k.device, dtype=k.dtype)
+    dv = torch.empty(f_stem.shape, device=f_stem.device, dtype=f_stem.dtype)
+    dsink = torch.zeros(b_sink.shape, device=b_sink.device, dtype=b_sink.dtype)
     if S == 0 or P == 0:
         return dq, dk, dv, dsink
 
     block_dk = _next_pow2_min(d_k, 16)
     block_ds = _next_pow2_min(d_s, 16)
-    use_ieee = q.dtype == torch.float32
+    use_ieee = _use_ieee_dot_for_tensor(q)
     sink_c = b_sink.contiguous()
     dh_buf = torch.empty((P, S, H), device=q.device, dtype=torch.float32)
     max_m_blks = (S + 15) // 16
@@ -2161,8 +2171,8 @@ def _fused_cosine_ce_bwd_op(
     w_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     N, D = h_2d.shape
-    dh = torch.empty_like(h_2d)
-    dw = torch.zeros_like(w_out, dtype=torch.float32)
+    dh = torch.empty((N, D), device=h_2d.device, dtype=h_2d.dtype)
+    dw = torch.zeros(w_out.shape, device=w_out.device, dtype=torch.float32)
     dtemp = torch.zeros((), device=h_2d.device, dtype=torch.float32)
     if N == 0:
         return dh, dw.to(w_out.dtype), dtemp.to(vocab_temp.dtype)
@@ -2311,7 +2321,7 @@ def _fused_rmsnorm_bwd_op(
     rstd: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     M, N = x_2d.shape
-    dx = torch.empty_like(x_2d)
+    dx = torch.empty((M, N), device=x_2d.device, dtype=x_2d.dtype)
     if M == 0:
         return dx, torch.zeros_like(weight)
     x_c = x_2d if x_2d.stride(1) == 1 else x_2d.contiguous()
@@ -2380,7 +2390,7 @@ def _fused_masked_swiglu_fwd_op(
     if M == 0:
         return out
     gu_c = gu if gu.stride(1) == 1 else gu.contiguous()
-    mask_1d = active_row.reshape(M).contiguous() if has_mask else gu_c
+    mask_1d = _as_u8_mask(active_row).reshape(M).contiguous() if has_mask else gu_c
     grid = lambda meta: (M, triton.cdiv(H, meta["BLOCK_H"]))
     _masked_swiglu_kernel[grid](
         gu_c,
@@ -2417,7 +2427,7 @@ def _fused_masked_swiglu_bwd_op(
         return dgu
     gu_c = gu if gu.stride(1) == 1 else gu.contiguous()
     da_c = dact if dact.stride(1) == 1 else dact.contiguous()
-    mask_1d = active_row.reshape(M).contiguous() if has_mask else gu_c
+    mask_1d = _as_u8_mask(active_row).reshape(M).contiguous() if has_mask else gu_c
     grid = lambda meta: (M, triton.cdiv(H, meta["BLOCK_H"]))
     _masked_swiglu_bwd_kernel[grid](
         gu_c,
@@ -2481,7 +2491,7 @@ def _fused_moe_unperm_res_fwd_op(
     ys_c = y_shared if y_shared.stride(1) == 1 else y_shared.contiguous()
     yr_c = y_raw if y_raw.stride(1) == 1 else y_raw.contiguous()
     g_flat = g_base.contiguous().view(-1)
-    mask_1d = sample_mask.bool().reshape(N).contiguous() if has_mask else x_c
+    mask_1d = _as_u8_mask(sample_mask).reshape(N).contiguous() if has_mask else x_c
     grid = lambda meta: (N, triton.cdiv(D, meta["BLOCK_D"]))
     _moe_unpermute_residual_oop_kernel[grid](
         x_c,
@@ -2526,14 +2536,14 @@ def _fused_moe_unperm_res_bwd_op(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     N, D = grad_out.shape
     top_k = int(g_base.shape[1])
-    dy_raw = torch.empty_like(y_raw)
-    dg_base = torch.empty_like(g_base, dtype=torch.float32)
+    dy_raw = torch.empty(y_raw.shape, device=y_raw.device, dtype=y_raw.dtype)
+    dg_base = torch.empty(g_base.shape, device=g_base.device, dtype=torch.float32)
     if N == 0:
         return dy_raw, dg_base.to(g_base.dtype)
     do_c = grad_out if grad_out.stride(1) == 1 else grad_out.contiguous()
     yr_c = y_raw if y_raw.stride(1) == 1 else y_raw.contiguous()
     g_flat = g_base.contiguous().view(-1)
-    mask_1d = sample_mask.bool().reshape(N).contiguous() if has_mask else do_c
+    mask_1d = _as_u8_mask(sample_mask).reshape(N).contiguous() if has_mask else do_c
     block_d = triton.next_power_of_2(D)
     _moe_unperm_bwd_kernel[(N,)](
         do_c,
@@ -2634,6 +2644,8 @@ def _static_lif_discrete_op(
         T,
         float(lif_lambda),
         MAX_SEG_LEN=int(max_seg_len),
+        num_warps=1,
+        num_stages=1,
     )
     return seg_starts_u8.bool(), spikes_u8.bool()
 
@@ -2687,19 +2699,32 @@ def flash_window_graph_attn_autograd(
     ):
         return None
     P, S, H, Dh = q_rot.shape
-    if Dh > 128 or S == 0 or P == 0:
+    if Dh > 128 or S == 0 or P == 0 or seg_doc_id.shape != (P, S) or seg_valid.shape != (P, S):
+        return None
+    if (scores_g is None) != (v_g is None):
         return None
     has_g = scores_g is not None and v_g is not None
     has_s = b_sink is not None
-    k_g = int(scores_g.shape[-1]) if has_g else 0
+    k_g = int(scores_g.shape[-1]) if (has_g and scores_g is not None) else 0
     if has_g:
         assert scores_g is not None and v_g is not None
-        if v_g.stride(-1) != 1 or k_g > 16:
+        if not (
+            scores_g.is_cuda
+            and v_g.is_cuda
+            and scores_g.shape == (P, S, H, k_g)
+            and v_g.shape == (P, S, H, k_g, Dh)
+            and v_g.stride(-1) == 1
+            and 0 < k_g <= 16
+        ):
+            return None
+    if has_s:
+        assert b_sink is not None
+        if not (b_sink.is_cuda and b_sink.numel() == H):
             return None
 
-    sg_arg = scores_g.float() if has_g else q_rot.new_empty((1,), dtype=torch.float32)
-    vg_arg = v_g if has_g else q_rot.new_empty((1,))
-    sink_arg = b_sink.float() if has_s else q_rot.new_empty((1,), dtype=torch.float32)
+    sg_arg = scores_g.float() if (has_g and scores_g is not None) else q_rot.new_empty((1,), dtype=torch.float32)
+    vg_arg = v_g if (has_g and v_g is not None) else q_rot.new_empty((1,))
+    sink_arg = b_sink.float().reshape(H) if (has_s and b_sink is not None) else q_rot.new_empty((1,), dtype=torch.float32)
     out, _lse = _flash_win_graph_fwd_op(
         q_rot,
         k_rot,
@@ -2745,10 +2770,18 @@ def flash_copy_ring_attn_autograd(
         return None
     P, S, H, d_k = q_rot.shape
     d_s = int(f_stem.shape[-1])
-    if f_stem.shape != (P, S, d_s) or d_k > 128 or d_s > 512 or S == 0 or P == 0:
+    if (
+        f_stem.shape != (P, S, d_s)
+        or seg_doc_id.shape != (P, S)
+        or b_sink.numel() != H
+        or d_k > 128
+        or d_s > 512
+        or S == 0
+        or P == 0
+    ):
         return None
     out, _lse = _flash_copy_ring_fwd_op(
-        q_rot, k_rot, f_stem, seg_doc_id, b_sink.float(), int(window_size), float(scale)
+        q_rot, k_rot, f_stem, seg_doc_id, b_sink.float().reshape(H), int(window_size), float(scale)
     )
     return out
 
@@ -2769,8 +2802,11 @@ def fused_cosine_linear_ce(
     if (
         _use_triton_train_cuda(h)
         and w_out.is_cuda
+        and vocab_temp.is_cuda
         and targets.is_cuda
+        and targets.shape == orig_lead
         and w_out.shape == (256, D)
+        and vocab_temp.numel() == 1
         and D <= 512
         and N > 0
     ):
@@ -2800,6 +2836,8 @@ def fused_rmsnorm_autograd(x: torch.Tensor, weight: torch.Tensor, eps: float = 1
     if (
         _use_triton_train_cuda(x)
         and weight.is_cuda
+        and weight.ndim == 1
+        and weight.shape[0] == N
         and N <= 8192
         and x.numel() > 0
         and weight.is_contiguous()
@@ -2823,9 +2861,10 @@ def fused_masked_swiglu_autograd(
         and gu.shape[1] == 2 * H
         and gu.numel() > 0
         and gu.stride(1) == 1
+        and (active_row is None or (active_row.is_cuda and active_row.numel() == int(gu.shape[0])))
     ):
         has_mask = active_row is not None
-        mask_arg = active_row.bool() if has_mask else gu.new_empty((1,), dtype=torch.bool)
+        mask_arg = active_row.bool() if (has_mask and active_row is not None) else gu.new_empty((1,), dtype=torch.bool)
         return _fused_masked_swiglu_fwd_op(gu, mask_arg, has_mask)
     return None
 
@@ -2841,12 +2880,20 @@ def fused_moe_unpermute_residual_autograd(
     """Training-enabled atomic-free MoE unpermute + 3-way residual custom_op; returns `None` on non-CUDA."""
     N, D = x.shape
     top_k = int(g_base.shape[1])
+    has_mask = sample_mask is not None
     if (
         _use_triton_train_cuda(x)
         and y_shared.is_cuda
         and y_raw.is_cuda
         and perm.is_cuda
         and g_base.is_cuda
+        and (not has_mask or (sample_mask is not None and sample_mask.is_cuda and sample_mask.numel() == N))
+        and x.ndim == 2
+        and y_shared.shape == (N, D)
+        and y_raw.shape == (N * top_k, D)
+        and perm.ndim == 1
+        and perm.numel() == N * top_k
+        and g_base.shape == (N, top_k)
         and x.dtype == y_shared.dtype == y_raw.dtype
         and top_k in (1, 2, 4, 8)
         and D <= 4096
@@ -2854,8 +2901,7 @@ def fused_moe_unpermute_residual_autograd(
     ):
         inv_perm = torch.empty_like(perm)
         inv_perm.scatter_(0, perm, torch.arange(perm.numel(), device=x.device, dtype=perm.dtype))
-        has_mask = sample_mask is not None
-        mask_arg = sample_mask.bool() if has_mask else x.new_empty((1,), dtype=torch.bool)
+        mask_arg = sample_mask.bool() if (has_mask and sample_mask is not None) else x.new_empty((1,), dtype=torch.bool)
         return _fused_moe_unperm_res_fwd_op(x, y_shared, y_raw, inv_perm, g_base.float(), mask_arg, has_mask)
     return None
 
@@ -2874,7 +2920,16 @@ def fused_static_lif_discrete(
     if not (
         _use_triton_train_cuda(drive_det)
         and raw_bytes.is_cuda
+        and byte_valid.is_cuda
+        and eff_doc_start.is_cuda
+        and eff_doc_end.is_cuda
+        and theta_f.is_cuda
         and drive_det.ndim == 2
+        and raw_bytes.shape == drive_det.shape
+        and byte_valid.shape == drive_det.shape
+        and eff_doc_start.shape == drive_det.shape
+        and eff_doc_end.shape == drive_det.shape
+        and theta_f.numel() == 1
         and drive_det.shape[0] > 0
         and drive_det.shape[1] > 0
     ):

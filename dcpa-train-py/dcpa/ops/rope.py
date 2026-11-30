@@ -16,6 +16,9 @@ import torch
 
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.triton_fused import (
+    _can_mutate_inplace,
+    _has_unique_element_storage,
+    _tensors_share_storage,
     fused_concept_rope_2d,
     fused_gather_holographic_rope,
     fused_holographic_rope,
@@ -116,7 +119,17 @@ def apply_concept_rope_2d(
         y_even = x_even * cos_a - x_odd * sin_a
         y_odd = x_even * sin_a + x_odd * cos_a
         out = torch.stack((y_even, y_odd), dim=-1).flatten(-2)
-    return out.to(orig_dtype)
+    out_cast = out.to(orig_dtype)
+    if (
+        inplace
+        and _can_mutate_inplace(x)
+        and _has_unique_element_storage(x)
+        and (not _tensors_share_storage(x, concept_pos))
+        and (not _tensors_share_storage(x, scope_depth))
+    ):
+        x.copy_(out_cast)
+        return x
+    return out_cast
 
 
 def compute_causal_byte_scope_depth(
@@ -347,7 +360,16 @@ def apply_holographic_rope(
         y_even = x_even * cos_a - x_odd * sin_a
         y_odd = x_even * sin_a + x_odd * cos_a
         out = torch.stack((y_even, y_odd), dim=-1).flatten(-2)
-    return out.to(orig_dtype)
+    out_cast = out.to(orig_dtype)
+    if (
+        inplace
+        and _can_mutate_inplace(x)
+        and _has_unique_element_storage(x)
+        and (not _tensors_share_storage(x, positions))
+    ):
+        x.copy_(out_cast)
+        return x
+    return out_cast
 
 
 def gather_and_apply_holographic_rope(

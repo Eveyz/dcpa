@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import math
+import os
 from typing import Iterator, Optional
 
 import torch
@@ -45,46 +46,109 @@ except ImportError:  # pragma: no cover - expected on macOS local dev without NV
     tl = None  # type: ignore[assignment]
     HAS_TRITON = False
 
-# Runtime toggle allowing cloud benchmark scripts to compare Triton vs PyTorch on the same GPU
-_TRITON_FUSED_ENABLED: bool = True
+
+def _env_triton_fused_default() -> bool:
+    val = os.environ.get("DCPA_TRITON_FUSED", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+# Runtime toggle allowing cloud benchmark scripts or DCPA_TRITON_FUSED=0 to disable Triton dispatch
+_TRITON_FUSED_ENABLED: bool = _env_triton_fused_default()
+_TRITON_FUSED_EXPLICIT: bool = False
 
 
 def is_triton_fused_enabled() -> bool:
     """Return True if Triton is installed and runtime fused kernel dispatch is enabled."""
-    return bool(HAS_TRITON and _TRITON_FUSED_ENABLED)
+    if not HAS_TRITON:
+        return False
+    if _TRITON_FUSED_EXPLICIT:
+        return bool(_TRITON_FUSED_ENABLED)
+    return bool(_TRITON_FUSED_ENABLED and _env_triton_fused_default())
 
 
 def set_triton_fused_enabled(enabled: bool) -> None:
     """Globally enable or disable Triton fused kernel dispatch (useful for benchmarking/debugging)."""
-    global _TRITON_FUSED_ENABLED
+    global _TRITON_FUSED_ENABLED, _TRITON_FUSED_EXPLICIT
     _TRITON_FUSED_ENABLED = bool(enabled)
+    _TRITON_FUSED_EXPLICIT = True
 
 
 @contextlib.contextmanager
 def triton_fused_override(enabled: bool) -> Iterator[None]:
     """Context manager to temporarily enable or disable Triton fused kernel dispatch."""
-    global _TRITON_FUSED_ENABLED
-    prev = _TRITON_FUSED_ENABLED
+    global _TRITON_FUSED_ENABLED, _TRITON_FUSED_EXPLICIT
+    prev_en = _TRITON_FUSED_ENABLED
+    prev_ex = _TRITON_FUSED_EXPLICIT
     _TRITON_FUSED_ENABLED = bool(enabled)
+    _TRITON_FUSED_EXPLICIT = True
     try:
         yield
     finally:
-        _TRITON_FUSED_ENABLED = prev
+        _TRITON_FUSED_ENABLED = prev_en
+        _TRITON_FUSED_EXPLICIT = prev_ex
 
 
 def _can_use_triton_inference(t: torch.Tensor) -> bool:
     """Return True iff Triton fused inference kernel may safely execute for `t`."""
     return (
-        HAS_TRITON
-        and _TRITON_FUSED_ENABLED
+        is_triton_fused_enabled()
         and t.is_cuda
         and (not torch.is_grad_enabled())
         and (not torch.compiler.is_compiling())
     )
 
 
+def _can_mutate_inplace(t: torch.Tensor) -> bool:
+    """Return True iff mutating `t` in-place cannot corrupt autograd or inference_mode invariants."""
+    return (
+        (not torch.is_grad_enabled())
+        and (not torch.compiler.is_compiling())
+        and (not t.requires_grad)
+        and ((not t.is_inference()) or torch.is_inference_mode_enabled())
+    )
+
+
+def _has_unique_element_storage(t: torch.Tensor) -> bool:
+    """Return True iff `t` has positive non-overlapping strides (zero internal broadcast/aliasing)."""
+    if t.numel() <= 1:
+        return True
+    if t.is_contiguous():
+        return True
+    dims: list[tuple[int, int]] = []
+    for sz, st in zip(t.shape, t.stride()):
+        if sz > 1:
+            if st <= 0:
+                return False
+            dims.append((int(sz), int(st)))
+    dims.sort(key=lambda item: item[1])
+    for i in range(len(dims) - 1):
+        sz_i, st_i = dims[i]
+        _, st_next = dims[i + 1]
+        if st_next < sz_i * st_i:
+            return False
+    return True
+
+
+def _tensors_share_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True iff `a` and `b` alias the same underlying storage buffer."""
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    return a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+
+
+def _as_u8_mask(t: torch.Tensor) -> torch.Tensor:
+    """Return a byte-addressed `uint8` tensor/view (avoiding Triton `*i1` bool pointer codegen bugs)."""
+    if t.dtype == torch.bool:
+        return t.view(torch.uint8)
+    if t.dtype == torch.uint8:
+        return t
+    return (t != 0).view(torch.uint8)
+
+
 def _is_safe_inplace_2d_or_contig(t: torch.Tensor) -> bool:
     """Ensure rows of `t` do not alias or broadcast (race-free row-parallel in-place writes)."""
+    if not _can_mutate_inplace(t):
+        return False
     if t.is_contiguous():
         return True
     if t.ndim == 2 and t.stride(1) == 1 and t.stride(0) >= t.shape[1]:
@@ -97,6 +161,25 @@ def _next_pow2_min(n: int, min_val: int = 16) -> int:
     while val < n:
         val <<= 1
     return val
+
+
+_CUDA_NATIVE_BF16_CACHE: dict[int, bool] = {}
+
+
+def _use_ieee_dot_for_tensor(t: torch.Tensor) -> bool:
+    """Use FP32 IEEE `tl.dot` for FP32 inputs and for BF16 on pre-Ampere GPUs (e.g. T4 SM75),
+    where hardware BF16 Tensor Core MMA instructions do not exist."""
+    if t.dtype == torch.float32:
+        return True
+    if t.dtype == torch.bfloat16 and t.is_cuda:
+        dev_idx = int(t.device.index or 0)
+        has_native_bf16 = _CUDA_NATIVE_BF16_CACHE.get(dev_idx)
+        if has_native_bf16 is None:
+            major, _ = torch.cuda.get_device_capability(t.device)
+            has_native_bf16 = major >= 8
+            _CUDA_NATIVE_BF16_CACHE[dev_idx] = has_native_bf16
+        return not has_native_bf16
+    return False
 
 
 # ===========================================================================
@@ -120,7 +203,7 @@ if HAS_TRITON:
         @triton.jit
         def _tl_dot_safe(a, b, USE_IEEE_DOT: tl.constexpr):
             if USE_IEEE_DOT:
-                return tl.dot(a, b, input_precision="ieee")
+                return tl.dot(a.to(tl.float32), b.to(tl.float32), input_precision="ieee")
             else:
                 return tl.dot(a, b)
 
@@ -129,7 +212,7 @@ if HAS_TRITON:
         @triton.jit
         def _tl_dot_safe(a, b, USE_IEEE_DOT: tl.constexpr):
             if USE_IEEE_DOT:
-                return tl.dot(a, b, allow_tf32=False)
+                return tl.dot(a.to(tl.float32), b.to(tl.float32), allow_tf32=False)
             else:
                 return tl.dot(a, b)
 
@@ -266,9 +349,9 @@ if HAS_TRITON:
     # -----------------------------------------------------------------------
 
     _ROPE_CONFIGS = [
+        triton.Config({}, num_warps=1, num_stages=1),
         triton.Config({}, num_warps=2, num_stages=1),
         triton.Config({}, num_warps=4, num_stages=1),
-        triton.Config({}, num_warps=8, num_stages=1),
     ]
 
     @triton.autotune(configs=_ROPE_CONFIGS, key=["H", "HALF"])
@@ -797,7 +880,7 @@ if HAS_TRITON:
         not_val_q = val_q_raw == 0
 
         if HAS_SINK:
-            b_s = tl.load(sink_ptr + pid_h).to(tl.float32)
+            b_s = tl.maximum(tl.load(sink_ptr + pid_h).to(tl.float32), -1.0e20)
             m_i = tl.full([BLOCK_M], b_s, dtype=tl.float32)
             l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
         else:
@@ -869,7 +952,10 @@ if HAS_TRITON:
                 + offs_d[None, :]
             )
             for kg in tl.static_range(0, K_GRAPH):
-                sg = tl.load(sg_base + kg * stride_sg_k, mask=mask_m, other=-1.0e20).to(tl.float32)
+                sg = tl.maximum(
+                    tl.load(sg_base + kg * stride_sg_k, mask=mask_m, other=-1.0e20).to(tl.float32),
+                    -1.0e20,
+                )
                 vg = tl.load(vg_base + kg * stride_vg_k, mask=mask_m[:, None] & mask_d[None, :], other=0.0).to(
                     tl.float32
                 )
@@ -893,7 +979,7 @@ if HAS_TRITON:
     _COPY_RING_CONFIGS = [
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 32}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_M": 16, "BLOCK_N": 64}, num_warps=4, num_stages=2),
     ]
 
     @triton.autotune(configs=_COPY_RING_CONFIGS, key=["S", "D_K", "D_S", "H", "WINDOW_SIZE"])
@@ -951,7 +1037,7 @@ if HAS_TRITON:
 
         total_out = tl.zeros([BLOCK_M, BLOCK_DS], dtype=tl.float32)
 
-        for h in tl.static_range(0, H):
+        for h in range(0, H):
             q_tile = tl.load(
                 q_ptr
                 + pid_p * stride_q_p
@@ -961,7 +1047,7 @@ if HAS_TRITON:
                 mask=mask_m[:, None] & mask_dk[None, :],
                 other=0.0,
             )
-            b_s = tl.load(sink_ptr + h).to(tl.float32)
+            b_s = tl.maximum(tl.load(sink_ptr + h).to(tl.float32), -1.0e20)
             m_i = tl.full([BLOCK_M], b_s, dtype=tl.float32)
             l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
             acc_h = tl.zeros([BLOCK_M, BLOCK_DS], dtype=tl.float32)
@@ -1114,21 +1200,22 @@ if HAS_TRITON:
         s_mrg = tl.load(s_merged_ptr + p * stride_sm_p + offs_d, mask=mask_d, other=0.0).to(tl.float32)
         g_sum = tl.zeros([BLOCK_D], dtype=tl.float32)
 
-        # Loop over K slots (K <= 12): low register footprint, zero cross-block race
-        for k in tl.static_range(0, K):
+        # Loop over K slots (K <= 16): runtime loop avoids 8x-16x SSA unrolling, zero cross-block race
+        for k in range(0, K):
+            k_i32 = k + (k_star * 0)
             s_pre = tl.load(
                 slots_pre_ptr + p * stride_sp_p + k * stride_sp_k + offs_d, mask=mask_d, other=0.0
             ).to(tl.float32)
-            lam_k = tl.sum(tl.where(offs_k == k, lam_v, 0.0), axis=0)
-            ow_k = tl.sum(tl.where(offs_k == k, occ_w, 0.0), axis=0)
+            lam_k = tl.sum(tl.where(offs_k == k_i32, lam_v, 0.0), axis=0)
+            ow_k = tl.sum(tl.where(offs_k == k_i32, occ_w, 0.0), axis=0)
 
-            s_s1 = tl.where(k == k_star, lam_k * s_pre + (1.0 - lam_k) * u_in, s_pre)
-            s_emp = tl.where(k == k_cold, u_in, s_pre)
-            s_m = tl.where(k == u_star, s_mrg, tl.where(k == v_star, u_in, s_pre))
+            s_s1 = tl.where(k_i32 == k_star, lam_k * s_pre + (1.0 - lam_k) * u_in, s_pre)
+            s_emp = tl.where(k_i32 == k_cold, u_in, s_pre)
+            s_m = tl.where(k_i32 == u_star, s_mrg, tl.where(k_i32 == v_star, u_in, s_pre))
             s_s2 = (1.0 - sf) * s_emp + sf * s_m
             s_upd = ga * s_s1 + (1.0 - ga) * s_s2
-            if PIN_ENABLED and (k == 0):
-                s_upd = tl.where(pinned_pre_p, s_pre, s_upd)
+            if PIN_ENABLED:
+                s_upd = tl.where(pinned_pre_p & (k_i32 == 0), s_pre, s_upd)
 
             g_sum = g_sum + ow_k * s_upd
             s_final = tl.where(valid_p, s_upd, s_pre)
@@ -1151,14 +1238,14 @@ if HAS_TRITON:
             occ_upd = tl.where(do_pin & (offs_k == 0), occ0_pin, occ_upd)
 
         occ_final = tl.where(valid_p, occ_upd, occ_pre)
-        tl.store(occ_out_ptr + p * stride_oo_p + offs_k, occ_final, mask=mask_k)
+        tl.store(occ_out_ptr + p * stride_oo_p + offs_k, occ_final.to(occ_out_ptr.dtype.element_ty), mask=mask_k)
 
         if PIN_ENABLED:
             pinned_next = pinned_pre_p | do_pin
             pinned_final = tl.where(valid_p, pinned_next, pinned_pre_p)
-            tl.store(pinned_out_ptr + p, tl.where(pinned_final, 1, 0).to(pinned_out_ptr.dtype.element_ty))
+            tl.store(pinned_out_ptr + p, tl.where(pinned_final, 1, 0).to(tl.uint8))
         else:
-            zero_pin = tl.where(valid_p, 0, 0).to(pinned_out_ptr.dtype.element_ty)
+            zero_pin = tl.where(valid_p, 0, 0).to(tl.uint8)
             tl.store(pinned_out_ptr + p, zero_pin)
 
     @triton.autotune(
@@ -1251,19 +1338,20 @@ if HAS_TRITON:
         s_mrg = tl.load(s_merged_ptr + p * stride_sm_p + offs_d, mask=mask_d, other=0.0).to(tl.float32)
         g_sum = tl.zeros([BLOCK_D], dtype=tl.float32)
 
-        for k in tl.static_range(0, K):
+        for k in range(0, K):
+            k_i32 = k + (k_star * 0)
             s_row_ptr = slots_ptr + p * stride_s_p + k * stride_s_k + offs_d
             s_pre = tl.load(s_row_ptr, mask=mask_d, other=0.0).to(tl.float32)
-            lam_k = tl.sum(tl.where(offs_k == k, lam_v, 0.0), axis=0)
-            ow_k = tl.sum(tl.where(offs_k == k, occ_w, 0.0), axis=0)
+            lam_k = tl.sum(tl.where(offs_k == k_i32, lam_v, 0.0), axis=0)
+            ow_k = tl.sum(tl.where(offs_k == k_i32, occ_w, 0.0), axis=0)
 
-            s_s1 = tl.where(k == k_star, lam_k * s_pre + (1.0 - lam_k) * u_in, s_pre)
-            s_emp = tl.where(k == k_cold, u_in, s_pre)
-            s_m = tl.where(k == u_star, s_mrg, tl.where(k == v_star, u_in, s_pre))
+            s_s1 = tl.where(k_i32 == k_star, lam_k * s_pre + (1.0 - lam_k) * u_in, s_pre)
+            s_emp = tl.where(k_i32 == k_cold, u_in, s_pre)
+            s_m = tl.where(k_i32 == u_star, s_mrg, tl.where(k_i32 == v_star, u_in, s_pre))
             s_s2 = (1.0 - sf) * s_emp + sf * s_m
             s_upd = ga * s_s1 + (1.0 - ga) * s_s2
-            if PIN_ENABLED and (k == 0):
-                s_upd = tl.where(pinned_pre_p, s_pre, s_upd)
+            if PIN_ENABLED:
+                s_upd = tl.where(pinned_pre_p & (k_i32 == 0), s_pre, s_upd)
 
             g_sum = g_sum + ow_k * s_upd
             tl.store(s_row_ptr, s_upd.to(slots_ptr.dtype.element_ty), mask=mask_d & valid_p)
@@ -1279,10 +1367,10 @@ if HAS_TRITON:
             occ0_pin = tl.maximum(occ_upd, 0.85)
             occ_upd = tl.where(do_pin & (offs_k == 0), occ0_pin, occ_upd)
 
-        tl.store(occ_ptr + p * stride_o_p + offs_k, occ_upd, mask=mask_k & valid_p)
+        tl.store(occ_ptr + p * stride_o_p + offs_k, occ_upd.to(occ_ptr.dtype.element_ty), mask=mask_k & valid_p)
         if PIN_ENABLED:
             pinned_next = pinned_pre_p | do_pin
-            tl.store(pinned_ptr + p, tl.where(pinned_next, 1, 0).to(pinned_ptr.dtype.element_ty), mask=valid_p)
+            tl.store(pinned_ptr + p, tl.where(pinned_next, 1, 0).to(tl.uint8), mask=valid_p)
 
     _EDGE_CONFIGS = [
         triton.Config({}, num_warps=2, num_stages=1),
@@ -1498,6 +1586,8 @@ def fused_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> t
     if (
         _can_use_triton_inference(x)
         and weight.is_cuda
+        and weight.ndim == 1
+        and weight.shape[0] == N
         and N <= 8192
         and x.numel() > 0
         and weight.is_contiguous()
@@ -1523,15 +1613,18 @@ def fused_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> t
 
 
 def fused_rmsnorm_inplace(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """In-place RMSNorm on CUDA+Triton inference; safe out-of-place PyTorch fallback when grad enabled."""
+    """In-place RMSNorm on inference (both CUDA+Triton and CPU/MPS); safe out-of-place when grad enabled."""
     N = int(x.shape[-1])
     if (
         _can_use_triton_inference(x)
         and weight.is_cuda
+        and weight.ndim == 1
+        and weight.shape[0] == N
         and N <= 8192
         and x.numel() > 0
         and weight.is_contiguous()
         and _is_safe_inplace_2d_or_contig(x)
+        and (not _tensors_share_storage(x, weight))
     ):
         x_2d = x if x.ndim == 2 else x.view(-1, N)
         M = int(x_2d.shape[0])
@@ -1547,7 +1640,7 @@ def fused_rmsnorm_inplace(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e
         )
         return x
     out = _rmsnorm_pytorch(x, weight, eps)
-    if (not torch.is_grad_enabled()) and (not torch.compiler.is_compiling()) and _is_safe_inplace_2d_or_contig(x):
+    if _can_mutate_inplace(x) and _has_unique_element_storage(x) and (not _tensors_share_storage(x, weight)):
         x.copy_(out)
         return x
     return out
@@ -1560,6 +1653,8 @@ def fused_add_rmsnorm(a: torch.Tensor, b: torch.Tensor, weight: torch.Tensor, ep
         _can_use_triton_inference(a)
         and b.is_cuda
         and weight.is_cuda
+        and weight.ndim == 1
+        and weight.shape[0] == N
         and a.shape == b.shape
         and a.dtype == b.dtype
         and N <= 8192
@@ -1609,15 +1704,21 @@ def fused_residual_rmsnorm_inplace(
                      strictly preserved!) or `"residual"` (overwrites `residual` in-place).
     """
     N = int(residual.shape[-1])
+    no_alias = (not _tensors_share_storage(residual, delta)) and (not _tensors_share_storage(residual, weight)) and (
+        not _tensors_share_storage(delta, weight)
+    )
     if (
         _can_use_triton_inference(residual)
         and delta.is_cuda
         and weight.is_cuda
+        and weight.ndim == 1
+        and weight.shape[0] == N
         and residual.shape == delta.shape
         and residual.dtype == delta.dtype
         and N <= 8192
         and residual.numel() > 0
         and weight.is_contiguous()
+        and no_alias
     ):
         if mutate_target == "residual" and _is_safe_inplace_2d_or_contig(residual):
             src = delta if (delta.is_contiguous() or (delta.ndim == 2 and delta.stride(1) == 1)) else delta.contiguous()
@@ -1656,6 +1757,13 @@ def fused_residual_rmsnorm_inplace(
 
     sum_out = residual + delta
     y_norm = _rmsnorm_pytorch(sum_out, weight, eps)
+    if no_alias and residual.shape == delta.shape and residual.dtype == delta.dtype:
+        if mutate_target == "delta" and _can_mutate_inplace(delta) and _has_unique_element_storage(delta):
+            delta.copy_(sum_out)
+            return delta, y_norm
+        if mutate_target == "residual" and _can_mutate_inplace(residual) and _has_unique_element_storage(residual):
+            residual.copy_(sum_out)
+            return residual, y_norm
     return sum_out, y_norm
 
 
@@ -1732,7 +1840,13 @@ def fused_concept_rope_2d(
     block_h = min(16, triton.next_power_of_2(H))
     grid = (P * S,)
 
-    if inplace and x.is_contiguous():
+    if (
+        inplace
+        and _can_mutate_inplace(x)
+        and _has_unique_element_storage(x)
+        and (not _tensors_share_storage(x, concept_pos))
+        and (not _tensors_share_storage(x, scope_depth))
+    ):
         _concept_rope_2d_inplace_kernel[grid](
             x4,
             pos2,
@@ -1756,8 +1870,8 @@ def fused_concept_rope_2d(
         )
         return x
 
-    out = torch.empty_like(x)
-    out4 = out.view(P, S, H, Dh) if x.ndim == 2 else (out.unsqueeze(2) if (x.ndim == 3 and H == 1) else (out.unsqueeze(0) if x.ndim == 3 else out))
+    out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    out4 = out.view(P, S, H, Dh)
     _concept_rope_2d_oop_kernel[grid](
         x4,
         pos2,
@@ -1811,17 +1925,32 @@ def fused_holographic_rope(
         return None
 
     half = D // 2
+    use_table = bool(max_pos is not None and cos_tbl is not None and sin_tbl is not None and not torch.is_floating_point(positions))
+    if use_table:
+        assert cos_tbl is not None and sin_tbl is not None and max_pos is not None
+        if not (
+            cos_tbl.is_cuda
+            and sin_tbl.is_cuda
+            and cos_tbl.ndim == 2
+            and sin_tbl.shape == cos_tbl.shape
+            and cos_tbl.stride(1) == 1
+            and sin_tbl.stride(1) == 1
+            and cos_tbl.stride(0) == sin_tbl.stride(0)
+            and cos_tbl.shape[0] > int(max_pos)
+            and cos_tbl.shape[1] >= half
+        ):
+            return None
+
     block_half = triton.next_power_of_2(half)
     pos_flat = positions.contiguous().view(-1)
     M = int(pos_flat.numel())
-    use_table = bool(max_pos is not None and cos_tbl is not None and sin_tbl is not None and not torch.is_floating_point(positions))
     dummy_tbl = cos_tbl if use_table else x
     dummy_sin = sin_tbl if use_table else x
-    stride_tbl = int(cos_tbl.stride(0)) if use_table else 1
-    max_pos_i = int(max_pos) if use_table else 0
+    stride_tbl = int(cos_tbl.stride(0)) if (use_table and cos_tbl is not None) else 1
+    max_pos_i = int(max_pos) if (use_table and max_pos is not None) else 0
     holo_step = 2.0 * math.pi / float(period)
 
-    if inplace and _is_safe_inplace_2d_or_contig(x):
+    if inplace and _is_safe_inplace_2d_or_contig(x) and (not _tensors_share_storage(x, positions)):
         x_2d = x if x.ndim == 2 else x.view(M, D)
         _holo_rope_inplace_kernel[(M,)](
             x_2d,
@@ -1860,6 +1989,9 @@ def fused_holographic_rope(
         INVERSE=bool(inverse),
         BLOCK_HALF=block_half,
     )
+    if inplace and _can_mutate_inplace(x) and _has_unique_element_storage(x) and (not _tensors_share_storage(x, positions)):
+        x.copy_(out.view(x.shape))
+        return x
     return out.view(x.shape)
 
 
@@ -1878,10 +2010,17 @@ def fused_gather_holographic_rope(
         _can_use_triton_inference(seg_vals)
         and byte_to_seg.is_cuda
         and positions.is_cuda
+        and cos_tbl.is_cuda
+        and sin_tbl.is_cuda
         and seg_vals.ndim == 3
         and byte_to_seg.ndim == 2
         and positions.ndim == 2
+        and cos_tbl.ndim == 2
+        and sin_tbl.shape == cos_tbl.shape
         and seg_vals.stride(-1) == 1
+        and cos_tbl.stride(1) == 1
+        and sin_tbl.stride(1) == 1
+        and cos_tbl.stride(0) == sin_tbl.stride(0)
         and seg_vals.numel() > 0
         and byte_to_seg.numel() > 0
     ):
@@ -1889,10 +2028,18 @@ def fused_gather_holographic_rope(
 
     P, S, D = seg_vals.shape
     P_b, T = byte_to_seg.shape
-    if P_b != P or positions.shape != (P, T) or D % 2 != 0 or D > 4096:
+    half = D // 2
+    if (
+        P_b != P
+        or positions.shape != (P, T)
+        or D % 2 != 0
+        or D > 4096
+        or int(max_pos) < 0
+        or cos_tbl.shape[0] <= int(max_pos)
+        or cos_tbl.shape[1] < half
+    ):
         return None
 
-    half = D // 2
     block_half = triton.next_power_of_2(half)
     out = torch.empty((P, T, D), device=seg_vals.device, dtype=seg_vals.dtype)
     _gather_holo_rope_kernel[(P * T,)](
@@ -1927,10 +2074,10 @@ def fused_gather_holographic_rope(
 
 
 def fused_swiglu_inplace_left(gu: torch.Tensor) -> torch.Tensor:
-    """In-place row-local SwiGLU writing into left half `gu[:, :H]` (CUDA+Triton inference).
+    """In-place row-local SwiGLU writing into left half `gu[:, :H]` on inference (CUDA & CPU/MPS).
 
-    Returns a view `gu[:, :H]` (zero extra allocation, stride `(2H, 1)`, cuBLAS-compatible for
-    `nn.Linear`) on CUDA+Triton inference; returns exact out-of-place `silu(g) * u` otherwise.
+    Returns a view `gu[:, :H]` (zero extra allocation on CUDA+Triton inference, exact left-half
+    in-place semantics on CPU/MPS inference); returns safe out-of-place `silu(g) * u` when grad enabled.
     """
     H = int(gu.shape[-1]) // 2
     if (
@@ -1945,7 +2092,12 @@ def fused_swiglu_inplace_left(gu: torch.Tensor) -> torch.Tensor:
         _swiglu_inplace_left_kernel[grid](gu, gu.stride(0), H)
         return gu[:, :H]
     g, u = gu.chunk(2, dim=-1)
-    return F.silu(g) * u
+    out = F.silu(g) * u
+    if _can_mutate_inplace(gu) and gu.ndim == 2 and gu.shape[1] == 2 * H and _has_unique_element_storage(gu):
+        left = gu[:, :H]
+        left.copy_(out)
+        return left
+    return out
 
 
 def fused_masked_swiglu(
@@ -1960,10 +2112,11 @@ def fused_masked_swiglu(
         and gu.shape[1] == 2 * H
         and gu.numel() > 0
         and gu.stride(1) == 1
+        and (active_row is None or (active_row.is_cuda and active_row.numel() == int(gu.shape[0])))
     ):
         M = int(gu.shape[0])
         has_mask = active_row is not None
-        mask_1d = active_row.reshape(M).contiguous() if has_mask else gu
+        mask_1d = _as_u8_mask(active_row).reshape(M).contiguous() if (has_mask and active_row is not None) else gu
         out = torch.empty((M, H), device=gu.device, dtype=gu.dtype)
         grid = lambda meta: (M, triton.cdiv(H, meta["BLOCK_H"]))
         _masked_swiglu_kernel[grid](
@@ -1999,6 +2152,8 @@ def fused_moe_unpermute_residual(
     N, D = x.shape
     top_k = int(g_base.shape[1])
     dev = x.device
+    has_mask = sample_mask is not None
+    no_alias_x = (not _tensors_share_storage(x, y_shared)) and (not _tensors_share_storage(x, y_raw))
 
     if (
         _can_use_triton_inference(x)
@@ -2006,6 +2161,14 @@ def fused_moe_unpermute_residual(
         and y_raw.is_cuda
         and perm.is_cuda
         and g_base.is_cuda
+        and (not has_mask or (sample_mask is not None and sample_mask.is_cuda and sample_mask.numel() == N))
+        and x.ndim == 2
+        and y_shared.shape == (N, D)
+        and y_raw.shape == (N * top_k, D)
+        and perm.ndim == 1
+        and perm.numel() == N * top_k
+        and g_base.shape == (N, top_k)
+        and x.dtype == y_shared.dtype == y_raw.dtype
         and x.stride(1) == 1
         and y_shared.stride(1) == 1
         and y_raw.stride(1) == 1
@@ -2016,11 +2179,10 @@ def fused_moe_unpermute_residual(
         inv_perm = torch.empty_like(perm)
         inv_perm.scatter_(0, perm, torch.arange(perm.numel(), device=dev, dtype=perm.dtype))
         g_flat = g_base.contiguous().view(-1)
-        has_mask = sample_mask is not None
-        mask_1d = sample_mask.bool().reshape(N).contiguous() if has_mask else x
+        mask_1d = _as_u8_mask(sample_mask).reshape(N).contiguous() if (has_mask and sample_mask is not None) else x
 
         grid = lambda meta: (N, triton.cdiv(D, meta["BLOCK_D"]))
-        if inplace_x and _is_safe_inplace_2d_or_contig(x):
+        if inplace_x and no_alias_x and _is_safe_inplace_2d_or_contig(x):
             _moe_unpermute_residual_inplace_kernel[grid](
                 x,
                 y_shared,
@@ -2075,7 +2237,11 @@ def fused_moe_unpermute_residual(
         .index_add(0, tok_sorted, y_sorted.float() * gate_sorted)
         .to(x.dtype)
     )
-    return x + y_shared + y_routed
+    out = x + y_shared + y_routed
+    if inplace_x and no_alias_x and _can_mutate_inplace(x) and _has_unique_element_storage(x):
+        x.copy_(out)
+        return x
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2117,24 +2283,38 @@ def fused_window_graph_attn(
         return None
 
     P, S, H, Dh = q_rot.shape
-    if Dh > 128 or S == 0 or P == 0:
+    if Dh > 128 or S == 0 or P == 0 or seg_doc_id.shape != (P, S) or seg_valid.shape != (P, S):
         return None
 
     has_graph = scores_g is not None and v_g is not None
     has_sink = b_sink is not None
-    k_graph = int(scores_g.shape[-1]) if has_graph else 0
+    if (scores_g is None) != (v_g is None):
+        return None
+    k_graph = int(scores_g.shape[-1]) if (has_graph and scores_g is not None) else 0
     if has_graph:
         assert scores_g is not None and v_g is not None
-        if v_g.stride(-1) != 1 or k_graph > 16:
+        if not (
+            scores_g.is_cuda
+            and v_g.is_cuda
+            and scores_g.shape == (P, S, H, k_graph)
+            and v_g.shape == (P, S, H, k_graph, Dh)
+            and v_g.stride(-1) == 1
+            and 0 < k_graph <= 16
+        ):
+            return None
+    if has_sink:
+        assert b_sink is not None
+        if not (b_sink.is_cuda and b_sink.numel() == H):
             return None
 
     block_d = _next_pow2_min(Dh, 16)
-    use_ieee_dot = q_rot.dtype == torch.float32
+    use_ieee_dot = _use_ieee_dot_for_tensor(q_rot)
     out = torch.empty((P, S, H, Dh), device=q_rot.device, dtype=q_rot.dtype)
 
+    val_u8 = _as_u8_mask(seg_valid)
     sg_arg = scores_g if has_graph else q_rot
     vg_arg = v_g if has_graph else q_rot
-    sink_arg = b_sink.contiguous() if has_sink else q_rot
+    sink_arg = b_sink.reshape(H).contiguous() if (has_sink and b_sink is not None) else q_rot
 
     grid = lambda meta: (triton.cdiv(S, meta["BLOCK_M"]), P * H)
     _unified_window_graph_attn_kernel[grid](
@@ -2142,7 +2322,7 @@ def fused_window_graph_attn(
         k_rot,
         v_win,
         seg_doc_id,
-        seg_valid,
+        val_u8,
         sg_arg,
         vg_arg,
         sink_arg,
@@ -2158,8 +2338,8 @@ def fused_window_graph_attn(
         v_win.stride(2),
         seg_doc_id.stride(0),
         seg_doc_id.stride(1),
-        seg_valid.stride(0),
-        seg_valid.stride(1),
+        val_u8.stride(0),
+        val_u8.stride(1),
         sg_arg.stride(0) if has_graph else 0,
         sg_arg.stride(1) if has_graph else 0,
         sg_arg.stride(2) if has_graph else 0,
@@ -2213,13 +2393,21 @@ def fused_copy_ring_attn(
 
     P, S, H, d_k = q_rot.shape
     d_s = int(f_stem.shape[-1])
-    if f_stem.shape != (P, S, d_s) or d_k > 128 or d_s > 512 or S == 0 or P == 0:
+    if (
+        f_stem.shape != (P, S, d_s)
+        or seg_doc_id.shape != (P, S)
+        or b_sink.numel() != H
+        or d_k > 128
+        or d_s > 512
+        or S == 0
+        or P == 0
+    ):
         return None
 
     block_dk = _next_pow2_min(d_k, 16)
     block_ds = _next_pow2_min(d_s, 16)
-    use_ieee_dot = q_rot.dtype == torch.float32
-    sink_c = b_sink.contiguous()
+    use_ieee_dot = _use_ieee_dot_for_tensor(q_rot)
+    sink_c = b_sink.reshape(H).contiguous()
     out = torch.empty((P, S, d_s), device=f_stem.device, dtype=f_stem.dtype)
 
     grid = lambda meta: (triton.cdiv(S, meta["BLOCK_M"]), P)
@@ -2293,26 +2481,68 @@ def fused_carrier_state_update(
 ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Fused Stage 1 + 2A + 2B + Slot-0 Pinning + valid-freeze for `ContractiveGraphCarrier`.
 
-    When `inplace=True` (used for G1 where `return_prior=False`), mutates `slots_pre`, `edges_pre`,
-    `occ_pre`, `pinned_pre` directly in-place with zero cross-block race.
-    When `inplace=False` (used for G2 where `return_prior=True`), writes fresh next-state buffers
-    so `prior_state` stays bit-exact untouched.
+    When `inplace=True` (for owned state buffers), mutates `slots_pre`, `edges_pre`, `occ_pre`,
+    `pinned_pre` directly in-place with zero cross-block race.
+    When `inplace=False` (used when `prior_state` / `evict_target` must remain intact), writes fresh
+    next-state buffers so `slots_pre` stays bit-exact untouched.
     Returns `None` to signal PyTorch fallback on CPU/MPS or when autograd is enabled.
     """
     if not (
         _can_use_triton_inference(slots_pre)
         and edges_pre.is_cuda
         and occ_pre.is_cuda
+        and pinned_pre.is_cuda
+        and rho_tilde.is_cuda
+        and u_in_f.is_cuda
+        and s_merged.is_cuda
+        and lam.is_cuda
+        and e_out_cand.is_cuda
+        and e_in_cand.is_cuda
+        and k_star.is_cuda
+        and k_cold.is_cuda
+        and u_star.is_cuda
+        and v_star.is_cuda
+        and g_assim.is_cuda
+        and sigma_full.is_cuda
+        and rho_or.is_cuda
+        and eta_e.is_cuda
+        and valid_b.is_cuda
         and slots_pre.ndim == 3
         and edges_pre.ndim == 4
+        and occ_pre.ndim == 2
         and slots_pre.stride(-1) == 1
         and edges_pre.stride(-1) == 1
+        and occ_pre.stride(-1) == 1
     ):
         return None
 
     P, K, D = slots_pre.shape
     d_r = int(edges_pre.shape[-1])
-    if K > 16 or D > 2048 or P == 0:
+    if (
+        K > 16
+        or D > 2048
+        or P == 0
+        or edges_pre.shape != (P, K, K, d_r)
+        or occ_pre.shape != (P, K)
+        or pinned_pre.shape != (P,)
+        or rho_tilde.shape != (P, K)
+        or u_in_f.shape != (P, D)
+        or s_merged.shape != (P, D)
+        or lam.shape != (P, K)
+        or e_out_cand.shape != (P, K, d_r)
+        or e_in_cand.shape != (P, K, d_r)
+        or k_star.numel() != P
+        or k_cold.numel() != P
+        or u_star.numel() != P
+        or v_star.numel() != P
+        or g_assim.numel() != P
+        or sigma_full.numel() != P
+        or rho_or.numel() != P
+        or valid_b.numel() != P
+    ):
+        return None
+    has_pin_trig = bool(pin_enabled and pin_trig is not None)
+    if has_pin_trig and (pin_trig is None or (not pin_trig.is_cuda) or pin_trig.numel() != P):
         return None
 
     block_k = _next_pow2_min(K, 4)
@@ -2324,31 +2554,36 @@ def fused_carrier_state_update(
     lam_c = lam.contiguous()
     eo_c = e_out_cand.contiguous()
     ei_c = e_in_cand.contiguous()
-    ks_c = k_star.contiguous()
-    kc_c = k_cold.contiguous()
-    us_c = u_star.contiguous()
-    vs_c = v_star.contiguous()
+    ks_c = k_star.reshape(P).contiguous()
+    kc_c = k_cold.reshape(P).contiguous()
+    us_c = u_star.reshape(P).contiguous()
+    vs_c = v_star.reshape(P).contiguous()
     ga_c = g_assim.reshape(P).contiguous()
     sf_c = sigma_full.reshape(P).contiguous()
     ro_c = rho_or.reshape(P).contiguous()
     eta_c = eta_e.reshape(()).contiguous()
-    val_c = valid_b.bool().reshape(P).contiguous()
-    has_pin_trig = bool(pin_enabled and pin_trig is not None)
-    pt_c = pin_trig.bool().reshape(P).contiguous() if has_pin_trig else val_c
+    val_u8 = _as_u8_mask(valid_b).reshape(P).contiguous()
+    pt_u8 = _as_u8_mask(pin_trig).reshape(P).contiguous() if (has_pin_trig and pin_trig is not None) else val_u8
 
     can_inplace = (
         inplace
+        and _can_mutate_inplace(slots_pre)
+        and _can_mutate_inplace(edges_pre)
+        and _can_mutate_inplace(occ_pre)
+        and _can_mutate_inplace(pinned_pre)
         and slots_pre.is_contiguous()
         and edges_pre.is_contiguous()
         and occ_pre.is_contiguous()
         and pinned_pre.is_contiguous()
+        and pinned_pre.dtype == torch.bool
     )
 
     if can_inplace:
+        pinned_u8 = pinned_pre.view(torch.uint8)
         _carrier_slots_occ_inplace_kernel[(P,)](
             slots_pre,
             occ_pre,
-            pinned_pre,
+            pinned_u8,
             rho_t,
             u_in_c,
             s_mrg_c,
@@ -2360,8 +2595,8 @@ def fused_carrier_state_update(
             ga_c,
             sf_c,
             ro_c,
-            val_c,
-            pt_c,
+            val_u8,
+            pt_u8,
             slots_pre.stride(0),
             slots_pre.stride(1),
             occ_pre.stride(0),
@@ -2391,7 +2626,7 @@ def fused_carrier_state_update(
             ga_c,
             sf_c,
             eta_c,
-            val_c,
+            val_u8,
             edges_pre.stride(0),
             edges_pre.stride(1),
             edges_pre.stride(2),
@@ -2403,11 +2638,11 @@ def fused_carrier_state_update(
         )
         return slots_pre, edges_pre, occ_pre, pinned_pre
 
-    slots_out = torch.empty_like(slots_pre)
-    edges_out = torch.empty_like(edges_pre)
-    occ_out = torch.empty_like(occ_pre, dtype=torch.float32)
-    pinned_out = torch.empty_like(pinned_pre, dtype=torch.bool)
-    pin_pre_c = pinned_pre.bool().contiguous()
+    slots_out = torch.empty((P, K, D), device=slots_pre.device, dtype=slots_pre.dtype)
+    edges_out = torch.empty((P, K, K, d_r), device=edges_pre.device, dtype=edges_pre.dtype)
+    occ_out = torch.empty((P, K), device=occ_pre.device, dtype=torch.float32)
+    pinned_out_u8 = torch.empty((P,), device=pinned_pre.device, dtype=torch.uint8)
+    pin_pre_u8 = _as_u8_mask(pinned_pre).reshape(P).contiguous()
 
     _carrier_slots_occ_oop_kernel[(P,)](
         slots_pre,
@@ -2423,12 +2658,12 @@ def fused_carrier_state_update(
         ga_c,
         sf_c,
         ro_c,
-        val_c,
-        pin_pre_c,
-        pt_c,
+        val_u8,
+        pin_pre_u8,
+        pt_u8,
         slots_out,
         occ_out,
-        pinned_out,
+        pinned_out_u8,
         slots_pre.stride(0),
         slots_pre.stride(1),
         slots_out.stride(0),
@@ -2461,7 +2696,7 @@ def fused_carrier_state_update(
         ga_c,
         sf_c,
         eta_c,
-        val_c,
+        val_u8,
         edges_out,
         edges_pre.stride(0),
         edges_pre.stride(1),
@@ -2475,7 +2710,7 @@ def fused_carrier_state_update(
         K=K,
         BLOCK_K=block_k,
     )
-    return slots_out, edges_out, occ_out, pinned_out
+    return slots_out, edges_out, occ_out, pinned_out_u8.view(torch.bool)
 
 
 __all__ = [
@@ -2483,6 +2718,10 @@ __all__ = [
     "is_triton_fused_enabled",
     "set_triton_fused_enabled",
     "triton_fused_override",
+    "_can_mutate_inplace",
+    "_has_unique_element_storage",
+    "_tensors_share_storage",
+    "_as_u8_mask",
     "fused_rmsnorm",
     "fused_rmsnorm_inplace",
     "fused_add_rmsnorm",

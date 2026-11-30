@@ -412,6 +412,7 @@ class HippocampusFlat(nn.Module):
 
         self._compiled_interleaved_step: Any = None
         self._compiled_carrier_step_id: Optional[int] = None
+        self._compiled_compact_two_slot: Optional[bool] = None
 
     def enable_compiled_interleaved_step(
         self,
@@ -431,11 +432,13 @@ class HippocampusFlat(nn.Module):
 
             self._compiled_interleaved_step = torch.compile(_bound_step, **compile_kwargs)
             self._compiled_carrier_step_id = id(carrier_step_fn)
+            self._compiled_compact_two_slot = use_compact
 
     def disable_compiled_interleaved_step(self) -> None:
         """Restore eager interleaved hippocampal step (e.g. before CPU export)."""
         self._compiled_interleaved_step = None
         self._compiled_carrier_step_id = None
+        self._compiled_compact_two_slot = None
 
     def scalar_gate_parameters(self) -> list[nn.Parameter]:
         return [
@@ -1247,6 +1250,7 @@ class HippocampusFlat(nn.Module):
         use_compiled = (
             self._compiled_interleaved_step is not None
             and self._compiled_carrier_step_id == id(carrier_step_fn)
+            and self._compiled_compact_two_slot == bool(compact_two_slot)
         )
 
         c_prior_slots: list[torch.Tensor] = []

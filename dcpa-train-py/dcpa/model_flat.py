@@ -788,6 +788,7 @@ class DCPAModelFlat(nn.Module):
             ring_stem, ring_pos, ring_depth, ring_valid = self.copy_ring.init_ring_state(
                 1, device=device, dtype=torch.float32
             )
+            ring_write_ptr = 0
             ring_sem: Optional[torch.Tensor] = (
                 None
                 if cfg.share_stem_ring
@@ -931,8 +932,9 @@ class DCPAModelFlat(nn.Module):
                     charge_e_all[t] = charge_cur[0]
 
                 # (C) Absorb completed segment `s` into rings, L1, G1, L2-L3, and Hippocampus + G2
-                ring_stem, ring_pos, ring_depth, ring_valid = self.copy_ring.push_ring(
-                    ring_stem, ring_pos, ring_depth, ring_valid, f_s, pos_s, en_dep_s
+                ring_slot_cur = ring_write_ptr % int(W)
+                ring_write_ptr = self.copy_ring.push_ring_inplace(
+                    ring_stem, ring_pos, ring_depth, ring_valid, ring_write_ptr, f_s, pos_s, en_dep_s
                 )
                 x1_s = self.cortical.step_streaming_pre_g1(
                     x0_step=x0_s,
@@ -993,7 +995,7 @@ class DCPAModelFlat(nn.Module):
                     max_beta_list.append(torch.zeros((), device=device, dtype=torch.float32))
 
                 if ring_sem is not None and c_kv_sem_s is not None:
-                    ring_sem = torch.cat([ring_sem[:, 1:, :], c_kv_sem_s.float().unsqueeze(1)], dim=1)
+                    ring_sem[:, ring_slot_cur, :].copy_(c_kv_sem_s.float())
                 x3_prev = x3_s
 
                 x1_list.append(x1_s[0])
@@ -1032,6 +1034,9 @@ class DCPAModelFlat(nn.Module):
             }
         finally:
             self.train(was_training)
+
+    # Alias matching benchmark & doc nomenclature (`run_streaming_document` <-> `forward_streaming_sequence`)
+    run_streaming_document = forward_streaming_sequence
 
 
 __all__ = [

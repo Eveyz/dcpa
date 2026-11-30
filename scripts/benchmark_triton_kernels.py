@@ -255,7 +255,7 @@ def run_correctness_suite(device: torch.device, dtypes: list[torch.dtype]) -> li
         max_abs, max_rel = _error_metrics(ref, test)
         ok = bool(torch.allclose(ref.float(), test.float(), atol=atol, rtol=rtol))
         status = "PASS" if ok else "FAIL"
-        print(f"  {name:<44} {str(dtype).replace('torch.', ''):<8} {max_abs:>10.2e} {max_rel:>10.2e} {status:>8}")
+        print(f"  {name:<44} {str(dtype).replace('torch.', ''):<8} {max_abs:>10.2e} {max_rel:>10.2e} {status:>8}", flush=True)
         results.append({"name": name, "dtype": str(dtype), "max_abs": max_abs, "max_rel": max_rel, "pass": ok})
         if not ok:
             raise AssertionError(f"Correctness check FAILED for {name} ({dtype}): max_abs={max_abs}, max_rel={max_rel}")
@@ -628,7 +628,7 @@ def run_training_grad_parity_suite(device: torch.device, dtypes: list[torch.dtyp
         max_abs, max_rel = _error_metrics(ref, test)
         ok = bool(torch.allclose(ref.float(), test.float(), atol=atol, rtol=rtol))
         status = "PASS" if ok else "FAIL"
-        print(f"  {name:<46} {str(dtype).replace('torch.', ''):<8} {max_abs:>10.2e} {max_rel:>10.2e} {status:>8}")
+        print(f"  {name:<46} {str(dtype).replace('torch.', ''):<8} {max_abs:>10.2e} {max_rel:>10.2e} {status:>8}", flush=True)
         results.append({"name": name, "dtype": str(dtype), "max_abs": max_abs, "max_rel": max_rel, "pass": ok})
         if not ok:
             raise AssertionError(f"Training grad check FAILED for {name} ({dtype}): max_abs={max_abs}, max_rel={max_rel}")
@@ -971,7 +971,8 @@ def run_kernel_benchmarks(
         d_mem = m_tri - m_pyt
         print(
             f"  {name:<34} {t_pyt:>8.3f} {t_tri:>8.3f} {spd:>6.2f}x "
-            f"{bw_pyt:>9.1f} {bw_tri:>9.1f} {d_mem:>+11.1f}"
+            f"{bw_pyt:>9.1f} {bw_tri:>9.1f} {d_mem:>+11.1f}",
+            flush=True,
         )
         rows.append(
             {

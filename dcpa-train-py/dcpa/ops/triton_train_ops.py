@@ -1046,11 +1046,11 @@ if HAS_TRITON:
     # -----------------------------------------------------------------------
 
     _COS_CE_CONFIGS = [
-        triton.Config({"BLOCK_M": 32}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 64}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 16}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 32}, num_warps=8, num_stages=1),
     ]
 
-    @triton.autotune(configs=_COS_CE_CONFIGS, key=["N", "D"])
+    @triton.autotune(configs=_COS_CE_CONFIGS, key=["D"])
     @triton.jit
     def _cosine_ce_fwd_kernel(
         h_ptr,
@@ -1089,8 +1089,8 @@ if HAS_TRITON:
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         tgt_logit = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-        # V = 256 processed in 8 tiles of 32 (SMEM <= 16 KB on T4!)
-        for v_idx in tl.static_range(0, 8):
+        # V = 256 processed in 8 runtime tiles of 32 (keeps ptxas basic-block size & regs compact on T4 SM75)
+        for v_idx in range(0, 8):
             offs_v = v_idx * 32 + tl.arange(0, 32)
             w_tile = tl.load(
                 wn_ptr + offs_v[:, None].to(tl.int64) * stride_wn_row + offs_d[None, :],
@@ -1110,7 +1110,7 @@ if HAS_TRITON:
         tl.store(ce_out_ptr + offs_m.to(tl.int64), ce, mask=mask_m)
         tl.store(lse_out_ptr + offs_m.to(tl.int64), lse, mask=mask_m)
 
-    @triton.autotune(configs=_COS_CE_CONFIGS, key=["N", "D"], reset_to_zero=["dtemp_part_ptr"])
+    @triton.autotune(configs=_COS_CE_CONFIGS, key=["D"], reset_to_zero=["dtemp_part_ptr"])
     @triton.jit
     def _cosine_ce_bwd_dh_kernel(
         h_ptr,
@@ -1154,7 +1154,7 @@ if HAS_TRITON:
         dhn_acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
         dtemp_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-        for v_idx in tl.static_range(0, 8):
+        for v_idx in range(0, 8):
             offs_v = v_idx * 32 + tl.arange(0, 32)
             w_tile = tl.load(
                 wn_ptr + offs_v[:, None].to(tl.int64) * stride_wn_row + offs_d[None, :],
@@ -2187,7 +2187,7 @@ def _fused_cosine_ce_bwd_op(
     gce_c = grad_ce.float().contiguous()
     block_d = _next_pow2_min(D, 16)
 
-    max_m_blks = (N + 31) // 32
+    max_m_blks = (N + 15) // 16
     dtemp_part = torch.zeros((max_m_blks,), device=h_2d.device, dtype=torch.float32)
     grid_dh = lambda meta: (triton.cdiv(N, meta["BLOCK_M"]),)
     _cosine_ce_bwd_dh_kernel[grid_dh](

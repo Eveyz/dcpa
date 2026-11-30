@@ -123,7 +123,13 @@ def build_flat_config_from_yaml(raw: dict[str, Any], preset_override: Optional[s
     return base
 
 
-def build_stage_schedule(raw: dict[str, Any], total_steps: int, cfg: DCPAFlatConfig) -> list[StageWindow]:
+def build_stage_schedule(
+    raw: dict[str, Any],
+    total_steps: int,
+    cfg: DCPAFlatConfig,
+    *,
+    t4_fast_grid: bool = False,
+) -> list[StageWindow]:
     t_cfg = raw.get("training", {})
     stages_cfg = t_cfg.get("stages", {})
     if not stages_cfg:
@@ -153,15 +159,25 @@ def build_stage_schedule(raw: dict[str, Any], total_steps: int, cfg: DCPAFlatCon
         g = sc.get("grid", {})
         mode_raw = str(sc.get("mode", "cortex"))
         mode: FlatStageMode = mode_raw if mode_raw in ("sensory", "cortex", "hippocampus", "full") else "cortex"  # type: ignore[assignment]
+        p_val = int(g.get("P", cfg.grid_lanes))
+        t_val = int(g.get("T", cfg.grid_bytes))
+        s_val = int(g.get("S", cfg.grid_segs))
+        if t4_fast_grid:
+            # Opt-in 16GB Turing T4 grid: keeps 32KB/microbatch safe in FP32 and cuts CarrierGraph serial depth
+            # (S=256 in Stages 1-3 for ~1.5x faster steps, S=384 / 2KB long-context in Stages 4-5).
+            if mode in ("sensory", "cortex"):
+                p_val, t_val, s_val = 32, 1024, 256
+            else:
+                p_val, t_val, s_val = 16, 2048, 384
         windows.append(
             StageWindow(
                 name=str(name),
                 mode=mode,
                 start_step=cur,
                 end_step=end,
-                grid_lanes=int(g.get("P", cfg.grid_lanes)),
-                grid_bytes=int(g.get("T", cfg.grid_bytes)),
-                grid_segs=int(g.get("S", cfg.grid_segs)),
+                grid_lanes=p_val,
+                grid_bytes=t_val,
+                grid_segs=s_val,
                 hip_enabled=bool(sc.get("hip_enabled", mode in ("hippocampus", "full"))),
                 cap_mix_prob=float(sc.get("cap_mix_prob", 0.0)),
             )
@@ -434,7 +450,12 @@ def main() -> None:
         "--amp",
         choices=("auto", "bf16", "fp16", "fp32"),
         default=None,
-        help="Mixed precision mode: auto (BF16 on SM>=8.0, FP16+GradScaler on T4/V100), bf16, fp16, or fp32",
+        help="Mixed precision mode: auto (BF16 on SM>=8.0, stable FP32 on T4), bf16, fp16 (+GradScaler), or fp32",
+    )
+    ap.add_argument(
+        "--t4-fast-grid",
+        action="store_true",
+        help="Opt-in 16GB T4 grid: [32, 1024, S=256] in Stages 1-3 (~1.5x faster CarrierGraph) and [16, 2048, S=384] in Stages 4-5",
     )
     ap.add_argument("--compile-chunks", action="store_true", default=None)
     ap.add_argument("--no-compile-chunks", dest="compile_chunks", action="store_false")
@@ -537,7 +558,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
         else resolve_amp_dtype(
             device,
             bf16=bool(hw_cfg.get("bf16", True)),
-            fp16_fallback=bool(hw_cfg.get("fp16_fallback", True)),
+            fp16_fallback=bool(hw_cfg.get("fp16_fallback", False)),
             amp_mode=amp_mode_req,
         )
     )
@@ -573,7 +594,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             # Auto-enable chunk checkpointing on <= 40GB GPUs OR >= 206M / deep (>8L) models
             use_ckpt = bool(device.type == "cuda" and (hw.vram_gb < 45.0 or cfg.d_concept >= 768 or cfg.n_layers > 8))
 
-    schedule = build_stage_schedule(raw_yaml, total_steps=total_steps, cfg=cfg)
+    schedule = build_stage_schedule(raw_yaml, total_steps=total_steps, cfg=cfg, t4_fast_grid=bool(args.t4_fast_grid))
     if args.smoke:
         # Exercise sensory -> cortex -> hippocampus -> full within 4 smoke steps!
         schedule = [

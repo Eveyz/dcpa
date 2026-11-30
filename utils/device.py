@@ -393,7 +393,7 @@ def resolve_amp_dtype(
     device: torch.device,
     *,
     bf16: bool = True,
-    fp16_fallback: bool = True,
+    fp16_fallback: bool = False,
     amp_mode: str = "auto",
 ) -> Optional[torch.dtype]:
     """Resolve optimal AMP autocast dtype (`bfloat16`, `float16`, or `None` for FP32).
@@ -401,8 +401,8 @@ def resolve_amp_dtype(
     - Non-CUDA devices (MPS / CPU): always returns `None` (pure FP32).
     - `amp_mode="auto"` on CUDA:
       - SM >= 8.0 (Ampere/Ada/Hopper/Blackwell): `torch.bfloat16` when `bf16=True`.
-      - SM < 8.0 (Turing T4 / Volta V100): `torch.float16` (native 65 TFLOPS FP16 Tensor Cores + GradScaler)
-        when `fp16_fallback=True`, else `None`.
+      - SM < 8.0 (Turing T4 / Volta V100): defaults to stable FP32 (`None`) since CarrierGraph runs inside
+        `fp32_island`; pass `amp_mode="fp16"` or `fp16_fallback=True` to opt into FP16 + GradScaler.
     - Explicit overrides: `"bf16"`, `"fp16"`, or `"fp32"`/`"off"`/`"none"`.
     """
     if device.type != "cuda" or not is_cuda_available():

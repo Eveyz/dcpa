@@ -1,5 +1,5 @@
-# DCPA-Flat-22M Colab Free T4 (16 GB) Configuration (~22.47M trainable, ~10.08M active)
-# Target: ~1.5 - 2.0 hours on 1x T4 (native FP16 Tensor Cores + GradScaler + carrier torch.compile)
+# DCPA-Flat-22M T4 (16 GB) Configuration (~22.47M trainable, ~10.08M active)
+# Target: ~1x T4 (Colab) / ~5-6h on 2x T4 (Kaggle Save Version) in stable FP32 + carrier torch.compile
 # Stream budget: 8,500 steps @ 64 KB/step = 544 MB byte stream (~3.5x over ~155 MB curated corpus)
 
 schema_version: 3
@@ -70,9 +70,9 @@ data:
     5: 0.07  # javascript
 
 hardware:
-  amp: auto                  # SM>=8.0 -> BF16; Turing T4 (sm_75) -> native FP16 Tensor Cores + GradScaler
+  amp: auto                  # SM>=8.0 -> BF16; Turing T4 (sm_75) -> stable FP32 (carrier runs inside fp32_island)
   bf16: true
-  fp16_fallback: true
+  fp16_fallback: false       # Set true or pass --amp fp16 only if explicitly testing FP16 + GradScaler
   allow_tf32: true
   compile_chunks: true
   compile_scope: carrier     # Compiles sgsc + carrier_g1/g2 + copy_ring + pmd without freezing 2-vCPU Colab on 4 giant MoE graphs
@@ -108,13 +108,13 @@ training:
     stage2_cortex_skeleton:
       fraction: 0.36
       mode: cortex
-      grid: {P: 16, T: 2048, S: 384}
+      grid: {P: 32, T: 1024, S: 256}
       hip_enabled: false
       cap_mix_prob: 0.15
     stage3_deep_reasoning:
       fraction: 0.26
       mode: cortex
-      grid: {P: 16, T: 2048, S: 384}
+      grid: {P: 32, T: 1024, S: 256}
       hip_enabled: false
       cap_mix_prob: 0.35
     stage4_hippocampus:

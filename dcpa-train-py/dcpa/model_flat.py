@@ -339,6 +339,8 @@ class DCPAModelFlat(nn.Module):
         compiled.append("carrier_g1.chunk")
         self.carrier_g2.enable_compiled_chunk(**compile_kw)
         compiled.append("carrier_g2.chunk")
+        self.hippocampus.enable_compiled_interleaved_step(self._g2_carrier_step_adapter, **compile_kw)
+        compiled.append("hippocampus.step")
         if compile_cortical:
             self.cortical.enable_compiled_methods(**compile_kw)
             compiled.append("cortical")
@@ -357,6 +359,7 @@ class DCPAModelFlat(nn.Module):
         self.pmd = unwrap_compiled_module(self.pmd)  # type: ignore[assignment]
         self.carrier_g1.disable_compiled_chunk()
         self.carrier_g2.disable_compiled_chunk()
+        self.hippocampus.disable_compiled_interleaved_step()
         self.cortical.disable_compiled_methods()
 
     @torch.no_grad()
@@ -521,6 +524,7 @@ class DCPAModelFlat(nn.Module):
                 hip_enabled=True,
                 write_threshold=write_threshold,
                 update_homeostasis=self.training,
+                use_checkpoint=use_checkpoint,
             )
             g2_scan = hip_out.g2_scan
             write_events = hip_out.write_events

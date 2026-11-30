@@ -86,7 +86,7 @@ wandb:
   log_every_steps: 10
 
 training:
-  total_steps: 8500
+  total_steps: 6800
   warmup_steps: 400
   min_lr_ratio: 0.10
   lr_micro: 7.0e-4
@@ -100,32 +100,32 @@ training:
   max_healthy_grad_norm: 1000.0
   stages:
     stage1_sensory:
-      fraction: 0.08
+      fraction: 0.10        # 0..680 (exact match to prior 8500*0.08=680 boundary)
       mode: sensory
       grid: {P: 32, T: 1024, S: 256}
       hip_enabled: false
       cap_mix_prob: 0.0
     stage2_cortex_skeleton:
-      fraction: 0.36
+      fraction: 0.45        # 680..3740 (exact match to prior 3740 boundary)
       mode: cortex
       grid: {P: 32, T: 1024, S: 256}
       hip_enabled: false
       cap_mix_prob: 0.15
     stage3_deep_reasoning:
-      fraction: 0.26
+      fraction: 0.325       # 3740..5950 (exact match to prior 5950 boundary)
       mode: cortex
       grid: {P: 32, T: 1024, S: 256}
       hip_enabled: false
       cap_mix_prob: 0.35
     stage4_hippocampus:
-      fraction: 0.16
+      fraction: 0.0625      # 5950..6375 (425 steps for 33K-param Hippocampus)
       mode: hippocampus
-      grid: {P: 16, T: 2048, S: 384}
+      grid: {P: 32, T: 1024, S: 256}
       hip_enabled: true
       cap_mix_prob: 0.40
     stage5_polish_sft:
-      fraction: 0.14
+      fraction: 0.0625      # 6375..6800 (425 steps full SFT polish + export)
       mode: full
-      grid: {P: 16, T: 2048, S: 384}
+      grid: {P: 32, T: 1024, S: 256}
       hip_enabled: true
       cap_mix_prob: 0.65

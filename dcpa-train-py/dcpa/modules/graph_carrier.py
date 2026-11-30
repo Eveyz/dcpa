@@ -278,6 +278,8 @@ class ContractiveGraphCarrier(nn.Module):
         dev = self.init_slots_raw.device if device is None else device
         dt = self.init_slots_raw.dtype if dtype is None else dtype
         slots_b, edges_b, occ_b, pinned_b = self._get_init_tensors(batch_size, dev, dt)
+        if torch.is_grad_enabled() and self.init_slots_raw.requires_grad and not occ_b.requires_grad:
+            occ_b = occ_b.requires_grad_(True)
         return CarrierGraphState(
             slots=slots_b.clone(),
             edges=edges_b.clone(),
@@ -782,6 +784,17 @@ class ContractiveGraphCarrier(nn.Module):
             if init_state is None
             else init_state
         )
+        # Keep chunk-0 state `requires_grad` flags identical to chunk-1..N outputs so `torch.compile`
+        # compiles `forward_chunk` strictly ONCE per carrier instance instead of twice.
+        if torch.is_grad_enabled() and (
+            x_seq.requires_grad or self.init_slots_raw.requires_grad or self.w_in.weight.requires_grad
+        ):
+            cur = CarrierGraphState(
+                slots=cur.slots if cur.slots.requires_grad else cur.slots.detach().requires_grad_(True),
+                edges=cur.edges if cur.edges.requires_grad else cur.edges.detach().requires_grad_(True),
+                occ=cur.occ if cur.occ.requires_grad else cur.occ.detach().requires_grad_(True),
+                slot0_pinned=cur.slot0_pinned,
+            )
 
         slots_chunks: list[Optional[torch.Tensor]] = [None] * n_chunks
         edges_chunks: list[Optional[torch.Tensor]] = [None] * n_chunks

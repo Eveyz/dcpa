@@ -208,14 +208,17 @@ class ContractiveGraphCarrier(nn.Module):
 
         self._init_weights()
         self._compiled_forward_chunk: Any = None
+        self._compiled_forward_chunk_preproj: Any = None
 
     def enable_compiled_chunk(self, **compile_kwargs: Any) -> None:
         """Compile static `C = c_scan` chunk step for CUDA acceleration."""
         if hasattr(torch, "compile"):
             self._compiled_forward_chunk = torch.compile(self.forward_chunk, **compile_kwargs)
+            self._compiled_forward_chunk_preproj = torch.compile(self._forward_chunk_preproj, **compile_kwargs)
 
     def disable_compiled_chunk(self) -> None:
         self._compiled_forward_chunk = None
+        self._compiled_forward_chunk_preproj = None
 
     def _init_weights(self) -> None:
         K, D = self.k_slots, self.d_concept
@@ -287,40 +290,82 @@ class ContractiveGraphCarrier(nn.Module):
             slot0_pinned=pinned_b,
         )
 
-    def step_single(
+    def _preproject_inputs(
+        self,
+        x_in: torch.Tensor,
+        hip_inject: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute all recurrent-state-independent input projections in one parallel batched pass.
+
+        Works identically for single-step `[P, D]` and full-sequence `[P, S, D]` tensors.
+        """
+        orig_dtype = x_in.dtype
+        dev = x_in.device
+        x_eff = x_in if hip_inject is None else (x_in + hip_inject.to(orig_dtype))
+        x_n = self.norm_in(x_eff)
+        w_in_fused = torch.cat(
+            [self.w_in.weight, self.w_edge_in_src.weight, self.w_edge_in_dst.weight],
+            dim=0,
+        )
+        if w_in_fused.dtype != x_n.dtype:
+            w_in_fused = w_in_fused.to(dtype=x_n.dtype)
+        in_proj = F.linear(x_n, w_in_fused)
+        v_in, e_in_src, e_in_dst = in_proj.split([self.d_concept, self.d_r, self.d_r], dim=-1)
+        lam_in_logits = self.w_lam(x_n)
+        with fp32_island(dev):
+            v_f = v_in.float()
+            u_in_f = (0.96 * v_f) / torch.sqrt(v_f.pow(2).sum(dim=-1, keepdim=True) + 0.04)
+            e_in_src_f = e_in_src.float()
+            e_in_dst_f = e_in_dst.float()
+            lam_in_f = lam_in_logits.float()
+        return u_in_f, e_in_src_f, e_in_dst_f, lam_in_f
+
+    def _fused_slot_weight(self, dtype: torch.dtype) -> torch.Tensor:
+        w = torch.cat(
+            [
+                self.w_edge_slot_src.weight,
+                self.w_edge_slot_dst.weight,
+                self.w_pair_si.weight,
+                self.w_pair_sj.weight,
+            ],
+            dim=0,
+        )
+        if w.dtype != dtype:
+            w = w.to(dtype=dtype)
+        return w
+
+    def _step_single_core(
         self,
         state: CarrierGraphState,
-        x_in: torch.Tensor,
+        u_in_f: torch.Tensor,
+        e_in_src_f: torch.Tensor,
+        e_in_dst_f: torch.Tensor,
+        lam_in_f: torch.Tensor,
         seg_reset: torch.Tensor,
         seg_valid: torch.Tensor,
+        *,
+        orig_dtype: torch.dtype,
+        init_slots_b: torch.Tensor,
+        init_edges_b: torch.Tensor,
+        init_occ_b: torch.Tensor,
+        init_pinned_b: torch.Tensor,
+        w_slot_fused: torch.Tensor,
+        eta_e: torch.Tensor,
+        assim_scale_c: torch.Tensor,
+        lam_sim_gain_c: torch.Tensor,
+        pair_cos_gain_c: torch.Tensor,
+        free_mask_always: Optional[torch.Tensor] = None,
         pin_trig: Optional[torch.Tensor] = None,
         unpin_trig: Optional[torch.Tensor] = None,
-        hip_inject: Optional[torch.Tensor] = None,
         return_slot_info: bool = False,
     ) -> tuple[Any, ...]:
-        """Execute one strictly branchless contractive graph transition step.
-
-        Args:
-          state:      Previous `CarrierGraphState` (`[P, K, D]`, `[P, K, K, d_r]`, `[P, K]` fp32, `[P]` bool).
-          x_in:       `[P, D]` input concept vector at current segment.
-          seg_reset:  `[P]` bool pre-update document reset switch.
-          seg_valid:  `[P]` bool valid segment mask (False freezes state).
-          pin_trig:   Optional `[P]` bool (`\\x1dE\\n` trigger, active only when `pin_enabled=True`).
-          unpin_trig: Optional `[P]` bool (`0x04`/`0x1E` trigger, active only when `pin_enabled=True`).
-          hip_inject: Optional `[P, D]` WS-4 hippocampal causal read injection (G2).
-
-        Returns:
-          `(next_state, out_state, evict_weight [P, K], evict_target [P, K, D], empty_write [P], has_empty [P])`
-          where `out_state` is `prior_state` (post-reset pre-update) when `return_prior=True`, else `next_state`.
-        """
-        P, D = x_in.shape
+        P, D = u_in_f.shape
         K = self.k_slots
         d_r = self.d_r
-        dev = x_in.device
-        orig_dtype = x_in.dtype
+        d_m = self.d_merge
+        dev = u_in_f.device
 
         # 0. Pre-update document reset to learnable G_init + optional unpin (G2 only)
-        init_slots_b, init_edges_b, init_occ_b, init_pinned_b = self._get_init_tensors(P, dev, orig_dtype)
         reset_b = seg_reset.bool()
         valid_b = seg_valid.bool()
 
@@ -359,27 +404,15 @@ class ContractiveGraphCarrier(nn.Module):
             edges_r = edges_pre
             occ_r = occ_pre
 
-        # 1. Input projection onto closed unit ball B_D (read-only RMSNorm on input side-path only)
-        x_eff = x_in if hip_inject is None else (x_in + hip_inject.to(orig_dtype))
-        x_n = self.norm_in(x_eff)
-        v_in = self.w_in(x_n)
-
-        # Low-rank bilinear edge vectors for incoming concept & existing slots
-        e_in_src = self.w_edge_in_src(x_n)  # [P, d_r]
-        e_in_dst = self.w_edge_in_dst(x_n)  # [P, d_r]
-        e_slot_src = self.w_edge_slot_src(slots_r)  # [P, K, d_r]
-        e_slot_dst = self.w_edge_slot_dst(slots_r)  # [P, K, d_r]
-
-        # Factorized Stage 2B pair scorer hidden activations: O(K*D*d_m + K^2*d_m)
-        h_si = self.w_pair_si(slots_r)  # [P, K, d_m]
-        h_sj = self.w_pair_sj(slots_r)  # [P, K, d_m]
-
-        # Pre-compute Stage 1 scalar retention logits from input side-path
-        lam_in_logits = self.w_lam(x_n)  # [P, K]
+        # 1. Single fused slot projection (4 linears -> 1 GEMM over [P, K, D])
+        slot_proj = F.linear(slots_r, w_slot_fused)
+        e_slot_src, e_slot_dst, h_si, h_sj = slot_proj.split([d_r, d_r, d_m, d_m], dim=-1)
 
         # Free-slot mask: exclude Slot-0 while pinned (G2 only)
         if self.pin_enabled:
             free_mask = (self.slot_idx.unsqueeze(0) != 0) | (~pinned_pre.unsqueeze(1))  # [P, K]
+        elif free_mask_always is not None:
+            free_mask = free_mask_always
         else:
             free_mask = torch.ones((P, K), device=dev, dtype=torch.bool)
 
@@ -397,14 +430,9 @@ class ContractiveGraphCarrier(nn.Module):
                 self.occ_min, self.occ_max
             )
 
-            # Smooth closed-unit-ball input vector: ||u_in||_2 < 0.96 <= 1.0, smooth Jacobian at 0
-            v_f = v_in.float()
-            u_in_f = (0.96 * v_f) / torch.sqrt(v_f.pow(2).sum(dim=-1, keepdim=True) + 0.04)  # [P, D]
-
             # Bounded bilinear candidate directed edges in (-1, 1)
-            e_out_cand = torch.tanh(e_in_src.float().unsqueeze(1) * e_slot_dst.float())  # [P, K, d_r]
-            e_in_cand = torch.tanh(e_slot_src.float() * e_in_dst.float().unsqueeze(1))   # [P, K, d_r]
-            eta_e = 0.25 * torch.sigmoid(self.edge_write_logit.float())
+            e_out_cand = torch.tanh(e_in_src_f.unsqueeze(1) * e_slot_dst.float())  # [P, K, d_r]
+            e_in_cand = torch.tanh(e_slot_src.float() * e_in_dst_f.unsqueeze(1))   # [P, K, d_r]
 
             # ------------------------------------------------------------------
             # Stage 1: O(K) Coreference Assimilation
@@ -424,12 +452,12 @@ class ContractiveGraphCarrier(nn.Module):
             best_sim = (w_assim * assim_score).sum(dim=-1, keepdim=True)  # [P, 1]
             best_occ_active = (oh_assim * occ_active).sum(dim=-1, keepdim=True)  # [P, 1]
             g_assim = best_occ_active * torch.sigmoid(
-                self.assim_scale.float().clamp(0.5, 6.0) * (best_sim - self.assim_threshold.float())
+                assim_scale_c * (best_sim - self.assim_threshold.float())
             )  # [P, 1] in [0, 1]
 
             # Per-slot scalar retention lam_k in (0, slot_keep_max=0.990]
             lam = self.slot_keep_max * torch.sigmoid(
-                lam_in_logits.float() + self.lam_sim_gain.float().clamp(-2.0, 2.0) * sim
+                lam_in_f + lam_sim_gain_c * sim
             )  # [P, K]
 
             # Convex closed-ball update on k*: ||lam*s + (1-lam)*u|| <= 1.0 guaranteed, zero RMSNorm
@@ -469,25 +497,27 @@ class ContractiveGraphCarrier(nn.Module):
             edges_empty = edges_empty * off_diag_f
 
             # Branch 2B: Full-load 56-pair (K*(K-1)) Probabilistic-OR Merge
+            # Pre-add occupancy & bias on K=8 slots (7x less memory traffic than broadcasting over 56 pairs)
+            h_si_full = (
+                h_si.float()
+                + rho_tilde_r.unsqueeze(-1) * self.w_pair_rho_i.float().view(1, 1, -1)
+                + self.pair_bias.float().view(1, 1, -1)
+            )  # [P, K, d_m]
+            h_sj_full = (
+                h_sj.float()
+                + rho_tilde_r.unsqueeze(-1) * self.w_pair_rho_j.float().view(1, 1, -1)
+            )  # [P, K, d_m]
             edges_pairs_r = edges_dec_r_f[:, self.pair_i, self.pair_j, :]  # [P, M_pairs, d_r]
             h_edge = F.linear(edges_pairs_r, self.w_pair_edge.weight.float())  # [P, M_pairs, d_m]
-            rho_pi = rho_tilde_r[:, self.pair_i].unsqueeze(-1)  # [P, M_pairs, 1]
-            rho_pj = rho_tilde_r[:, self.pair_j].unsqueeze(-1)  # [P, M_pairs, 1]
-            h_pair = (
-                h_si.float()[:, self.pair_i, :]
-                + h_sj.float()[:, self.pair_j, :]
-                + h_edge
-                + rho_pi * self.w_pair_rho_i.float().view(1, 1, -1)
-                + rho_pj * self.w_pair_rho_j.float().view(1, 1, -1)
-                + self.pair_bias.float().view(1, 1, -1)
-            )  # [P, M_pairs, d_m]
+            h_pair = h_si_full[:, self.pair_i, :] + h_sj_full[:, self.pair_j, :] + h_edge  # [P, M_pairs, d_m]
             h_pair_act = F.silu(h_pair)
 
-            # Direct slot-pair dot similarity boosts semantically related merges
-            pair_cos = (slots_r_f[:, self.pair_i, :] * slots_r_f[:, self.pair_j, :]).sum(dim=-1)  # [P, M_pairs]
+            # Direct slot-pair dot similarity via compact [P, K, K] Gram matrix (avoids 3x [P, 56, D] allocation!)
+            slot_gram = torch.bmm(slots_r_f, slots_r_f.transpose(1, 2))  # [P, K, K]
+            pair_cos = slot_gram[:, self.pair_i, self.pair_j]            # [P, M_pairs]
             raw_pair_logits = (
                 F.linear(h_pair_act, self.w_pair_score.weight.float(), self.w_pair_score.bias.float()).squeeze(-1)
-                + self.pair_cos_gain.float().clamp(-2.0, 2.0) * pair_cos
+                + pair_cos_gain_c * pair_cos
             )
             # Soft-cap pair logits in (-4, 4) to prevent runaway Jacobian amplification over 512 steps
             pair_logits = 4.0 * torch.tanh(raw_pair_logits * 0.25)
@@ -654,6 +684,137 @@ class ContractiveGraphCarrier(nn.Module):
             return next_state, out_state, evict_weight, slots_pre, empty_write, has_empty_valid, slot_info
         return next_state, out_state, evict_weight, slots_pre, empty_write, has_empty_valid
 
+    def step_single(
+        self,
+        state: CarrierGraphState,
+        x_in: torch.Tensor,
+        seg_reset: torch.Tensor,
+        seg_valid: torch.Tensor,
+        pin_trig: Optional[torch.Tensor] = None,
+        unpin_trig: Optional[torch.Tensor] = None,
+        hip_inject: Optional[torch.Tensor] = None,
+        return_slot_info: bool = False,
+    ) -> tuple[Any, ...]:
+        """Execute one strictly branchless contractive graph transition step."""
+        P = int(x_in.shape[0])
+        dev = x_in.device
+        orig_dtype = x_in.dtype
+        u_in_f, e_in_src_f, e_in_dst_f, lam_in_f = self._preproject_inputs(x_in, hip_inject=hip_inject)
+        init_slots_b, init_edges_b, init_occ_b, init_pinned_b = self._get_init_tensors(P, dev, orig_dtype)
+        w_slot_fused = self._fused_slot_weight(orig_dtype)
+        with fp32_island(dev):
+            eta_e = 0.25 * torch.sigmoid(self.edge_write_logit.float())
+            assim_scale_c = self.assim_scale.float().clamp(0.5, 6.0)
+            lam_sim_gain_c = self.lam_sim_gain.float().clamp(-2.0, 2.0)
+            pair_cos_gain_c = self.pair_cos_gain.float().clamp(-2.0, 2.0)
+        return self._step_single_core(
+            state,
+            u_in_f,
+            e_in_src_f,
+            e_in_dst_f,
+            lam_in_f,
+            seg_reset,
+            seg_valid,
+            orig_dtype=orig_dtype,
+            init_slots_b=init_slots_b,
+            init_edges_b=init_edges_b,
+            init_occ_b=init_occ_b,
+            init_pinned_b=init_pinned_b,
+            w_slot_fused=w_slot_fused,
+            eta_e=eta_e,
+            assim_scale_c=assim_scale_c,
+            lam_sim_gain_c=lam_sim_gain_c,
+            pair_cos_gain_c=pair_cos_gain_c,
+            pin_trig=pin_trig,
+            unpin_trig=unpin_trig,
+            return_slot_info=return_slot_info,
+        )
+
+    def _forward_chunk_preproj(
+        self,
+        state: CarrierGraphState,
+        u_in_chunk: torch.Tensor,
+        e_in_src_chunk: torch.Tensor,
+        e_in_dst_chunk: torch.Tensor,
+        lam_in_chunk: torch.Tensor,
+        reset_chunk: torch.Tensor,
+        valid_chunk: torch.Tensor,
+        pin_chunk: Optional[torch.Tensor] = None,
+        unpin_chunk: Optional[torch.Tensor] = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        CarrierGraphState,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Static-length `C = c_scan` chunk scan on hoisted sequence input projections."""
+        P, C = int(u_in_chunk.shape[0]), int(u_in_chunk.shape[1])
+        dev = u_in_chunk.device
+        orig_dtype = state.slots.dtype
+
+        init_slots_b, init_edges_b, init_occ_b, init_pinned_b = self._get_init_tensors(P, dev, orig_dtype)
+        w_slot_fused = self._fused_slot_weight(orig_dtype)
+        free_mask_always = None if self.pin_enabled else torch.ones((P, self.k_slots), device=dev, dtype=torch.bool)
+        with fp32_island(dev):
+            eta_e = 0.25 * torch.sigmoid(self.edge_write_logit.float())
+            assim_scale_c = self.assim_scale.float().clamp(0.5, 6.0)
+            lam_sim_gain_c = self.lam_sim_gain.float().clamp(-2.0, 2.0)
+            pair_cos_gain_c = self.pair_cos_gain.float().clamp(-2.0, 2.0)
+
+        slots_arr: list[Optional[torch.Tensor]] = [None] * C
+        edges_arr: list[Optional[torch.Tensor]] = [None] * C
+        occ_arr: list[Optional[torch.Tensor]] = [None] * C
+        ew_arr: list[Optional[torch.Tensor]] = [None] * C
+        et_arr: list[Optional[torch.Tensor]] = [None] * C
+
+        cur = state
+        ew_num = torch.zeros((), device=dev, dtype=torch.float32)
+        ew_den = torch.zeros((), device=dev, dtype=torch.float32)
+
+        for t in range(C):
+            p_t = None if pin_chunk is None else pin_chunk[:, t]
+            u_t = None if unpin_chunk is None else unpin_chunk[:, t]
+            cur, out_t, ew_t, et_t, is_ew, has_e = self._step_single_core(
+                cur,
+                u_in_chunk[:, t],
+                e_in_src_chunk[:, t],
+                e_in_dst_chunk[:, t],
+                lam_in_chunk[:, t],
+                reset_chunk[:, t],
+                valid_chunk[:, t],
+                orig_dtype=orig_dtype,
+                init_slots_b=init_slots_b,
+                init_edges_b=init_edges_b,
+                init_occ_b=init_occ_b,
+                init_pinned_b=init_pinned_b,
+                w_slot_fused=w_slot_fused,
+                eta_e=eta_e,
+                assim_scale_c=assim_scale_c,
+                lam_sim_gain_c=lam_sim_gain_c,
+                pair_cos_gain_c=pair_cos_gain_c,
+                free_mask_always=free_mask_always,
+                pin_trig=p_t,
+                unpin_trig=u_t,
+            )
+            slots_arr[t] = out_t.slots
+            edges_arr[t] = out_t.edges
+            occ_arr[t] = out_t.occ
+            ew_arr[t] = ew_t
+            et_arr[t] = et_t
+            ew_num = ew_num + is_ew.sum()
+            ew_den = ew_den + has_e.sum()
+
+        slots_seq = torch.stack(slots_arr, dim=1)  # type: ignore[arg-type]
+        edges_seq = torch.stack(edges_arr, dim=1)  # type: ignore[arg-type]
+        occ_seq = torch.stack(occ_arr, dim=1)      # type: ignore[arg-type]
+        evict_w_seq = torch.stack(ew_arr, dim=1)   # type: ignore[arg-type]
+        evict_t_seq = torch.stack(et_arr, dim=1)   # type: ignore[arg-type]
+        return slots_seq, edges_seq, occ_seq, cur, evict_w_seq, evict_t_seq, ew_num, ew_den
+
     def forward_chunk(
         self,
         state: CarrierGraphState,
@@ -673,61 +834,36 @@ class ContractiveGraphCarrier(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        """Static-length `C = c_scan` chunk scan passing `torch.compile(fullgraph=True, dynamic=False)`.
-
-        Uses fixed-size `[None] * C` containers (zero step-growing Python lists, zero `.append()`).
-        """
-        C = int(x_chunk.shape[1])
-        slots_arr: list[Optional[torch.Tensor]] = [None] * C
-        edges_arr: list[Optional[torch.Tensor]] = [None] * C
-        occ_arr: list[Optional[torch.Tensor]] = [None] * C
-        ew_arr: list[Optional[torch.Tensor]] = [None] * C
-        et_arr: list[Optional[torch.Tensor]] = [None] * C
-
-        cur = state
-        ew_num = torch.zeros((), device=x_chunk.device, dtype=torch.float32)
-        ew_den = torch.zeros((), device=x_chunk.device, dtype=torch.float32)
-
-        for t in range(C):
-            p_t = None if pin_chunk is None else pin_chunk[:, t]
-            u_t = None if unpin_chunk is None else unpin_chunk[:, t]
-            h_t = None if hip_chunk is None else hip_chunk[:, t]
-            cur, out_t, ew_t, et_t, is_ew, has_e = self.step_single(
-                cur,
-                x_chunk[:, t],
-                reset_chunk[:, t],
-                valid_chunk[:, t],
-                pin_trig=p_t,
-                unpin_trig=u_t,
-                hip_inject=h_t,
+        """Static-length `C = c_scan` chunk scan passing `torch.compile(fullgraph=True, dynamic=False)`."""
+        u_in_c, e_src_c, e_dst_c, lam_c = self._preproject_inputs(x_chunk, hip_inject=hip_chunk)
+        st_in = (
+            state
+            if state.slots.dtype == x_chunk.dtype
+            else CarrierGraphState(
+                slots=state.slots.to(x_chunk.dtype),
+                edges=state.edges.to(x_chunk.dtype),
+                occ=state.occ,
+                slot0_pinned=state.slot0_pinned,
             )
-            slots_arr[t] = out_t.slots
-            edges_arr[t] = out_t.edges
-            occ_arr[t] = out_t.occ
-            ew_arr[t] = ew_t
-            et_arr[t] = et_t
-            ew_num = ew_num + is_ew.sum()
-            ew_den = ew_den + has_e.sum()
+        )
+        return self._forward_chunk_preproj(
+            st_in, u_in_c, e_src_c, e_dst_c, lam_c, reset_chunk, valid_chunk, pin_chunk, unpin_chunk
+        )
 
-        slots_seq = torch.stack(slots_arr, dim=1)  # type: ignore[arg-type]
-        edges_seq = torch.stack(edges_arr, dim=1)  # type: ignore[arg-type]
-        occ_seq = torch.stack(occ_arr, dim=1)      # type: ignore[arg-type]
-        evict_w_seq = torch.stack(ew_arr, dim=1)   # type: ignore[arg-type]
-        evict_t_seq = torch.stack(et_arr, dim=1)   # type: ignore[arg-type]
-        return slots_seq, edges_seq, occ_seq, cur, evict_w_seq, evict_t_seq, ew_num, ew_den
-
-    def _chunk_ckpt_wrapper(
+    def _chunk_preproj_ckpt_wrapper(
         self,
         slots: torch.Tensor,
         edges: torch.Tensor,
         occ: torch.Tensor,
         pinned: torch.Tensor,
-        x_chunk: torch.Tensor,
+        u_in_chunk: torch.Tensor,
+        e_in_src_chunk: torch.Tensor,
+        e_in_dst_chunk: torch.Tensor,
+        lam_in_chunk: torch.Tensor,
         reset_chunk: torch.Tensor,
         valid_chunk: torch.Tensor,
         pin_chunk: Optional[torch.Tensor],
         unpin_chunk: Optional[torch.Tensor],
-        hip_chunk: Optional[torch.Tensor],
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -742,9 +878,13 @@ class ContractiveGraphCarrier(nn.Module):
         torch.Tensor,
     ]:
         st = CarrierGraphState(slots=slots, edges=edges, occ=occ, slot0_pinned=pinned)
-        chunk_fn = self._compiled_forward_chunk if self._compiled_forward_chunk is not None else self.forward_chunk
+        chunk_fn = (
+            self._compiled_forward_chunk_preproj
+            if self._compiled_forward_chunk_preproj is not None
+            else self._forward_chunk_preproj
+        )
         s_seq, e_seq, o_seq, nxt, ew_seq, et_seq, ew_num, ew_den = chunk_fn(
-            st, x_chunk, reset_chunk, valid_chunk, pin_chunk, unpin_chunk, hip_chunk
+            st, u_in_chunk, e_in_src_chunk, e_in_dst_chunk, lam_in_chunk, reset_chunk, valid_chunk, pin_chunk, unpin_chunk
         )
         return (
             s_seq,
@@ -804,18 +944,28 @@ class ContractiveGraphCarrier(nn.Module):
         total_ew_num = torch.zeros((), device=x_seq.device, dtype=torch.float32)
         total_ew_den = torch.zeros((), device=x_seq.device, dtype=torch.float32)
 
+        # Hoist all recurrent-state-independent input projections ONCE across the full [P, S, D] grid
+        u_in_seq, e_in_src_seq, e_in_dst_seq, lam_in_seq = self._preproject_inputs(x_seq, hip_inject=hip_inject)
+
         # Allow activation checkpointing whenever gradients are enabled (including frozen-base eval plugin training)
         do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
+        chunk_fn = (
+            self._compiled_forward_chunk_preproj
+            if self._compiled_forward_chunk_preproj is not None
+            else self._forward_chunk_preproj
+        )
 
         for ci in range(n_chunks):
             s0 = ci * c_sz
             s1 = s0 + c_sz
-            xc = x_seq[:, s0:s1]
+            u_c = u_in_seq[:, s0:s1]
+            es_c = e_in_src_seq[:, s0:s1]
+            ed_c = e_in_dst_seq[:, s0:s1]
+            lm_c = lam_in_seq[:, s0:s1]
             rc = seg_reset[:, s0:s1]
             vc = seg_valid[:, s0:s1]
             pc = None if seg_pin_trig is None else seg_pin_trig[:, s0:s1]
             uc = None if seg_unpin_trig is None else seg_unpin_trig[:, s0:s1]
-            hc = None if hip_inject is None else hip_inject[:, s0:s1]
 
             if do_ckpt:
                 (
@@ -831,24 +981,25 @@ class ContractiveGraphCarrier(nn.Module):
                     ew_num,
                     ew_den,
                 ) = torch_checkpoint(
-                    self._chunk_ckpt_wrapper,
+                    self._chunk_preproj_ckpt_wrapper,
                     cur.slots,
                     cur.edges,
                     cur.occ,
                     cur.slot0_pinned,
-                    xc,
+                    u_c,
+                    es_c,
+                    ed_c,
+                    lm_c,
                     rc,
                     vc,
                     pc,
                     uc,
-                    hc,
                     use_reentrant=False,
                 )
                 cur = CarrierGraphState(slots=ns, edges=ne, occ=no, slot0_pinned=npin)
             else:
-                chunk_fn = self._compiled_forward_chunk if self._compiled_forward_chunk is not None else self.forward_chunk
                 s_seq, e_seq, o_seq, cur, ew_seq, et_seq, ew_num, ew_den = chunk_fn(
-                    cur, xc, rc, vc, pc, uc, hc
+                    cur, u_c, es_c, ed_c, lm_c, rc, vc, pc, uc
                 )
 
             slots_chunks[ci] = s_seq

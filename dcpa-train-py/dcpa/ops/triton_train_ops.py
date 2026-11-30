@@ -1047,6 +1047,7 @@ if HAS_TRITON:
 
     _COS_CE_CONFIGS = [
         triton.Config({"BLOCK_M": 16}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_M": 32}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK_M": 32}, num_warps=8, num_stages=1),
     ]
 
@@ -1066,6 +1067,7 @@ if HAS_TRITON:
         D: tl.constexpr,
         BLOCK_D: tl.constexpr,
         BLOCK_M: tl.constexpr,
+        USE_IEEE_DOT: tl.constexpr,
     ):
         """Fused cosine-normalized linear (V=256) + Cross-Entropy: zero `[N, 256]` HBM logits!"""
         pid_m = tl.program_id(0)
@@ -1081,6 +1083,10 @@ if HAS_TRITON:
         ).to(tl.float32)
         inv_h = 1.0 / tl.sqrt(tl.sum(h * h, axis=1) + h_eps)
         h_n = h * inv_h[:, None]
+        if USE_IEEE_DOT:
+            h_dot = h_n
+        else:
+            h_dot = h_n.to(h_ptr.dtype.element_ty)
         temp = tl.load(temp_ptr).to(tl.float32)
         tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=-100).to(tl.int32)
         valid_t = mask_m & (tgt >= 0) & (tgt < 256)
@@ -1089,15 +1095,19 @@ if HAS_TRITON:
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         tgt_logit = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-        # V = 256 processed in 8 runtime tiles of 32 (keeps ptxas basic-block size & regs compact on T4 SM75)
+        # V = 256 processed in 8 runtime tiles of 32 (Tensor Core MMA on FP16/BF16, exact FP32 IEEE on FP32)
         for v_idx in range(0, 8):
             offs_v = v_idx * 32 + tl.arange(0, 32)
             w_tile = tl.load(
                 wn_ptr + offs_v[:, None].to(tl.int64) * stride_wn_row + offs_d[None, :],
                 mask=mask_d[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            logits = _tl_dot_safe(h_n, tl.trans(w_tile), True).to(tl.float32) * temp
+            )
+            if USE_IEEE_DOT:
+                w_dot = w_tile.to(tl.float32)
+            else:
+                w_dot = w_tile.to(h_ptr.dtype.element_ty)
+            logits = _tl_dot_safe(h_dot, tl.trans(w_dot), USE_IEEE_DOT).to(tl.float32) * temp
             m_tile = tl.max(logits, axis=1)
             m_new = tl.maximum(m_i, m_tile)
             l_i = l_i * tl.exp(m_i - m_new) + tl.sum(tl.exp(logits - m_new[:, None]), axis=1)
@@ -1129,6 +1139,7 @@ if HAS_TRITON:
         D: tl.constexpr,
         BLOCK_D: tl.constexpr,
         BLOCK_M: tl.constexpr,
+        USE_IEEE_DOT: tl.constexpr,
     ):
         """Atomic-free Cosine-CE backward Pass 1: exact `dH` and block-local `dTemp`."""
         pid_m = tl.program_id(0)
@@ -1144,6 +1155,10 @@ if HAS_TRITON:
         ).to(tl.float32)
         inv_h = 1.0 / tl.sqrt(tl.sum(h * h, axis=1) + h_eps)
         h_n = h * inv_h[:, None]
+        if USE_IEEE_DOT:
+            h_dot = h_n
+        else:
+            h_dot = h_n.to(h_ptr.dtype.element_ty)
         temp = tl.load(temp_ptr).to(tl.float32)
         tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=-100).to(tl.int32)
         valid_t = mask_m & (tgt >= 0) & (tgt < 256)
@@ -1160,13 +1175,24 @@ if HAS_TRITON:
                 wn_ptr + offs_v[:, None].to(tl.int64) * stride_wn_row + offs_d[None, :],
                 mask=mask_d[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            raw_cos = _tl_dot_safe(h_n, tl.trans(w_tile), True).to(tl.float32)
+            )
+            if USE_IEEE_DOT:
+                w_dot = w_tile.to(tl.float32)
+            else:
+                w_dot = w_tile.to(h_ptr.dtype.element_ty)
+            raw_cos = _tl_dot_safe(h_dot, tl.trans(w_dot), USE_IEEE_DOT).to(tl.float32)
             probs = tl.exp(raw_cos * temp - lse[:, None])
             is_tgt = (offs_v[None, :] == tgt[:, None]).to(tl.float32)
             d_logits = gce[:, None] * (probs - is_tgt)
             dtemp_acc = dtemp_acc + tl.sum(d_logits * raw_cos, axis=1)
-            dhn_acc = dhn_acc + _tl_dot_safe(d_logits * temp, w_tile, True).to(tl.float32)
+            dl_t = d_logits * temp
+            if USE_IEEE_DOT:
+                dhn_acc = dhn_acc + _tl_dot_safe(dl_t, w_dot, True).to(tl.float32)
+            else:
+                # Per-row FP32 peak rescaling prevents FP16 subnormal underflow when gce ~ 1/N
+                dl_scale = tl.maximum(tl.max(tl.abs(dl_t), axis=1), 1.0e-12)
+                dl_q = (dl_t / dl_scale[:, None]).to(h_ptr.dtype.element_ty)
+                dhn_acc = dhn_acc + _tl_dot_safe(dl_q, w_dot, False).to(tl.float32) * dl_scale[:, None]
 
         # Exact Jacobian of h_n = h / sqrt(sum(h^2) + h_eps): inv_h * (dhn - h_n * <dhn, h_n>)
         dot_hn = tl.sum(dhn_acc * h_n, axis=1)
@@ -1204,6 +1230,7 @@ if HAS_TRITON:
         BLOCK_D: tl.constexpr,
         BLOCK_V: tl.constexpr,
         BLOCK_M: tl.constexpr,
+        USE_IEEE_DOT: tl.constexpr,
     ):
         """Atomic-free Cosine-CE backward Pass 2 (split-K over N): exact `dW_n` splits `[S, 256, D]`."""
         pid_s = tl.program_id(0)
@@ -1217,7 +1244,11 @@ if HAS_TRITON:
             wn_ptr + offs_v[:, None].to(tl.int64) * stride_wn_row + offs_d[None, :],
             mask=mask_d[None, :],
             other=0.0,
-        ).to(tl.float32)
+        )
+        if USE_IEEE_DOT:
+            w_dot = w_tile.to(tl.float32)
+        else:
+            w_dot = w_tile.to(h_ptr.dtype.element_ty)
         temp = tl.load(temp_ptr).to(tl.float32)
 
         row_start = pid_s * rows_per_split
@@ -1235,6 +1266,10 @@ if HAS_TRITON:
             ).to(tl.float32)
             inv_h = 1.0 / tl.sqrt(tl.sum(h * h, axis=1) + h_eps)
             h_n = h * inv_h[:, None]
+            if USE_IEEE_DOT:
+                h_dot = h_n
+            else:
+                h_dot = h_n.to(h_ptr.dtype.element_ty)
 
             tgt = tl.load(tgt_ptr + offs_m.to(tl.int64), mask=mask_m, other=-100).to(tl.int32)
             valid_t = mask_m & (tgt >= 0) & (tgt < 256)
@@ -1242,11 +1277,17 @@ if HAS_TRITON:
             gce_raw = tl.load(gce_ptr + offs_m.to(tl.int64), mask=mask_m, other=0.0).to(tl.float32)
             gce = tl.where(valid_t, gce_raw, 0.0)
 
-            raw_cos = _tl_dot_safe(h_n, tl.trans(w_tile), True).to(tl.float32)
+            raw_cos = _tl_dot_safe(h_dot, tl.trans(w_dot), USE_IEEE_DOT).to(tl.float32)
             probs = tl.exp(raw_cos * temp - lse[:, None])
             is_tgt = (offs_v[None, :] == tgt[:, None]).to(tl.float32)
             d_logits = tl.where(valid_t[:, None], gce[:, None] * (probs - is_tgt) * temp, 0.0)
-            dw_acc = dw_acc + _tl_dot_safe(tl.trans(d_logits), h_n, True).to(tl.float32)
+            if USE_IEEE_DOT:
+                dw_acc = dw_acc + _tl_dot_safe(tl.trans(d_logits), h_dot, True).to(tl.float32)
+            else:
+                # Per-vocab-class FP32 peak rescaling prevents FP16 subnormal underflow when gce ~ 1/N
+                dl_scale = tl.maximum(tl.max(tl.abs(d_logits), axis=0), 1.0e-12)
+                dl_q = (d_logits / dl_scale[None, :]).to(h_ptr.dtype.element_ty)
+                dw_acc = dw_acc + _tl_dot_safe(tl.trans(dl_q), h_dot, False).to(tl.float32) * dl_scale[:, None]
 
         tl.store(
             dw_split_ptr + pid_s.to(tl.int64) * stride_dws_s + offs_v[:, None].to(tl.int64) * stride_dws_v + offs_d[None, :],
@@ -2127,6 +2168,7 @@ def _fused_cosine_ce_fwd_op(
     h_c = h_2d if h_2d.stride(1) == 1 else h_2d.contiguous()
     tgt_c = targets_1d.contiguous()
     block_d = _next_pow2_min(D, 16)
+    use_ieee = _use_ieee_dot_for_tensor(h_c)
 
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_M"]),)
     _cosine_ce_fwd_kernel[grid](
@@ -2142,6 +2184,7 @@ def _fused_cosine_ce_fwd_op(
         float(h_eps),
         D=D,
         BLOCK_D=block_d,
+        USE_IEEE_DOT=use_ieee,
     )
     return ce_out, lse_out
 
@@ -2186,6 +2229,7 @@ def _fused_cosine_ce_bwd_op(
     lse_c = lse_1d.contiguous()
     gce_c = grad_ce.float().contiguous()
     block_d = _next_pow2_min(D, 16)
+    use_ieee = _use_ieee_dot_for_tensor(h_c)
 
     max_m_blks = (N + 15) // 16
     dtemp_part = torch.zeros((max_m_blks,), device=h_2d.device, dtype=torch.float32)
@@ -2206,13 +2250,14 @@ def _fused_cosine_ce_bwd_op(
         float(h_eps),
         D=D,
         BLOCK_D=block_d,
+        USE_IEEE_DOT=use_ieee,
     )
     dtemp = dtemp_part.sum().to(vocab_temp.dtype)
 
-    n_splits = min(32, max(1, (N + 127) // 128))
+    n_splits = min(64, max(1, (N + 127) // 128))
     rows_per_split = (N + n_splits - 1) // n_splits
     dw_splits = torch.empty((n_splits, 256, D), device=h_2d.device, dtype=torch.float32)
-    _cosine_ce_bwd_dw_kernel[(n_splits, 16)](
+    _cosine_ce_bwd_dw_kernel[(n_splits, 8)](
         h_c,
         w_n,
         temp_c,
@@ -2229,8 +2274,9 @@ def _fused_cosine_ce_bwd_op(
         float(h_eps),
         D=D,
         BLOCK_D=block_d,
-        BLOCK_V=16,
+        BLOCK_V=32,
         BLOCK_M=32,
+        USE_IEEE_DOT=use_ieee,
     )
     dw_n = dw_splits.sum(dim=0)  # [256, D] fp32
     # Exact row L2-norm Jacobian: inv_w * (dw_n - w_n * <dw_n, w_n>)

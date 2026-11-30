@@ -36,6 +36,7 @@ from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.rope import apply_holographic_rope, gather_and_apply_holographic_rope
 from dcpa.ops.scan import HAS_TRITON, parallel_diag_scan, parallel_stack_scan
 from dcpa.ops.static_grid import gather_seg_to_byte, segmented_scan_4step_affine
+from dcpa.ops.triton_train_ops import fused_cosine_linear_ce
 from dcpa.stream_carry import RowLayout, from_rows, pad_entries, to_rows
 
 
@@ -945,6 +946,7 @@ class PMDFlat(nn.Module):
         bridge: ScatterBridgeOut,
         f_out_seg: torch.Tensor,
         delta_syn_seg: Optional[torch.Tensor] = None,
+        return_logits: bool = True,
     ) -> PMDFlatOutput:
         """Parallel static-grid teacher-forced byte decoding over `[P, T]`.
 
@@ -1025,7 +1027,10 @@ class PMDFlat(nn.Module):
         m_seq = parallel_diag_scan(alpha_mot, b_mot, h0=self.m0, reset_mask=eff_doc_start)  # [P, T, d_s]
 
         with fp32_island(device):
-            byte_logits = self._compute_byte_logits(m_seq)  # [P, T, 256] fp32
+            if return_logits:
+                byte_logits = self._compute_byte_logits(m_seq)  # [P, T, 256] fp32
+            else:
+                byte_logits = m_seq.new_empty((0, 0, self.cfg.vocab_size), dtype=torch.float32)
 
             # 4. Dual motor charge depletion gate via 4-step parallel intra-segment scan
             e_in_seg = torch.cat([f_out_seg, delta_syn_s, l_reg_seg], dim=-1).float()
@@ -1051,11 +1056,21 @@ class PMDFlat(nn.Module):
             # 5. Overflow-masked weighted byte cross-entropy & segment-halt BCE losses
             valid_non_overflow = byte_valid & (~bridge.byte_overflow)
             eff_weight = batch.loss_weight.float() * valid_non_overflow.float()
-            per_byte_ce = F.cross_entropy(
-                byte_logits.reshape(-1, self.cfg.vocab_size),
-                target_bytes.reshape(-1).to(torch.long),
-                reduction="none",
-            ).view(P, T)
+            if return_logits:
+                per_byte_ce = F.cross_entropy(
+                    byte_logits.reshape(-1, self.cfg.vocab_size),
+                    target_bytes.reshape(-1).to(torch.long),
+                    reduction="none",
+                ).view(P, T)
+            else:
+                per_byte_ce = fused_cosine_linear_ce(
+                    m_seq,
+                    self.w_out.weight,
+                    self.vocab_temp,
+                    target_bytes,
+                    h_eps=1e-2,
+                    w_eps=1e-6,
+                )
             ce_loss = (per_byte_ce * eff_weight).sum() / eff_weight.sum().clamp_min(1.0)
 
             per_byte_halt = F.binary_cross_entropy_with_logits(

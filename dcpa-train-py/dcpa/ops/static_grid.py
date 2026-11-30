@@ -23,6 +23,7 @@ from typing import Optional
 import torch
 
 from dcpa.ops.fp32 import fp32_island
+from dcpa.ops.triton_train_ops import fused_static_lif_discrete
 
 
 @dataclass(frozen=True)
@@ -421,64 +422,77 @@ def static_lif_scan(
         with torch.no_grad():
             drive_det = drive.detach()
             theta_f = theta.detach().float()
-            can_spike = compute_utf8_can_spike(raw_bytes, eff_doc_start)
-
-            # Step 1: Local O(max_seg_len) window finding exact first firing offset from every start `s`
-            pad_w = L - 1
-            if pad_w > 0:
-                drive_pad = torch.cat([drive_det, torch.zeros((P, pad_w), device=device, dtype=torch.float32)], dim=1)
-                can_pad = torch.cat([can_spike, torch.ones((P, pad_w), device=device, dtype=torch.bool)], dim=1)
-                de_pad = torch.cat([eff_doc_end, torch.ones((P, pad_w), device=device, dtype=torch.bool)], dim=1)
+            lif_fast = fused_static_lif_discrete(
+                drive_det,
+                raw_bytes,
+                byte_valid,
+                eff_doc_start,
+                eff_doc_end,
+                theta_f,
+                float(lif_lambda),
+                L,
+            )
+            if lif_fast is not None:
+                seg_starts, spikes = lif_fast
             else:
-                drive_pad = drive_det
-                can_pad = can_spike
-                de_pad = eff_doc_end
+                can_spike = compute_utf8_can_spike(raw_bytes, eff_doc_start)
 
-            v = torch.zeros((P, T), device=device, dtype=torch.float32)
-            found = torch.zeros((P, T), device=device, dtype=torch.bool)
-            end_offset = torch.zeros((P, T), device=device, dtype=torch.int64)
-
-            for k in range(L):
-                d_k = drive_pad[:, k : k + T]
-                v = d_k if k == 0 else (lif_lambda * v + d_k)
-                if k == L - 1:
-                    fire_k = torch.ones((P, T), device=device, dtype=torch.bool)
+                # Step 1: Local O(max_seg_len) window finding exact first firing offset from every start `s`
+                pad_w = L - 1
+                if pad_w > 0:
+                    drive_pad = torch.cat([drive_det, torch.zeros((P, pad_w), device=device, dtype=torch.float32)], dim=1)
+                    can_pad = torch.cat([can_spike, torch.ones((P, pad_w), device=device, dtype=torch.bool)], dim=1)
+                    de_pad = torch.cat([eff_doc_end, torch.ones((P, pad_w), device=device, dtype=torch.bool)], dim=1)
                 else:
-                    cs_k = can_pad[:, k : k + T]
-                    de_k = de_pad[:, k : k + T]
-                    fire_k = de_k | (cs_k & (v >= theta_f))
-                hit_now = (~found) & fire_k
-                end_offset = torch.where(hit_now, torch.full_like(end_offset, k), end_offset)
-                found = found | fire_k
+                    drive_pad = drive_det
+                    can_pad = can_spike
+                    de_pad = eff_doc_end
 
-            pos_idx = torch.arange(T, device=device, dtype=torch.int64).unsqueeze(0)
-            end_pos = (pos_idx + end_offset).clamp_max(T - 1)  # [P, T]
-            end_is_doc_end = eff_doc_end.gather(1, end_pos)
+                v = torch.zeros((P, T), device=device, dtype=torch.float32)
+                found = torch.zeros((P, T), device=device, dtype=torch.bool)
+                end_offset = torch.zeros((P, T), device=device, dtype=torch.int64)
 
-            # Sentinel sink at index T disconnects independent documents cleanly
-            sentinel = torch.full((P, T), T, device=device, dtype=torch.int64)
-            next_start = torch.where((~byte_valid) | end_is_doc_end, sentinel, (end_pos + 1).clamp_max(T))
-            g = torch.cat([next_start, torch.full((P, 1), T, device=device, dtype=torch.int64)], dim=1)  # [P, T+1]
+                for k in range(L):
+                    d_k = drive_pad[:, k : k + T]
+                    v = d_k if k == 0 else (lif_lambda * v + d_k)
+                    if k == L - 1:
+                        fire_k = torch.ones((P, T), device=device, dtype=torch.bool)
+                    else:
+                        cs_k = can_pad[:, k : k + T]
+                        de_k = de_pad[:, k : k + T]
+                        fire_k = de_k | (cs_k & (v >= theta_f))
+                    hit_now = (~found) & fire_k
+                    end_offset = torch.where(hit_now, torch.full_like(end_offset, k), end_offset)
+                    found = found | fire_k
 
-            # Step 2: O(log T) Pointer-Doubling marks exact reachable segment starts from every doc_start
-            active = torch.cat(
-                [eff_doc_start.to(torch.int32), torch.zeros((P, 1), device=device, dtype=torch.int32)],
-                dim=1,
-            )  # [P, T+1]
-            n_double = (T - 1).bit_length()
-            for _ in range(n_double):
-                active = active.scatter_add(1, g, active).clamp_max(1)
-                g = g.gather(1, g)
+                pos_idx = torch.arange(T, device=device, dtype=torch.int64).unsqueeze(0)
+                end_pos = (pos_idx + end_offset).clamp_max(T - 1)  # [P, T]
+                end_is_doc_end = eff_doc_end.gather(1, end_pos)
 
-            seg_starts = (active[:, :T] > 0) & byte_valid
-            if T > 1:
-                next_is_start = torch.cat(
-                    [seg_starts[:, 1:], torch.zeros((P, 1), device=device, dtype=torch.bool)],
+                # Sentinel sink at index T disconnects independent documents cleanly
+                sentinel = torch.full((P, T), T, device=device, dtype=torch.int64)
+                next_start = torch.where((~byte_valid) | end_is_doc_end, sentinel, (end_pos + 1).clamp_max(T))
+                g = torch.cat([next_start, torch.full((P, 1), T, device=device, dtype=torch.int64)], dim=1)  # [P, T+1]
+
+                # Step 2: O(log T) Pointer-Doubling marks exact reachable segment starts from every doc_start
+                active = torch.cat(
+                    [eff_doc_start.to(torch.int32), torch.zeros((P, 1), device=device, dtype=torch.int32)],
                     dim=1,
-                )
-            else:
-                next_is_start = torch.zeros((P, 1), device=device, dtype=torch.bool)
-            spikes = (eff_doc_end | next_is_start) & byte_valid
+                )  # [P, T+1]
+                n_double = (T - 1).bit_length()
+                for _ in range(n_double):
+                    active = active.scatter_add(1, g, active).clamp_max(1)
+                    g = g.gather(1, g)
+
+                seg_starts = (active[:, :T] > 0) & byte_valid
+                if T > 1:
+                    next_is_start = torch.cat(
+                        [seg_starts[:, 1:], torch.zeros((P, 1), device=device, dtype=torch.bool)],
+                        dim=1,
+                    )
+                else:
+                    next_is_start = torch.zeros((P, 1), device=device, dtype=torch.bool)
+                spikes = (eff_doc_end | next_is_start) & byte_valid
 
         # Step 3: Differentiable v_tilde via 4-step segmented affine scan (exact since seg_len <= L)
         decay_a = torch.where(

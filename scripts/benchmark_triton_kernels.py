@@ -47,7 +47,7 @@ from dcpa.ops.rope import (
     apply_holographic_rope,
     gather_and_apply_holographic_rope,
 )
-from dcpa.ops.static_grid import gather_seg_to_byte
+from dcpa.ops.static_grid import gather_seg_to_byte, static_lif_scan
 from dcpa.ops.triton_fused import (
     HAS_TRITON,
     fused_add_rmsnorm,
@@ -64,6 +64,14 @@ from dcpa.ops.triton_fused import (
     fused_swiglu_inplace_left,
     fused_window_graph_attn,
     triton_fused_override,
+)
+from dcpa.ops.triton_train_ops import (
+    flash_copy_ring_attn_autograd,
+    flash_window_graph_attn_autograd,
+    fused_cosine_linear_ce,
+    fused_masked_swiglu_autograd,
+    fused_moe_unpermute_residual_autograd,
+    fused_rmsnorm_autograd,
 )
 
 
@@ -162,9 +170,11 @@ def benchmark_cuda_fn(
     warmup: int = 15,
     iters: int = 50,
     device: torch.device,
+    inference_mode: bool = True,
 ) -> tuple[float, float]:
     """Return `(median_ms, peak_vram_mib)` using `torch.cuda.Event` and `max_memory_allocated`."""
-    with torch.inference_mode():
+    ctx = torch.inference_mode() if inference_mode else torch.enable_grad()
+    with ctx:
         for _ in range(warmup):
             _ = fn()
         torch.cuda.synchronize(device)
@@ -220,7 +230,7 @@ def _make_synthetic_batch(cfg: DCPAFlatConfig, device: torch.device, seed: int =
 
 
 def run_correctness_suite(device: torch.device, dtypes: list[torch.dtype]) -> list[dict[str, Any]]:
-    print("\n[1/3] Numerical Equivalence Assertions (Kernels 1-5 + Stage 4 Hippocampus + E2E)")
+    print("\n[1/4] Inference Numerical Equivalence Assertions (Kernels 1-5 + Stage 4 Hippocampus + E2E)")
     print(f"  {'Test Name':<44} {'Dtype':<8} {'MaxAbs':>10} {'MaxRel':>10} {'Status':>8}")
     print("  " + "-" * 84)
     results: list[dict[str, Any]] = []
@@ -544,6 +554,246 @@ def run_correctness_suite(device: torch.device, dtypes: list[torch.dtype]) -> li
     return results
 
 
+def run_training_grad_parity_suite(device: torch.device, dtypes: list[torch.dtype]) -> list[dict[str, Any]]:
+    """Verify exact forward + analytical backward gradients for Stage 1-3 training custom_ops."""
+    print("\n[2/4] Training Forward + Backward Gradient Parity Suite (Ops 1-5)")
+    print(f"  {'Test Name':<46} {'Dtype':<8} {'MaxAbs':>10} {'MaxRel':>10} {'Status':>8}")
+    print("  " + "-" * 86)
+    results: list[dict[str, Any]] = []
+
+    def _check(name: str, dtype: torch.dtype, ref: torch.Tensor, test: torch.Tensor, relax: bool = False) -> None:
+        atol, rtol = _tols_for_dtype(dtype, relax_attn=relax)
+        if dtype != torch.float32:
+            atol = max(atol, 3e-2 if dtype == torch.bfloat16 else 8e-3)
+            rtol = max(rtol, 3e-2 if dtype == torch.bfloat16 else 8e-3)
+        max_abs, max_rel = _error_metrics(ref, test)
+        ok = bool(torch.allclose(ref.float(), test.float(), atol=atol, rtol=rtol))
+        status = "PASS" if ok else "FAIL"
+        print(f"  {name:<46} {str(dtype).replace('torch.', ''):<8} {max_abs:>10.2e} {max_rel:>10.2e} {status:>8}")
+        results.append({"name": name, "dtype": str(dtype), "max_abs": max_abs, "max_rel": max_rel, "pass": ok})
+        if not ok:
+            raise AssertionError(f"Training grad check FAILED for {name} ({dtype}): max_abs={max_abs}, max_rel={max_rel}")
+
+    torch.manual_seed(5678)
+    for dt in dtypes:
+        # --- Op 1A & 1B: Flash Window (L1) & Unified Window+Graph+Sink (L4/L6, K=10 non-pow2) ---
+        P, S, W, H, Dh, K = 2, 128, 32, 8, 64, 10
+        scale = 1.0 / math.sqrt(float(Dh))
+        doc = torch.zeros((P, S), device=device, dtype=torch.int32)
+        doc[:, 50:115] = 1
+        doc[:, 115:] = -1
+        val = doc >= 0
+
+        q0 = torch.randn((P, S, H, Dh), device=device, dtype=dt) * 0.5
+        k0 = torch.randn((P, S, H, Dh), device=device, dtype=dt) * 0.5
+        v0 = torch.randn((P, S, H, Dh), device=device, dtype=dt) * 0.5
+        sg0 = torch.randn((P, S, H, K), device=device, dtype=torch.float32) * 0.4
+        vg0 = torch.randn((P, S, K, H, Dh), device=device, dtype=dt).transpose(-3, -2) * 0.5
+        sink0 = torch.randn((H,), device=device, dtype=torch.float32) * 0.2
+        g_out = torch.randn((P, S, H, Dh), device=device, dtype=dt) * 0.5
+
+        def _ref_l4_bwd(q_i, k_i, v_i, sg_i, vg_i, sk_i):
+            Nc = S // W
+            q_t = q_i.view(P, Nc, W, H, Dh).permute(0, 1, 3, 2, 4)
+            k_t = k_i.view(P, Nc, W, H, Dh).permute(0, 1, 3, 2, 4)
+            v_t = v_i.view(P, Nc, W, H, Dh).permute(0, 1, 3, 2, 4)
+            doc_t = doc.view(P, Nc, W)
+            val_t = val.view(P, Nc, W)
+            z = torch.zeros((P, 1, H, W, Dh), device=device, dtype=dt)
+            k_2w = torch.cat([torch.cat([z, k_t[:, :-1]], dim=1), k_t], dim=3)
+            v_2w = torch.cat([torch.cat([z, v_t[:, :-1]], dim=1), v_t], dim=3)
+            nd = torch.full((P, 1, W), -1, device=device, dtype=torch.int32)
+            doc_2w = torch.cat([torch.cat([nd, doc_t[:, :-1]], dim=1), doc_t], dim=2)
+            diff = (torch.arange(W, device=device) + W)[:, None] - torch.arange(2 * W, device=device)[None, :]
+            in_sp = (diff >= 1) & (diff <= W)
+            mask = (
+                (doc_t.unsqueeze(-1) == doc_2w.unsqueeze(-2))
+                & (doc_t.unsqueeze(-1) >= 0)
+                & val_t.unsqueeze(-1)
+                & in_sp.view(1, 1, W, 2 * W)
+            ).unsqueeze(2)
+            sw = torch.matmul(q_t, k_2w.transpose(-2, -1)).float() * scale
+            sw = torch.where(mask, sw, torch.full_like(sw, -1.0e9))
+            sg_t = sg_i.view(P, Nc, W, H, K).permute(0, 1, 3, 2, 4)
+            sk = sk_i.view(1, 1, H, 1, 1).expand(P, Nc, H, W, 1)
+            att = F.softmax(torch.cat([sw, sg_t, sk], dim=-1), dim=-1)
+            att_w = att[..., : 2 * W].to(dt)
+            att_g = att[..., 2 * W : 2 * W + K].to(dt)
+            gv_t = vg_i.reshape(P, Nc, W, H, K, Dh).permute(0, 1, 3, 2, 4, 5)
+            ctx = (torch.matmul(att_w, v_2w) + torch.matmul(att_g.unsqueeze(-2), gv_t).squeeze(-2))
+            return ctx.permute(0, 1, 3, 2, 4).reshape(P, S, H, Dh)
+
+        q_r, k_r, v_r = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True), v0.clone().requires_grad_(True)
+        sg_r, vg_r, sk_r = sg0.clone().requires_grad_(True), vg0.clone().detach().requires_grad_(True), sink0.clone().requires_grad_(True)
+        o_r = _ref_l4_bwd(q_r, k_r, v_r, sg_r, vg_r, sk_r)
+        o_r.backward(g_out)
+
+        q_t, k_t, v_t = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True), v0.clone().requires_grad_(True)
+        sg_t, vg_t, sk_t = sg0.clone().requires_grad_(True), vg0.clone().detach().requires_grad_(True), sink0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            o_t = flash_window_graph_attn_autograd(
+                q_t, k_t, v_t, doc, val, window_size=W, scale=scale, strict_past=True,
+                scores_g=sg_t, v_g=vg_t, b_sink=sk_t,
+            )
+        assert o_t is not None
+        o_t.backward(g_out)
+        _check("Train.Op1.L4_Unified.fwd", dt, o_r, o_t, relax=True)
+        _check("Train.Op1.L4_Unified.dQ", dt, q_r.grad, q_t.grad, relax=True)
+        _check("Train.Op1.L4_Unified.dK", dt, k_r.grad, k_t.grad, relax=True)
+        _check("Train.Op1.L4_Unified.dV", dt, v_r.grad, v_t.grad, relax=True)
+        _check("Train.Op1.L4_Unified.dScores_g", dt, sg_r.grad, sg_t.grad, relax=True)
+        _check("Train.Op1.L4_Unified.dV_g", dt, vg_r.grad, vg_t.grad, relax=True)
+        _check("Train.Op1.L4_Unified.dSink", dt, sk_r.grad, sk_t.grad, relax=True)
+
+        # --- Op 2: Flash CopyRing (non-pow2 d_k=24, d_s=192, H=8) ---
+        d_k_c, d_s_c = 24, 192
+        scale_c = 1.0 / math.sqrt(float(d_k_c))
+        qc0 = torch.randn((P, S, H, d_k_c), device=device, dtype=dt) * 0.5
+        kc0 = torch.randn((P, S, H, d_k_c), device=device, dtype=dt) * 0.5
+        fs0 = torch.randn((P, S, d_s_c), device=device, dtype=dt) * 0.5
+        skc0 = torch.randn((H,), device=device, dtype=torch.float32) * 0.2
+        gc_out = torch.randn((P, S, d_s_c), device=device, dtype=dt) * 0.5
+
+        def _ref_cr_bwd(q_i, k_i, v_i, sk_i):
+            Nc = S // W
+            B_b = P * Nc
+            q_b = q_i.view(P, Nc, W, H, d_k_c).reshape(B_b, W, H, d_k_c).permute(0, 2, 1, 3)
+            k_ch = k_i.view(P, Nc, W, H, d_k_c)
+            v_ch = v_i.view(P, Nc, W, d_s_c)
+            d_ch = doc.view(P, Nc, W)
+            kz = torch.zeros((P, 1, W, H, d_k_c), device=device, dtype=dt)
+            vz = torch.zeros((P, 1, W, d_s_c), device=device, dtype=dt)
+            dz = torch.full((P, 1, W), -1, device=device, dtype=torch.int32)
+            k_2w = torch.cat([torch.cat([kz, k_ch[:, :-1]], dim=1), k_ch], dim=2).reshape(B_b, 2 * W, H, d_k_c).permute(0, 2, 1, 3)
+            v_2w = torch.cat([torch.cat([vz, v_ch[:, :-1]], dim=1), v_ch], dim=2).reshape(B_b, 2 * W, d_s_c)
+            dq_b = d_ch.reshape(B_b, W)
+            d_2w = torch.cat([torch.cat([dz, d_ch[:, :-1]], dim=1), d_ch], dim=2).reshape(B_b, 2 * W)
+            diff = (torch.arange(W, device=device) + W)[:, None] - torch.arange(2 * W, device=device)[None, :]
+            band = ((diff >= 1) & (diff <= W)).view(1, 1, W, 2 * W)
+            vw = ((dq_b.unsqueeze(2) == d_2w.unsqueeze(1)) & (dq_b.unsqueeze(2) >= 0)).unsqueeze(1) & band
+            sw = torch.matmul(q_b, k_2w.transpose(-2, -1)).float() * scale_c
+            sw = torch.where(vw, sw, torch.full_like(sw, float("-inf")))
+            sc = sk_i.view(1, H, 1, 1).expand(B_b, H, W, 1)
+            aw = F.softmax(torch.cat([sw, sc], dim=-1), dim=-1)[..., : 2 * W].mean(dim=1)
+            return torch.matmul(aw.to(dt), v_2w).view(P, S, d_s_c)
+
+        qcr, kcr, fsr, skr = qc0.clone().requires_grad_(True), kc0.clone().requires_grad_(True), fs0.clone().requires_grad_(True), skc0.clone().requires_grad_(True)
+        ocr = _ref_cr_bwd(qcr, kcr, fsr, skr)
+        ocr.backward(gc_out)
+
+        qct, kct, fst, skt = qc0.clone().requires_grad_(True), kc0.clone().requires_grad_(True), fs0.clone().requires_grad_(True), skc0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            oct_ = flash_copy_ring_attn_autograd(qct, kct, fst, doc, skt, window_size=W, scale=scale_c)
+        assert oct_ is not None
+        oct_.backward(gc_out)
+        _check("Train.Op2.CopyRing.fwd", dt, ocr, oct_, relax=True)
+        _check("Train.Op2.CopyRing.dQ", dt, qcr.grad, qct.grad, relax=True)
+        _check("Train.Op2.CopyRing.dK", dt, kcr.grad, kct.grad, relax=True)
+        _check("Train.Op2.CopyRing.dV(f_stem)", dt, fsr.grad, fst.grad, relax=True)
+        _check("Train.Op2.CopyRing.dSink", dt, skr.grad, skt.grad, relax=True)
+
+        # --- Op 3: Fused Cosine-Linear-CE (V=256, D=192, h_eps=1e-2, w_eps=1e-6) ---
+        N_ce, D_ce = 4097, 192  # non-pow2 N and D!
+        h_ce0 = torch.randn((N_ce, D_ce), device=device, dtype=dt) * 0.6
+        w_ce0 = torch.randn((256, D_ce), device=device, dtype=torch.float32) * 0.2
+        tmp_ce0 = torch.tensor(8.0, device=device, dtype=torch.float32)
+        tgt_ce = torch.randint(0, 256, (N_ce,), device=device, dtype=torch.uint8)
+        g_ce = torch.rand((N_ce,), device=device, dtype=torch.float32) * 0.1
+
+        h_r, w_r, t_r = h_ce0.clone().requires_grad_(True), w_ce0.clone().requires_grad_(True), tmp_ce0.clone().requires_grad_(True)
+        with triton_fused_override(False):
+            ce_r = fused_cosine_linear_ce(h_r, w_r, t_r, tgt_ce, h_eps=1e-2, w_eps=1e-6)
+        ce_r.backward(g_ce)
+
+        h_t, w_t, t_t = h_ce0.clone().requires_grad_(True), w_ce0.clone().requires_grad_(True), tmp_ce0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            ce_t = fused_cosine_linear_ce(h_t, w_t, t_t, tgt_ce, h_eps=1e-2, w_eps=1e-6)
+        ce_t.backward(g_ce)
+        _check("Train.Op3.CosineCE(4097x192).ce", dt, ce_r, ce_t, relax=True)
+        _check("Train.Op3.CosineCE(4097x192).dH", dt, h_r.grad, h_t.grad, relax=True)
+        _check("Train.Op3.CosineCE(4097x192).dW", dt, w_r.grad, w_t.grad, relax=True)
+        _check("Train.Op3.CosineCE(4097x192).dTemp", dt, t_r.grad, t_t.grad, relax=True)
+
+        # --- Op 4A: Training RMSNorm (37x768) ---
+        xr0 = torch.randn((37, 768), device=device, dtype=dt)
+        wr0 = torch.randn((768,), device=device, dtype=torch.float32)
+        gyr = torch.randn((37, 768), device=device, dtype=dt)
+        x_rr, w_rr = xr0.clone().requires_grad_(True), wr0.clone().requires_grad_(True)
+        with triton_fused_override(False):
+            y_rr = fused_rmsnorm(x_rr, w_rr, 1e-6)
+        y_rr.backward(gyr)
+        x_rt, w_rt = xr0.clone().requires_grad_(True), wr0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            y_rt = fused_rmsnorm_autograd(x_rt, w_rt, 1e-6)
+        assert y_rt is not None
+        y_rt.backward(gyr)
+        _check("Train.Op4.RMSNorm(37x768).dX", dt, x_rr.grad, x_rt.grad)
+        _check("Train.Op4.RMSNorm(37x768).dW", dt, w_rr.grad, w_rt.grad, relax=True)
+
+        # --- Op 4B: Training Masked SwiGLU (NaN-safe tail) ---
+        gu0 = torch.randn((317, 768), device=device, dtype=dt)
+        act_m = (torch.arange(317, device=device) < 250).unsqueeze(-1)
+        gu0[250:] = float("nan")
+        g_sw = torch.randn((317, 384), device=device, dtype=dt)
+        gu_r = gu0.clone().requires_grad_(True)
+        with triton_fused_override(False):
+            sw_r = fused_masked_swiglu(gu_r, active_row=act_m)
+        sw_r.backward(g_sw)
+        gu_t = gu0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            sw_t = fused_masked_swiglu_autograd(gu_t, active_row=act_m)
+        assert sw_t is not None
+        sw_t.backward(g_sw)
+        assert torch.isfinite(gu_t.grad).all(), "Training masked SwiGLU backward must emit finite zero grads on NaN tails!"
+        _check("Train.Op4.MaskedSwiGLU(317x384).dGU", dt, gu_r.grad, gu_t.grad)
+
+        # --- Op 4C: Training Atomic-Free MoE Unpermute-Residual (k=2) ---
+        xm0 = torch.randn((317, 768), device=device, dtype=dt)
+        ysm0 = torch.randn((317, 768), device=device, dtype=dt)
+        yrm0 = torch.randn((317 * 2, 768), device=device, dtype=dt)
+        pm0 = torch.randperm(317 * 2, device=device, dtype=torch.int64)
+        gbm0 = torch.rand((317, 2), device=device, dtype=torch.float32)
+        smm0 = torch.rand((317,), device=device) > 0.15
+        g_mo = torch.randn((317, 768), device=device, dtype=dt)
+
+        xmr, ysmr, yrmr, gbmr = xm0.clone().requires_grad_(True), ysm0.clone().requires_grad_(True), yrm0.clone().requires_grad_(True), gbm0.clone().requires_grad_(True)
+        with triton_fused_override(False):
+            omr = fused_moe_unpermute_residual(xmr, ysmr, yrmr, pm0, gbmr, sample_mask=smm0)
+        omr.backward(g_mo)
+        xmt, ysmt, yrmt, gbmt = xm0.clone().requires_grad_(True), ysm0.clone().requires_grad_(True), yrm0.clone().requires_grad_(True), gbm0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            omt = fused_moe_unpermute_residual_autograd(xmt, ysmt, yrmt, pm0, gbmt, sample_mask=smm0)
+        assert omt is not None
+        omt.backward(g_mo)
+        _check("Train.Op4.MoEUnperm(k=2).dY_raw", dt, yrmr.grad, yrmt.grad)
+        _check("Train.Op4.MoEUnperm(k=2).dG_base", dt, gbmr.grad, gbmt.grad, relax=True)
+
+    # --- Op 5: Single-Pass `static_lif_scan` Discrete Kernel (UTF-8 multi-byte + doc reset + pad) ---
+    P_l, T_l = 16, 2048
+    info_l = torch.rand((P_l, T_l), device=device, dtype=torch.float32) * 3.0
+    dinfo_l = torch.rand((P_l, T_l), device=device, dtype=torch.float32) * 1.5
+    # Mix ASCII, 2-byte, 3-byte, 4-byte UTF-8 lead & continuation bytes
+    rb_l = torch.randint(0, 256, (P_l, T_l), device=device, dtype=torch.uint8)
+    doc_l = torch.zeros((P_l, T_l), device=device, dtype=torch.int32)
+    ds_l = torch.zeros((P_l, T_l), device=device, dtype=torch.bool)
+    de_l = torch.zeros((P_l, T_l), device=device, dtype=torch.bool)
+    doc_l[:, 900:1900] = 1
+    doc_l[:, 1900:] = -1
+    ds_l[:, 0] = True
+    ds_l[:, 900] = True
+    de_l[:, 899] = True
+    de_l[:, 1899] = True
+    th_l = torch.tensor(4.2, device=device, dtype=torch.float32)
+
+    with triton_fused_override(False):
+        v_ref, sp_ref = static_lif_scan(info_l, dinfo_l, rb_l, doc_l, ds_l, de_l, 0.85, 1.0, 0.5, th_l, max_seg_len=16)
+    with triton_fused_override(True):
+        v_tri, sp_tri = static_lif_scan(info_l, dinfo_l, rb_l, doc_l, ds_l, de_l, 0.85, 1.0, 0.5, th_l, max_seg_len=16)
+    assert torch.equal(sp_ref, sp_tri), f"static_lif_scan spike mismatch: {(sp_ref != sp_tri).sum().item()} diffs!"
+    _check("Train.Op5.static_lif_scan.v_tilde(bit-exact)", torch.float32, v_ref, v_tri)
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Single-Kernel & End-to-End Roofline Benchmarks
 # ---------------------------------------------------------------------------
@@ -555,7 +805,7 @@ def run_kernel_benchmarks(
     warmup: int,
     iters: int,
 ) -> list[dict[str, Any]]:
-    print(f"\n[2/3] Single-Kernel Latency, Effective HBM BW & Peak VRAM ({str(dtype).replace('torch.', '')})")
+    print(f"\n[3/4] Single-Kernel Latency, Effective HBM BW & Peak VRAM ({str(dtype).replace('torch.', '')})")
     print(
         f"  {'Benchmark':<34} {'PyT(ms)':>8} {'Tri(ms)':>8} {'SpdUp':>7} "
         f"{'PyT GB/s':>9} {'Tri GB/s':>9} {'ΔVRAM(MiB)':>11}"
@@ -564,11 +814,21 @@ def run_kernel_benchmarks(
     rows: list[dict[str, Any]] = []
     elem_b = 2 if dtype in (torch.float16, torch.bfloat16) else 4
 
-    def _bench(name: str, bytes_eff: float, fn_pyt: Callable[[], Any], fn_tri: Callable[[], Any]) -> None:
+    def _bench(
+        name: str,
+        bytes_eff: float,
+        fn_pyt: Callable[[], Any],
+        fn_tri: Callable[[], Any],
+        inference_mode: bool = True,
+    ) -> None:
         with triton_fused_override(False):
-            t_pyt, m_pyt = benchmark_cuda_fn(fn_pyt, warmup=warmup, iters=iters, device=device)
+            t_pyt, m_pyt = benchmark_cuda_fn(
+                fn_pyt, warmup=warmup, iters=iters, device=device, inference_mode=inference_mode
+            )
         with triton_fused_override(True):
-            t_tri, m_tri = benchmark_cuda_fn(fn_tri, warmup=warmup, iters=iters, device=device)
+            t_tri, m_tri = benchmark_cuda_fn(
+                fn_tri, warmup=warmup, iters=iters, device=device, inference_mode=inference_mode
+            )
         spd = t_pyt / max(t_tri, 1e-6)
         bw_pyt = (bytes_eff / (t_pyt * 1e-3)) / 1e9
         bw_tri = (bytes_eff / (t_tri * 1e-3)) / 1e9
@@ -714,6 +974,94 @@ def run_kernel_benchmarks(
         fn_tri=lambda: car5.forward_chunk(st5, x5, r5, v5),
     )
 
+    # --- Training Fwd+Bwd Single-Op Microbenchmarks ---
+    # Train Op 3: Fused Cosine-Linear-CE Fwd+Bwd (N=131,072, D=192, V=256 — eliminates 134 MiB FP32 logits!)
+    N_ce_b = P * T  # 131,072
+    h_ce = torch.randn((N_ce_b, d_s), device=device, dtype=dtype, requires_grad=True)
+    w_ce = torch.randn((256, d_s), device=device, dtype=torch.float32, requires_grad=True)
+    tmp_ce = torch.tensor(8.0, device=device, dtype=torch.float32, requires_grad=True)
+    tgt_ce = torch.randint(0, 256, (N_ce_b,), device=device, dtype=torch.uint8)
+
+    def _train_cosine_ce_step() -> None:
+        h_ce.grad = None
+        w_ce.grad = None
+        tmp_ce.grad = None
+        ce = fused_cosine_linear_ce(h_ce, w_ce, tmp_ce, tgt_ce, h_eps=1e-2, w_eps=1e-6)
+        ce.mean().backward()
+
+    _bench(
+        "T.CosineCE_FwdBwd(131Kx192)",
+        bytes_eff=3.0 * N_ce_b * d_s * elem_b + 4.0 * 256 * d_s * 4,
+        fn_pyt=_train_cosine_ce_step,
+        fn_tri=_train_cosine_ce_step,
+        inference_mode=False,
+    )
+
+    # Train Op 1: Flash Unified L4/L6 Fwd+Bwd (32 x 640 x 12 x 64, W=128, K=8)
+    q4_t = torch.randn((P, S, H, Dh), device=device, dtype=dtype, requires_grad=True)
+    k4_t = torch.randn((P, S, H, Dh), device=device, dtype=dtype, requires_grad=True)
+    v4_t = torch.randn((P, S, H, Dh), device=device, dtype=dtype, requires_grad=True)
+    sg4_t = torch.randn((P, S, H, 8), device=device, dtype=torch.float32, requires_grad=True)
+    vg4_t = torch.randn((P, S, 8, H, Dh), device=device, dtype=dtype).transpose(-3, -2).detach().requires_grad_(True)
+    sk4_t = torch.zeros((H,), device=device, dtype=torch.float32, requires_grad=True)
+    g4_out = torch.randn((P, S, H, Dh), device=device, dtype=dtype)
+
+    def _pyt_l4_train() -> None:
+        for t_p in (q4_t, k4_t, v4_t, sg4_t, vg4_t, sk4_t):
+            t_p.grad = None
+        Nc = S // W
+        qt = q4_t.view(P, Nc, W, H, Dh).permute(0, 1, 3, 2, 4)
+        kt = k4_t.view(P, Nc, W, H, Dh).permute(0, 1, 3, 2, 4)
+        vt = v4_t.view(P, Nc, W, H, Dh).permute(0, 1, 3, 2, 4)
+        z = torch.zeros((P, 1, H, W, Dh), device=device, dtype=dtype)
+        k2w = torch.cat([torch.cat([z, kt[:, :-1]], dim=1), kt], dim=3)
+        v2w = torch.cat([torch.cat([z, vt[:, :-1]], dim=1), vt], dim=3)
+        sw = torch.matmul(qt, k2w.transpose(-2, -1)).float() * scale4
+        sgt = sg4_t.view(P, Nc, W, H, 8).permute(0, 1, 3, 2, 4)
+        sk = sk4_t.view(1, 1, H, 1, 1).expand(P, Nc, H, W, 1)
+        att = F.softmax(torch.cat([sw, sgt, sk], dim=-1), dim=-1)
+        gvt = vg4_t.reshape(P, Nc, W, H, 8, Dh).permute(0, 1, 3, 2, 4, 5)
+        out = (
+            torch.matmul(att[..., : 2 * W].to(dtype), v2w)
+            + torch.matmul(att[..., 2 * W : 2 * W + 8].to(dtype).unsqueeze(-2), gvt).squeeze(-2)
+        ).permute(0, 1, 3, 2, 4).reshape(P, S, H, Dh)
+        out.backward(g4_out)
+
+    def _tri_l4_train() -> None:
+        for t_p in (q4_t, k4_t, v4_t, sg4_t, vg4_t, sk4_t):
+            t_p.grad = None
+        out = flash_window_graph_attn_autograd(
+            q4_t, k4_t, v4_t, doc4, val4, window_size=W, scale=scale4, strict_past=True,
+            scores_g=sg4_t, v_g=vg4_t, b_sink=sk4_t,
+        )
+        assert out is not None
+        out.backward(g4_out)
+
+    _bench(
+        "T.FlashL4_FwdBwd(32x640,W=128)",
+        bytes_eff=3.0 * (4.0 * P * S * H * Dh + P * S * H * 8 * Dh) * elem_b,
+        fn_pyt=_pyt_l4_train,
+        fn_tri=_tri_l4_train,
+        inference_mode=False,
+    )
+
+    # Train Op 5: Single-Pass Triton `static_lif_scan` (32 x 4096)
+    info_b = torch.rand((P, T), device=device, dtype=torch.float32) * 3.0
+    dinfo_b = torch.rand((P, T), device=device, dtype=torch.float32) * 1.5
+    rb_b = torch.randint(32, 126, (P, T), device=device, dtype=torch.uint8)
+    doc_b = torch.zeros((P, T), device=device, dtype=torch.int32)
+    ds_b = torch.zeros((P, T), device=device, dtype=torch.bool)
+    de_b = torch.zeros((P, T), device=device, dtype=torch.bool)
+    ds_b[:, 0] = True
+    de_b[:, -1] = True
+    th_b = torch.tensor(4.5, device=device, dtype=torch.float32)
+    _bench(
+        "T.StaticLIFScan(32x4096)",
+        bytes_eff=P * T * (4 + 4 + 1 + 4 + 1 + 1 + 4 + 1),
+        fn_pyt=lambda: static_lif_scan(info_b, dinfo_b, rb_b, doc_b, ds_b, de_b, 0.85, 1.0, 0.5, th_b, 16),
+        fn_tri=lambda: static_lif_scan(info_b, dinfo_b, rb_b, doc_b, ds_b, de_b, 0.85, 1.0, 0.5, th_b, 16),
+    )
+
     return rows
 
 
@@ -732,7 +1080,7 @@ def run_e2e_benchmarks(
         "650m": DCPAFlatConfig.flat_650m,
     }
     cfg = cfg_map[preset]()
-    print(f"\n[3/3] End-to-End DCPAModelFlat-{preset.upper()} Inference & Stage 4 Hippocampus ({str(dtype).replace('torch.', '')})")
+    print(f"\n[4/4] End-to-End DCPAModelFlat-{preset.upper()} Inference & Stage 1-3 Training ({str(dtype).replace('torch.', '')})")
     model = DCPAModelFlat(cfg).to(device).eval()
     batch = _make_synthetic_batch(cfg, device)
     use_amp = dtype != torch.float32
@@ -749,6 +1097,30 @@ def run_e2e_benchmarks(
     t_c_tri, m_c_tri = _run_stage("cortex", True)
     t_f_pyt, m_f_pyt = _run_stage("full", False)
     t_f_tri, m_f_tri = _run_stage("full", True)
+
+    # Stage 1 (Sensory) & Stage 2-3 (Cortex) Training Step (Fwd + Bwd): Baseline vs Triton custom_ops + return_logits=False
+    def _run_train_step(stage_name: str, triton_on: bool, ret_logits: bool) -> tuple[float, float]:
+        model.train()
+        model.set_stage_mode(stage_name)  # type: ignore[arg-type]
+
+        def _fn() -> None:
+            model.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=dtype, enabled=use_amp):
+                out = model(batch, stage=stage_name, return_logits=ret_logits)  # type: ignore[arg-type]
+            out.loss_total.backward()
+
+        with triton_fused_override(triton_on):
+            res = benchmark_cuda_fn(
+                _fn, warmup=max(2, warmup // 5), iters=max(5, iters // 8), device=device, inference_mode=False
+            )
+        model.zero_grad(set_to_none=True)
+        model.eval()
+        return res
+
+    t_s1_pyt, m_s1_pyt = _run_train_step("sensory", False, True)
+    t_s1_tri, m_s1_tri = _run_train_step("sensory", True, False)
+    t_s2_pyt, m_s2_pyt = _run_train_step("cortex", False, True)
+    t_s2_tri, m_s2_tri = _run_train_step("cortex", True, False)
 
     # Also measure Stage 4 Hippocampus 2-slot vs K-slot on a 2-chunk slice
     P_h = min(cfg.grid_lanes, 16)
@@ -799,6 +1171,8 @@ def run_e2e_benchmarks(
     print("  " + "-" * 88)
     print(f"  {'Forward (stage=cortex, PyT->Tri)':<38} {t_c_pyt:>9.2f} {t_c_tri:>9.2f} {t_c_pyt/max(t_c_tri,1e-6):>6.2f}x {m_c_pyt:>8.1f}MB {m_c_tri:>8.1f}MB")
     print(f"  {'Forward (stage=full, PyT->Tri)':<38} {t_f_pyt:>9.2f} {t_f_tri:>9.2f} {t_f_pyt/max(t_f_tri,1e-6):>6.2f}x {m_f_pyt:>8.1f}MB {m_f_tri:>8.1f}MB")
+    print(f"  {'Train Fwd+Bwd (Stage 1 sensory)':<38} {t_s1_pyt:>9.2f} {t_s1_tri:>9.2f} {t_s1_pyt/max(t_s1_tri,1e-6):>6.2f}x {m_s1_pyt:>8.1f}MB {m_s1_tri:>8.1f}MB")
+    print(f"  {'Train Fwd+Bwd (Stage 2-3 cortex)':<38} {t_s2_pyt:>9.2f} {t_s2_tri:>9.2f} {t_s2_pyt/max(t_s2_tri,1e-6):>6.2f}x {m_s2_pyt:>8.1f}MB {m_s2_tri:>8.1f}MB")
     print(f"  {'Hippocampus (K-slot -> 2-slot compact)':<38} {t_h_k:>9.2f} {t_h_2:>9.2f} {t_h_k/max(t_h_2,1e-6):>6.2f}x {m_h_k:>8.1f}MB {m_h_2:>8.1f}MB")
     print(f"  {'Streaming Decode (128B, PyT->Tri)':<38} {t_dec_pyt:>9.2f} {t_dec_tri:>9.2f} {t_dec_pyt/max(t_dec_tri,1e-6):>6.2f}x {m_dec_pyt:>8.1f}MB {m_dec_tri:>8.1f}MB")
 
@@ -810,6 +1184,14 @@ def run_e2e_benchmarks(
         "full_pytorch_ms": round(t_f_pyt, 3),
         "full_triton_ms": round(t_f_tri, 3),
         "full_speedup": round(t_f_pyt / max(t_f_tri, 1e-6), 3),
+        "train_stage1_pytorch_ms": round(t_s1_pyt, 3),
+        "train_stage1_triton_ms": round(t_s1_tri, 3),
+        "train_stage1_speedup": round(t_s1_pyt / max(t_s1_tri, 1e-6), 3),
+        "train_stage1_vram_delta_mib": round(m_s1_tri - m_s1_pyt, 1),
+        "train_stage23_pytorch_ms": round(t_s2_pyt, 3),
+        "train_stage23_triton_ms": round(t_s2_tri, 3),
+        "train_stage23_speedup": round(t_s2_pyt / max(t_s2_tri, 1e-6), 3),
+        "train_stage23_vram_delta_mib": round(m_s2_tri - m_s2_pyt, 1),
         "hip_kslot_ms": round(t_h_k, 3),
         "hip_2slot_ms": round(t_h_2, 3),
         "hip_speedup": round(t_h_k / max(t_h_2, 1e-6), 3),
@@ -849,10 +1231,17 @@ def main() -> int:
         test_dtypes.append(torch.bfloat16)
 
     correctness = run_correctness_suite(device, test_dtypes)
+    train_grad_parity = run_training_grad_parity_suite(device, test_dtypes)
     kernels = run_kernel_benchmarks(device, bench_dtype, warmup=args.warmup, iters=args.iters)
     e2e = {} if args.skip_e2e else run_e2e_benchmarks(args.preset, device, bench_dtype, warmup=args.warmup, iters=args.iters)
 
-    report = {"hardware": hw, "correctness": correctness, "kernels": kernels, "e2e": e2e}
+    report = {
+        "hardware": hw,
+        "correctness": correctness,
+        "train_grad_parity": train_grad_parity,
+        "kernels": kernels,
+        "e2e": e2e,
+    }
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\nSaved JSON report to {args.json_out}")

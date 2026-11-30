@@ -25,6 +25,7 @@ from dcpa.ops.rope import (
     apply_holographic_rope,
     gather_and_apply_holographic_rope,
 )
+from dcpa.ops.scan import _select_diag_block_d
 from dcpa.ops.static_grid import gather_seg_to_byte
 from dcpa.ops.triton_fused import (
     fused_add_rmsnorm,
@@ -39,9 +40,21 @@ from dcpa.ops.triton_fused import (
     fused_window_graph_attn,
     triton_fused_override,
 )
+from dcpa.ops.triton_train_ops import (
+    flash_copy_ring_attn_autograd,
+    flash_window_graph_attn_autograd,
+    fused_cosine_linear_ce,
+    fused_masked_swiglu_autograd,
+    fused_moe_unpermute_residual_autograd,
+    fused_rmsnorm_autograd,
+    fused_static_lif_discrete,
+)
+from utils.device import AsyncBatchPrefetcher
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TRITON_FILE = REPO_ROOT / "dcpa-train-py" / "dcpa" / "ops" / "triton_fused.py"
+TRITON_TRAIN_FILE = REPO_ROOT / "dcpa-train-py" / "dcpa" / "ops" / "triton_train_ops.py"
+TRAIN_FLAT_FILE = REPO_ROOT / "train" / "train_flat.py"
 BENCH_SCRIPT = REPO_ROOT / "scripts" / "benchmark_triton_kernels.py"
 
 
@@ -68,8 +81,9 @@ def _get_triton_jit_functions(tree: ast.Module) -> list[ast.FunctionDef]:
     return kernels
 
 
-def _extract_autotune_info(fn: ast.FunctionDef) -> tuple[set[str], list[str], str | None]:
-    """Return `(autotuned_config_keys, restore_value_names, configs_var_name)`."""
+def _extract_autotune_info(fn: ast.FunctionDef) -> tuple[list[str], list[str], str | None]:
+    """Return `(reset_to_zero_names, restore_value_names, configs_var_name)`."""
+    reset_vals: list[str] = []
     restore_vals: list[str] = []
     configs_var: str | None = None
     for dec in fn.decorator_list:
@@ -79,9 +93,13 @@ def _extract_autotune_info(fn: ast.FunctionDef) -> tuple[set[str], list[str], st
                     for elt in kw.value.elts:
                         assert isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                         restore_vals.append(elt.value)
+                elif kw.arg == "reset_to_zero" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                    for elt in kw.value.elts:
+                        assert isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        reset_vals.append(elt.value)
                 elif kw.arg == "configs" and isinstance(kw.value, ast.Name):
                     configs_var = kw.value.id
-    return set(), restore_vals, configs_var
+    return reset_vals, restore_vals, configs_var
 
 
 def _collect_config_dict_keys(tree: ast.Module) -> dict[str, set[str]]:
@@ -103,15 +121,21 @@ def _collect_config_dict_keys(tree: ast.Module) -> dict[str, set[str]]:
     return mapping
 
 
-def test_triton_kernels_static_ast_audit() -> None:
-    """Rigorously audit every `@triton.jit` kernel in `triton_fused.py` for Triton compiler compliance."""
-    src = TRITON_FILE.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(TRITON_FILE))
+def _audit_triton_module(
+    path: Path,
+    *,
+    min_kernels: int,
+    min_launches: int,
+    extra_kernel_param_map: dict[str, tuple[list[str], set[str], set[str]]] | None = None,
+) -> dict[str, tuple[list[str], set[str], set[str]]]:
+    """Rigorously audit every `@triton.jit` kernel and launch site in a Python module."""
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(path))
     kernels = _get_triton_jit_functions(tree)
-    assert len(kernels) >= 18, f"Expected all Kernels 1-5 + helpers, found only {len(kernels)}"
+    assert len(kernels) >= min_kernels, f"{path.name}: expected >= {min_kernels} kernels, found {len(kernels)}"
 
     config_keys_map = _collect_config_dict_keys(tree)
-    kernel_param_map: dict[str, tuple[list[str], set[str], set[str]]] = {}
+    kernel_param_map: dict[str, tuple[list[str], set[str], set[str]]] = dict(extra_kernel_param_map or {})
 
     forbidden_nodes = (
         ast.ListComp,
@@ -137,7 +161,7 @@ def test_triton_kernels_static_ast_audit() -> None:
             if a.annotation is not None and isinstance(a.annotation, ast.Attribute) and a.annotation.attr == "constexpr":
                 constexpr_names.add(a.arg)
 
-        _, restore_vals, cfg_var = _extract_autotune_info(fn)
+        reset_vals, restore_vals, cfg_var = _extract_autotune_info(fn)
         auto_keys = config_keys_map.get(cfg_var, set()) if cfg_var is not None else set()
         kernel_param_map[fn.name] = (param_names, constexpr_names, auto_keys)
 
@@ -146,11 +170,13 @@ def test_triton_kernels_static_ast_audit() -> None:
             assert ak in param_names, f"{fn.name}: autotune config key `{ak}` not in params"
             assert ak in constexpr_names, f"{fn.name}: autotune config key `{ak}` must be tl.constexpr"
 
-        # 2. Every in-place kernel must declare valid `restore_value` parameter names
+        # 2. Every in-place kernel must declare valid `restore_value`; every `reset_to_zero` must name a valid param
         if "inplace" in fn.name:
             assert len(restore_vals) >= 1, f"{fn.name}: in-place autotuned kernel MUST set restore_value=[...]"
         for rv in restore_vals:
             assert rv in param_names, f"{fn.name}: restore_value `{rv}` is not a parameter of {fn.name}!"
+        for rz in reset_vals:
+            assert rz in param_names, f"{fn.name}: reset_to_zero `{rz}` is not a parameter of {fn.name}!"
 
         # 3. Walk kernel body for Triton-illegal Python constructs
         for node in ast.walk(fn):
@@ -175,6 +201,20 @@ def test_triton_kernels_static_ast_audit() -> None:
                     if isinstance(sub, ast.Name):
                         assert sub.id in constexpr_names or sub.id in ("True", "False"), (
                             f"{fn.name}:{node.lineno} uses Python `not` on runtime tensor `{sub.id}`"
+                        )
+            # Disallow calling `.to(...)` directly on plain `for` loop index vars (can fail if Python int)
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                loop_var = node.target.id
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "to"
+                        and isinstance(sub.func.value, ast.Name)
+                        and sub.func.value.id == loop_var
+                    ):
+                        raise AssertionError(
+                            f"{fn.name}:{sub.lineno} calls `.to()` directly on loop var `{loop_var}`"
                         )
             # No version-fragile `tl.rsqrt`, `tl.clamp`, `tl.math.tanh`, or `torch.*` calls
             if isinstance(node, ast.Call):
@@ -214,19 +254,44 @@ def test_triton_kernels_static_ast_audit() -> None:
             params, _, auto_keys = kernel_param_map[kname]
             kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
             overlap = kw_names & auto_keys
-            assert not overlap, f"Launch of {kname}:{node.lineno} passes autotuned keys manually: {overlap}"
+            assert not overlap, f"{path.name}: launch of {kname}:{node.lineno} passes autotuned keys manually: {overlap}"
             expected_total = len(params) - len(auto_keys)
             actual_total = len(node.args) + len(kw_names)
             assert actual_total == expected_total, (
-                f"Launch of {kname}:{node.lineno} passes {actual_total} args, expected {expected_total} "
+                f"{path.name}: launch of {kname}:{node.lineno} passes {actual_total} args, expected {expected_total} "
                 f"(params={len(params)}, auto_keys={auto_keys})"
             )
-            # Check keyword args map to valid param names
             for kw_n in kw_names:
-                assert kw_n in params, f"Launch of {kname}:{node.lineno} passes unknown kwarg `{kw_n}`"
+                assert kw_n in params, f"{path.name}: launch of {kname}:{node.lineno} passes unknown kwarg `{kw_n}`"
             launch_count += 1
 
-    assert launch_count >= 15, f"Expected >= 15 Triton kernel launch sites audited, got {launch_count}"
+    assert launch_count >= min_launches, (
+        f"{path.name}: expected >= {min_launches} Triton kernel launch sites audited, got {launch_count}"
+    )
+    return kernel_param_map
+
+
+def test_triton_kernels_static_ast_audit() -> None:
+    """Rigorously audit every `@triton.jit` kernel in `triton_fused.py` and `triton_train_ops.py`."""
+    fused_map = _audit_triton_module(TRITON_FILE, min_kernels=18, min_launches=15)
+    _audit_triton_module(
+        TRITON_TRAIN_FILE,
+        min_kernels=14,
+        min_launches=15,
+        extra_kernel_param_map=fused_map,
+    )
+    # Iron Law #1 check: zero bare `torch.cuda.*` code references in `train/train_flat.py`
+    train_tree = ast.parse(TRAIN_FLAT_FILE.read_text(encoding="utf-8"), filename=str(TRAIN_FLAT_FILE))
+    for node in ast.walk(train_tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "cuda"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "torch"
+        ):
+            raise AssertionError(
+                f"train/train_flat.py:{node.lineno} violated Iron Law #1 (bare torch.cuda.*)"
+            )
 
 
 def test_benchmark_script_syntax_and_cli_help() -> None:
@@ -559,3 +624,167 @@ def test_prior_ce_reuse_and_deep_stack_kv_hoist_parity() -> None:
     assert (p_fast.z_hat_6 - z6_chk).abs().max().item() < 1e-5
     assert (p_fast.z_hat - z_chk).abs().max().item() < 1e-5
     assert (p_fast.u_n - u_chk).abs().max().item() < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage 1-3 Training Acceleration Fallback, `return_logits=False` & Prefetcher
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", _local_devices())
+def test_training_ops_cpu_mps_fallbacks_and_cosine_ce_parity(device: torch.device) -> None:
+    """Verify all Stage 1-3 training wrappers fall back cleanly on CPU/MPS and Cosine-CE matches F.cross_entropy."""
+    torch.manual_seed(303)
+    P, T, D = 2, 65, 192
+    h0 = torch.randn((P, T, D), device=device)
+    w0 = torch.randn((256, D), device=device)
+    t0 = torch.tensor(8.0, device=device)
+    tgt = torch.randint(0, 256, (P, T), device=device, dtype=torch.uint8)
+    g_w = torch.rand((P, T), device=device)
+
+    h_ref = h0.clone().requires_grad_(True)
+    w_ref = w0.clone().requires_grad_(True)
+    t_ref = t0.clone().requires_grad_(True)
+    h_n = h_ref * torch.rsqrt(h_ref.pow(2).sum(dim=-1, keepdim=True) + 1e-2)
+    w_n = w_ref * torch.rsqrt(w_ref.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+    logits_ref = F.linear(h_n, w_n) * t_ref
+    ce_ref = F.cross_entropy(logits_ref.reshape(-1, 256), tgt.reshape(-1).long(), reduction="none").view(P, T)
+    (ce_ref * g_w).mean().backward()
+
+    h_got = h0.clone().requires_grad_(True)
+    w_got = w0.clone().requires_grad_(True)
+    t_got = t0.clone().requires_grad_(True)
+    ce_got = fused_cosine_linear_ce(h_got, w_got, t_got, tgt, h_eps=1e-2, w_eps=1e-6)
+    (ce_got * g_w).mean().backward()
+
+    assert torch.allclose(ce_ref, ce_got, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(h_ref.grad, h_got.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_ref.grad, w_got.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(t_ref.grad, t_got.grad, atol=1e-4, rtol=1e-4)
+
+    # All CUDA-only training custom_op wrappers cleanly return None on CPU/MPS
+    assert flash_window_graph_attn_autograd(
+        torch.randn((1, 16, 4, 32), device=device),
+        torch.randn((1, 16, 4, 32), device=device),
+        torch.randn((1, 16, 4, 32), device=device),
+        torch.zeros((1, 16), device=device, dtype=torch.int32),
+        torch.ones((1, 16), device=device, dtype=torch.bool),
+        window_size=16,
+        scale=0.25,
+        strict_past=False,
+    ) is None
+    assert flash_copy_ring_attn_autograd(
+        torch.randn((1, 16, 4, 16), device=device),
+        torch.randn((1, 16, 4, 16), device=device),
+        torch.randn((1, 16, 64), device=device),
+        torch.zeros((1, 16), device=device, dtype=torch.int32),
+        torch.zeros((4,), device=device),
+        window_size=16,
+        scale=0.25,
+    ) is None
+    assert fused_rmsnorm_autograd(torch.randn((8, 64), device=device), torch.ones((64,), device=device)) is None
+    assert fused_masked_swiglu_autograd(torch.randn((8, 64), device=device)) is None
+    assert fused_moe_unpermute_residual_autograd(
+        torch.randn((8, 64), device=device),
+        torch.randn((8, 64), device=device),
+        torch.randn((8, 64), device=device),
+        torch.arange(8, device=device),
+        torch.ones((8, 1), device=device),
+    ) is None
+    assert fused_static_lif_discrete(
+        torch.randn((2, 32), device=device),
+        torch.randint(32, 120, (2, 32), device=device, dtype=torch.uint8),
+        torch.ones((2, 32), device=device, dtype=torch.bool),
+        torch.zeros((2, 32), device=device, dtype=torch.bool),
+        torch.zeros((2, 32), device=device, dtype=torch.bool),
+        torch.tensor(4.0, device=device),
+        0.85,
+        16,
+    ) is None
+
+
+@pytest.mark.parametrize("stage", ["sensory", "cortex"])
+def test_model_return_logits_false_exact_loss_and_grad_parity(stage: str) -> None:
+    """Prove `DCPAModelFlat(..., return_logits=False)` matches `return_logits=True` in loss & all param grads."""
+    torch.manual_seed(777)
+    cfg = DCPAFlatConfig.flat_micro()
+    m_ref = DCPAModelFlat(cfg)
+    m_opt = DCPAModelFlat(cfg)
+    m_opt.load_state_dict(m_ref.state_dict())
+    m_ref.set_stage_mode(stage)  # type: ignore[arg-type]
+    m_opt.set_stage_mode(stage)  # type: ignore[arg-type]
+
+    P, T = cfg.grid_lanes, cfg.grid_bytes
+    x_bytes = torch.randint(32, 120, (P, T), dtype=torch.uint8)
+    doc_id = torch.zeros((P, T), dtype=torch.int32)
+    doc_id[:, T // 2 : -8] = 1
+    doc_id[:, -8:] = -1
+    doc_s = torch.zeros((P, T), dtype=torch.bool)
+    doc_s[:, 0] = True
+    doc_s[:, T // 2] = True
+    doc_e = torch.zeros((P, T), dtype=torch.bool)
+    doc_e[:, T // 2 - 1] = True
+    doc_e[:, -9] = True
+    batch = StaticGridBatch(
+        x_bytes=x_bytes,
+        doc_id_byte=doc_id,
+        doc_start_byte=doc_s,
+        doc_end_byte=doc_e,
+        loss_weight=(doc_id >= 0).float(),
+        doc_meta=torch.zeros((P * cfg.doc_meta_cap_per_lane, 3), dtype=torch.int32),
+    )
+
+    out_ref = m_ref(batch, stage=stage, return_logits=True)  # type: ignore[arg-type]
+    out_ref.loss_total.backward()
+
+    out_opt = m_opt(batch, stage=stage, return_logits=False)  # type: ignore[arg-type]
+    out_opt.loss_total.backward()
+
+    assert out_opt.bridge.prior_logits.numel() == 0
+    assert out_opt.pmd.byte_logits.numel() == 0
+    assert (out_ref.loss_total - out_opt.loss_total).abs().item() < 1e-5
+    assert (out_ref.loss_lang - out_opt.loss_lang).abs().item() < 1e-5
+    assert (out_ref.loss_sgsc_prior - out_opt.loss_sgsc_prior).abs().item() < 1e-5
+
+    checked = 0
+    for (name, p_ref), (_, p_opt) in zip(m_ref.named_parameters(), m_opt.named_parameters()):
+        if not p_ref.requires_grad:
+            continue
+        assert (p_ref.grad is None) == (p_opt.grad is None), f"Grad presence mismatch on {name}"
+        if p_ref.grad is not None and p_opt.grad is not None:
+            assert (p_ref.grad - p_opt.grad).abs().max().item() < 1e-4, f"Grad mismatch on {name}"
+            checked += 1
+    assert checked >= 10
+
+
+def test_scan_block_d_and_async_prefetcher_passthrough() -> None:
+    """Verify `scan.py` cache-line `BLOCK_D` selection and `AsyncBatchPrefetcher` CPU/MPS passthrough."""
+    assert _select_diag_block_d(1) == 1
+    assert _select_diag_block_d(64) == 16
+    assert _select_diag_block_d(128) == 32
+    assert _select_diag_block_d(192) == 32
+    assert _select_diag_block_d(256) == 32
+
+    for dev in _local_devices():
+        pf = AsyncBatchPrefetcher(dev, enabled=True)
+        assert not pf.enabled  # strictly disabled on non-CUDA
+        calls = 0
+
+        def _fetch() -> StaticGridBatch:
+            nonlocal calls
+            calls += 1
+            return StaticGridBatch(
+                x_bytes=torch.zeros((2, 16), dtype=torch.uint8),
+                doc_id_byte=torch.zeros((2, 16), dtype=torch.int32),
+                doc_start_byte=torch.zeros((2, 16), dtype=torch.bool),
+                doc_end_byte=torch.zeros((2, 16), dtype=torch.bool),
+                loss_weight=torch.ones((2, 16), dtype=torch.float32),
+                doc_meta=torch.zeros((4, 3), dtype=torch.int32),
+            )
+
+        pf.prefetch(_fetch)
+        assert calls == 0  # no-op on non-CUDA
+        b = pf.pop_or_fetch(_fetch)
+        assert calls == 1
+        assert b.x_bytes.device.type == dev.type
+        pf.reset()

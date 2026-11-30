@@ -34,6 +34,15 @@ from dcpa.ops.triton_fused import (
     set_triton_fused_enabled,
     triton_fused_override,
 )
+from dcpa.ops.triton_train_ops import (
+    flash_copy_ring_attn_autograd,
+    flash_window_graph_attn_autograd,
+    fused_cosine_linear_ce,
+    fused_masked_swiglu_autograd,
+    fused_moe_unpermute_residual_autograd,
+    fused_rmsnorm_autograd,
+    fused_static_lif_discrete,
+)
 from dcpa.ops.scan import (
     lif_membrane_scan,
     parallel_diag_scan,
@@ -75,6 +84,13 @@ __all__ = [
     "fused_window_graph_attn",
     "fused_copy_ring_attn",
     "fused_carrier_state_update",
+    "flash_window_graph_attn_autograd",
+    "flash_copy_ring_attn_autograd",
+    "fused_cosine_linear_ce",
+    "fused_rmsnorm_autograd",
+    "fused_masked_swiglu_autograd",
+    "fused_moe_unpermute_residual_autograd",
+    "fused_static_lif_discrete",
     "build_cu_seqlens",
     "ragged_local_offsets",
     "ragged_segment_softmax",

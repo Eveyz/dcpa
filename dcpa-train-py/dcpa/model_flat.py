@@ -404,6 +404,7 @@ class DCPAModelFlat(nn.Module):
         use_checkpoint: bool = False,
         forced_spikes: Optional[torch.Tensor] = None,
         write_threshold: Optional[float] = None,
+        return_logits: bool = True,
     ) -> DCPAFlatForwardOutput:
         """Execute full static-grid forward pass `[P, T] -> [P, S] -> [P, T, 256]`.
 
@@ -424,7 +425,9 @@ class DCPAModelFlat(nn.Module):
         use_hip = bool(stage in ("hippocampus", "full")) if hip_enabled is None else bool(hip_enabled)
 
         # 1. SGSCFlat + static S+1 overflow-protected prefix scatter bridge
-        bridge: ScatterBridgeOut = self.sgsc(batch, tau_s=tau_s, forced_spikes=forced_spikes, grid_segs=S)
+        bridge: ScatterBridgeOut = self.sgsc(
+            batch, tau_s=tau_s, forced_spikes=forced_spikes, grid_segs=S, return_logits=return_logits
+        )
 
         # Auxiliary SGSC causal byte prior loss (reuses cached `bridge.prior_ce` to avoid duplicate 134MB log_softmax!)
         with fp32_island(device):
@@ -459,7 +462,7 @@ class DCPAModelFlat(nn.Module):
             x0_causal = torch.where(bridge.seg_reset.unsqueeze(-1), bos.expand(P, S, -1), x0_prev)
             f_out_seg = self.w_sensory_bypass(x0_causal)
             delta_syn_seg = self.w_delta_syn(torch.cat([x0_causal, bridge.seg_l_reg.to(x0_causal.dtype)], dim=-1))
-            pmd_out = self.pmd(batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg)
+            pmd_out = self.pmd(batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg, return_logits=return_logits)
             loss_lang = pmd_out.ce_loss
             loss_halt = pmd_out.halt_loss
             loss_total = (
@@ -628,7 +631,9 @@ class DCPAModelFlat(nn.Module):
         )
 
         # 9. PMDFlat: zero-sync gather -> inverse RoPE demod -> 128B stack -> byte CE + L_halt
-        pmd_out: PMDFlatOutput = self.pmd(batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg)
+        pmd_out: PMDFlatOutput = self.pmd(
+            batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg, return_logits=return_logits
+        )
         loss_lang = pmd_out.ce_loss
         loss_halt = pmd_out.halt_loss
 

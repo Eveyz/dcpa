@@ -57,6 +57,11 @@ from dcpa.ops.triton_fused import (
     fused_swiglu_inplace_left,
     fused_window_graph_attn,
 )
+from dcpa.ops.triton_train_ops import (
+    flash_window_graph_attn_autograd,
+    fused_masked_swiglu_autograd,
+    fused_moe_unpermute_residual_autograd,
+)
 
 _GROUPED_MM_OP: Any = getattr(F, "grouped_mm", getattr(torch, "_grouped_mm", None))
 _SM80_GROUPED_MM_CACHE: dict[int, bool] = {}
@@ -354,6 +359,7 @@ class DecoupledPluggableMoE(nn.Module):
             and E > top_k
             and _device_supports_grouped_mm(dev, allow_cpu_bf16=self.allow_cpu_grouped_mm)
         ):
+            use_train_op = torch.is_grad_enabled() or torch.compiler.is_compiling()
             flat_e_raw = top_idx.reshape(-1)
             if sample_mask is not None:
                 pair_active = sample_mask.bool().view(N, 1).expand(N, top_k).reshape(-1)
@@ -370,7 +376,9 @@ class DecoupledPluggableMoE(nn.Module):
                 active_row = (e_sorted < E).unsqueeze(-1)
                 x_in_gmm = torch.where(active_row, x_sorted, torch.zeros_like(x_sorted))
                 gu_raw = _GROUPED_MM_OP(x_in_gmm, w_gu_t, offs=offs)
-                act_r = fused_masked_swiglu(gu_raw, active_row=active_row)
+                act_r = fused_masked_swiglu_autograd(gu_raw, active_row=active_row) if use_train_op else None
+                if act_r is None:
+                    act_r = fused_masked_swiglu(gu_raw, active_row=active_row)
                 y_raw = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
             else:
                 perm = torch.argsort(flat_e_raw, stable=True)
@@ -382,18 +390,26 @@ class DecoupledPluggableMoE(nn.Module):
                 )
                 offs = torch.cumsum(cnt, dim=0, dtype=torch.int32)
                 gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
-                act_r = fused_masked_swiglu(gu_out, active_row=None)
+                act_r = fused_masked_swiglu_autograd(gu_out, active_row=None) if use_train_op else None
+                if act_r is None:
+                    act_r = fused_masked_swiglu(gu_out, active_row=None)
                 y_raw = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
-            # Atomic-free Triton gather-unpermute + 3-way residual add on CUDA inference; exact fallback otherwise
-            y_base = fused_moe_unpermute_residual(
-                x,
-                y_shared,
-                y_raw,
-                perm,
-                g_base,
-                sample_mask=sample_mask,
-                inplace_x=inplace_x,
+            # Atomic-free Triton gather-unpermute + 3-way residual add (custom_op in train/compile, in-place in eval)
+            y_base = (
+                fused_moe_unpermute_residual_autograd(x, y_shared, y_raw, perm, g_base, sample_mask=sample_mask)
+                if use_train_op
+                else None
             )
+            if y_base is None:
+                y_base = fused_moe_unpermute_residual(
+                    x,
+                    y_shared,
+                    y_raw,
+                    perm,
+                    g_base,
+                    sample_mask=sample_mask,
+                    inplace_x=inplace_x,
+                )
         elif (
             not self.training
             and not torch.is_grad_enabled()
@@ -587,16 +603,28 @@ class PreG1CorticalLayer(nn.Module):
             )
 
             scale = 1.0 / math.sqrt(float(Dh))
-            ctx_fused = fused_window_graph_attn(
-                q_rot,
-                k_rot,
-                v,
-                seg_doc_id,
-                seg_valid,
-                window_size=W,
-                scale=scale,
-                strict_past=False,
-            )
+            if torch.is_grad_enabled() or torch.compiler.is_compiling():
+                ctx_fused = flash_window_graph_attn_autograd(
+                    q_rot,
+                    k_rot,
+                    v,
+                    seg_doc_id,
+                    seg_valid,
+                    window_size=W,
+                    scale=scale,
+                    strict_past=False,
+                )
+            else:
+                ctx_fused = fused_window_graph_attn(
+                    q_rot,
+                    k_rot,
+                    v,
+                    seg_doc_id,
+                    seg_valid,
+                    window_size=W,
+                    scale=scale,
+                    strict_past=False,
+                )
             if ctx_fused is not None:
                 ctx = ctx_fused.reshape(P, S, D).to(orig_dtype)
             else:
@@ -910,20 +938,35 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
             inplace=True,
         )
 
-        # Kernel 4 fast path (CUDA + Triton inference): eliminates 2W KV copy & 265-col softmax matrix
-        ctx_fused = fused_window_graph_attn(
-            q_rot,
-            k_rot,
-            v_win,
-            seg_doc_id,
-            seg_valid,
-            window_size=W,
-            scale=scale,
-            strict_past=True,
-            scores_g=scores_g_full,
-            v_g=graph_kv.v_g,
-            b_sink=self.b_sink,
-        )
+        # Flash Window+Graph+Sink fast path (CUDA + Triton): autograd custom_op in train/compile, zero-LSE in eval
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
+            ctx_fused = flash_window_graph_attn_autograd(
+                q_rot,
+                k_rot,
+                v_win,
+                seg_doc_id,
+                seg_valid,
+                window_size=W,
+                scale=scale,
+                strict_past=True,
+                scores_g=scores_g_full,
+                v_g=graph_kv.v_g,
+                b_sink=self.b_sink,
+            )
+        else:
+            ctx_fused = fused_window_graph_attn(
+                q_rot,
+                k_rot,
+                v_win,
+                seg_doc_id,
+                seg_valid,
+                window_size=W,
+                scale=scale,
+                strict_past=True,
+                scores_g=scores_g_full,
+                v_g=graph_kv.v_g,
+                b_sink=self.b_sink,
+            )
         if ctx_fused is not None:
             ctx = ctx_fused.reshape(P, S, D)
         else:

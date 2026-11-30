@@ -44,6 +44,7 @@ from dcpa.ops.static_grid import (
     static_segment_scatter_at_mask,
     static_segment_softmax,
 )
+from dcpa.ops.triton_train_ops import fused_cosine_linear_ce
 from dcpa.stream_carry import RowLayout, from_rows, pad_entries, to_rows
 
 
@@ -557,6 +558,7 @@ class SGSCFlat(nn.Module):
         tau_s: float = 1.0,
         forced_spikes: Optional[torch.Tensor] = None,
         grid_segs: Optional[int] = None,
+        return_logits: bool = True,
     ) -> ScatterBridgeOut:
         """Run static-grid SGSC on `StaticGridBatch [P, T]` -> frozen `ScatterBridgeOut [P, S]`."""
         raw_bytes = batch.x_bytes
@@ -619,9 +621,20 @@ class SGSCFlat(nn.Module):
                 h_prev = h0_col
             h_prev = torch.where(scan_reset.unsqueeze(-1), h0_col.expand(P, T, d_s), h_prev)
 
-            prior_logits = self._compute_prior_logits(h_prev)  # [P, T, 256] fp32
-            log_probs = F.log_softmax(prior_logits, dim=-1)
-            info = -log_probs.gather(-1, byte_ids.unsqueeze(-1)).squeeze(-1)  # [P, T] fp32
+            if return_logits:
+                prior_logits = self._compute_prior_logits(h_prev)  # [P, T, 256] fp32
+                log_probs = F.log_softmax(prior_logits, dim=-1)
+                info = -log_probs.gather(-1, byte_ids.unsqueeze(-1)).squeeze(-1)  # [P, T] fp32
+            else:
+                info = fused_cosine_linear_ce(
+                    h_prev,
+                    self.w_out.weight,
+                    self.vocab_temp,
+                    byte_ids,
+                    h_eps=1e-2,
+                    w_eps=1e-6,
+                )
+                prior_logits = h_prev.new_empty((0, 0, self.cfg.vocab_size), dtype=torch.float32)
 
             if T > 1:
                 dinfo_tail = F.relu(info[:, 1:] - info[:, :-1])

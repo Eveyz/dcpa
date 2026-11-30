@@ -28,6 +28,7 @@ from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.rope import apply_concept_rope_2d
 from dcpa.ops.triton_fused import fused_copy_ring_attn
+from dcpa.ops.triton_train_ops import flash_copy_ring_attn_autograd
 
 
 class HolographicCopyRing(nn.Module):
@@ -135,16 +136,27 @@ class HolographicCopyRing(nn.Module):
             inplace=True,
         )
 
-        # Kernel 4 fast path (CUDA + Triton inference): eliminates 2W KV copy & 257-col softmax matrix
-        f_copy_fused = fused_copy_ring_attn(
-            q_rot,
-            k_rot,
-            f_stem,
-            seg_doc_id,
-            self.b_sink,
-            window_size=W,
-            scale=self.scale,
-        )
+        # Flash CopyRing fast path (CUDA + Triton): autograd custom_op in train/compile, zero-LSE kernel in eval
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
+            f_copy_fused = flash_copy_ring_attn_autograd(
+                q_rot,
+                k_rot,
+                f_stem,
+                seg_doc_id,
+                self.b_sink,
+                window_size=W,
+                scale=self.scale,
+            )
+        else:
+            f_copy_fused = fused_copy_ring_attn(
+                q_rot,
+                k_rot,
+                f_stem,
+                seg_doc_id,
+                self.b_sink,
+                window_size=W,
+                scale=self.scale,
+            )
         if f_copy_fused is not None:
             return f_copy_fused
 

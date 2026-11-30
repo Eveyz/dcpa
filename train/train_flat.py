@@ -50,6 +50,7 @@ from train.colab_drive_sync import (
     sync_file_to_drive,
 )
 from utils.device import (
+    AsyncBatchPrefetcher,
     amp_autocast,
     capture_rng_state,
     configure_cuda_tf32,
@@ -327,16 +328,23 @@ class _BatchStreamPool:
         )
         return iter(loader)
 
-    def next_batch(self, stage: StageWindow, step: int, device: torch.device, eff_cap_mix: Optional[float] = None) -> StaticGridBatch:
+    def next_batch_cpu(
+        self,
+        stage: StageWindow,
+        step: int,
+        *,
+        use_cuda_workers: bool = False,
+        eff_cap_mix: Optional[float] = None,
+    ) -> StaticGridBatch:
+        """Fetch next `StaticGridBatch` on host (pinned when CUDA workers active) for async H2D prefetch."""
         P, T = stage.grid_lanes, stage.grid_bytes
         if self._active_grid != (P, T):
             self._evict_grid_cache(keep_grid=(P, T))
             self._active_grid = (P, T)
         if self.smoke or self.data_dir is None or not (self.data_dir / "train.bin").is_file():
             sub_cfg = DCPAFlatConfig(**{**self.cfg.to_dict(), "grid_lanes": P, "grid_bytes": T, "grid_segs": stage.grid_segs})
-            return _make_synthetic_grid_batch(sub_cfg, lang_id=(step % 6), seed=self.seed + step, device=device)
+            return _make_synthetic_grid_batch(sub_cfg, lang_id=(step % 6), seed=self.seed + step, device=torch.device("cpu"))
 
-        use_cuda_w = device.type == "cuda"
         cap_p = stage.cap_mix_prob if eff_cap_mix is None else float(eff_cap_mix)
         use_sft = stage.mode == "full" and self.sft_pair is not None and self._rng.random() < cap_p * 0.5
         use_cap = (not use_sft) and bool(self.cap_pairs) and self._rng.random() < cap_p
@@ -345,35 +353,36 @@ class _BatchStreamPool:
             key = ("sft", P, T)
             if key not in self._iter_cache:
                 self._iter_cache[key] = self._make_iter(
-                    self.sft_pair[0], self.sft_pair[1], P, T, None, 501, use_cuda_workers=use_cuda_w, is_aux=True
+                    self.sft_pair[0], self.sft_pair[1], P, T, None, 501, use_cuda_workers=use_cuda_workers, is_aux=True
                 )
-            batch = next(self._iter_cache[key])
-            return batch.to(device=device)
-        elif use_cap:
+            return next(self._iter_cache[key])
+        if use_cap:
             c_idx = self._rng.randrange(len(self.cap_pairs))
             bp, ip = self.cap_pairs[c_idx]
             key = (f"cap_{c_idx}", P, T)
             if key not in self._iter_cache:
                 self._iter_cache[key] = self._make_iter(
-                    bp, ip, P, T, None, 100 + c_idx, use_cuda_workers=use_cuda_w, is_aux=True
+                    bp, ip, P, T, None, 100 + c_idx, use_cuda_workers=use_cuda_workers, is_aux=True
                 )
-            batch = next(self._iter_cache[key])
-            return batch.to(device=device)
-        else:
-            key = ("base", P, T)
-            if key not in self._iter_cache:
-                self._iter_cache[key] = self._make_iter(
-                    self.data_dir / "train.bin",
-                    self.data_dir / "train.idx",
-                    P,
-                    T,
-                    self.domain_weights,
-                    1,
-                    use_cuda_workers=use_cuda_w,
-                    is_aux=False,
-                )
-            batch = next(self._iter_cache[key])
-            return batch.to(device=device, non_blocking=use_cuda_w)
+            return next(self._iter_cache[key])
+        key = ("base", P, T)
+        if key not in self._iter_cache:
+            self._iter_cache[key] = self._make_iter(
+                self.data_dir / "train.bin",
+                self.data_dir / "train.idx",
+                P,
+                T,
+                self.domain_weights,
+                1,
+                use_cuda_workers=use_cuda_workers,
+                is_aux=False,
+            )
+        return next(self._iter_cache[key])
+
+    def next_batch(self, stage: StageWindow, step: int, device: torch.device, eff_cap_mix: Optional[float] = None) -> StaticGridBatch:
+        use_cuda_w = device.type == "cuda"
+        batch_cpu = self.next_batch_cpu(stage, step, use_cuda_workers=use_cuda_w, eff_cap_mix=eff_cap_mix)
+        return batch_cpu.to(device=device, non_blocking=use_cuda_w)
 
     def eval_batches(self, P: int, T: int, S: int, device: torch.device, n_batches: int = 4) -> list[StaticGridBatch]:
         if self.smoke or self.data_dir is None or not (self.data_dir / "val.bin").is_file():
@@ -412,7 +421,7 @@ def evaluate_val_bpc(
     try:
         for b in batches:
             with amp_autocast(device, dtype=eff_dtype or torch.bfloat16, enabled=(eff_dtype is not None)):
-                out = model(b, stage=stage.mode, hip_enabled=stage.hip_enabled)
+                out = model(b, stage=stage.mode, hip_enabled=stage.hip_enabled, return_logits=False)
             valid_byte = b.doc_id_byte >= 0
             valid_non_ovf = valid_byte & (~out.bridge.byte_overflow)
             valid_ovf = valid_byte & out.bridge.byte_overflow
@@ -464,6 +473,18 @@ def main() -> None:
         choices=("all", "carrier"),
         default=None,
         help="all: compile all submodules; carrier: skip 4 giant multi-layer cortical compiles (fast on 2-4 vCPU hosts)",
+    )
+    ap.add_argument(
+        "--compile-mode",
+        choices=("default", "reduce-overhead"),
+        default=None,
+        help="torch.compile mode: default (Inductor fusion) or reduce-overhead (adds CUDAGraph capture on static grids)",
+    )
+    ap.add_argument(
+        "--watchdog-sync-every",
+        type=int,
+        default=None,
+        help="Steady-state BF16 watchdog D2H health sync interval (default=1 checks every step; >1 removes per-step GPU stall)",
     )
     ap.add_argument("--c-scan", type=int, default=None, help="Override CarrierGraph chunk unroll size (e.g. 4 or 8)")
     ap.add_argument("--use-local-window-layers", choices=("true", "false"), default=None)
@@ -679,8 +700,25 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
         if args.compile_scope is not None
         else str(hw_cfg.get("compile_scope", "all")).strip().lower()
     )
+    eff_compile_mode = (
+        args.compile_mode
+        if args.compile_mode is not None
+        else str(hw_cfg.get("compile_mode", "default")).strip().lower()
+    )
+    watchdog_sync_every = max(
+        1,
+        int(
+            args.watchdog_sync_every
+            if args.watchdog_sync_every is not None
+            else t_cfg.get("watchdog_sync_every", 1)
+        ),
+    )
     compiled_mods = (
-        model.enable_compiled_submodules(device, compile_cortical=(eff_compile_scope != "carrier"))
+        model.enable_compiled_submodules(
+            device,
+            mode=eff_compile_mode,
+            compile_cortical=(eff_compile_scope != "carrier"),
+        )
         if want_compile
         else []
     )
@@ -722,6 +760,8 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
         world_size=dist_ctx.world_size,
     )
 
+    prefetcher = AsyncBatchPrefetcher(device, enabled=(device.type == "cuda" and not args.smoke))
+
     metrics_jsonl = logs_dir / "metrics_flat.jsonl"
     active_stage_mode: Optional[FlatStageMode] = None
     active_stage_name: Optional[str] = None
@@ -739,9 +779,11 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             dist_desc = f"world={dist_ctx.world_size} ({dist_ctx.backend})" if dist_ctx.is_distributed else "single"
             wall_desc = f" | wall_limit={max_wall_hours:.2f}h" if max_wall_sec > 0.0 else ""
             lr_desc = f" | lr_scale={eff_lr_scale:.3f}" if eff_lr_scale != 1.0 else ""
+            wd_desc = f" | wd_sync={watchdog_sync_every}" if watchdog_sync_every > 1 else ""
+            comp_desc = f"{compiled_mods} ({eff_compile_mode})" if compiled_mods else "eager"
             print(
                 f"[DCPA-Flat v3.3] dist={dist_desc} | device={device} ({hw.device_name}, {hw.vram_gb:.1f}GB) | "
-                f"amp={amp_label} | guard={cfg.carrier_grad_guard} | compile={compiled_mods or 'eager'} | grad_ckpt={use_ckpt} | grad_accum={grad_accum}{lr_desc}{wall_desc} | "
+                f"amp={amp_label} | guard={cfg.carrier_grad_guard} | compile={comp_desc} | grad_ckpt={use_ckpt} | grad_accum={grad_accum}{lr_desc}{wd_desc}{wall_desc} | "
                 f"trainable={param_info['trainable_total']/1e6:.2f}M | active={param_info['active_avg_per_seg']/1e6:.2f}M | "
                 f"steps={start_step}..{total_steps}",
                 flush=True,
@@ -751,6 +793,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             st = resolve_stage_for_step(schedule, step)
             is_stage_first_step = st.name != active_stage_name
             if is_stage_first_step:
+                prefetcher.reset()
                 active_stage_name = st.name
             if st.mode != active_stage_mode:
                 if active_stage_mode is not None:
@@ -798,17 +841,50 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             step_bytes = 0
             last_out = None
             acc_expert_counts: Optional[list[torch.Tensor]] = None
+            use_cuda_w = device.type == "cuda"
             model.train()
             for acc_i in range(grad_accum):
-                batch = stream_pool.next_batch(st, step * grad_accum + acc_i, device=device, eff_cap_mix=eff_cap_mix)
+                mb_idx = step * grad_accum + acc_i
+                batch = prefetcher.pop_or_fetch(
+                    lambda _st=st, _idx=mb_idx, _cm=eff_cap_mix: stream_pool.next_batch_cpu(
+                        _st, _idx, use_cuda_workers=use_cuda_w, eff_cap_mix=_cm
+                    )
+                )
                 step_bytes += int(batch.x_bytes.numel())
                 with amp_autocast(device, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
-                    out = model(batch, stage=st.mode, hip_enabled=st.hip_enabled, use_checkpoint=use_ckpt)
+                    out = model(
+                        batch,
+                        stage=st.mode,
+                        hip_enabled=st.hip_enabled,
+                        use_checkpoint=use_ckpt,
+                        return_logits=False,
+                    )
                     loss_scaled = out.loss_total / float(grad_accum)
                 if use_fp16:
                     scaler.scale(loss_scaled).backward()
                 else:
                     loss_scaled.backward()
+
+                # Overlap next micro-batch CPU fetch + pinned H2D DMA with GPU backward execution
+                if prefetcher.enabled:
+                    if acc_i + 1 < grad_accum:
+                        prefetcher.prefetch(
+                            lambda _st=st, _idx=mb_idx + 1, _cm=eff_cap_mix: stream_pool.next_batch_cpu(
+                                _st, _idx, use_cuda_workers=True, eff_cap_mix=_cm
+                            )
+                        )
+                    elif (step + 1) < total_steps:
+                        nxt_st = resolve_stage_for_step(schedule, step + 1)
+                        if nxt_st.name == st.name:
+                            nxt_span = max(nxt_st.end_step - nxt_st.start_step, 1)
+                            nxt_ramp = min(1.0, float((step + 1) - nxt_st.start_step + 1) / float(max(1, int(0.20 * nxt_span))))
+                            nxt_cm = nxt_st.cap_mix_prob * nxt_ramp
+                            prefetcher.prefetch(
+                                lambda _st=nxt_st, _idx=(step + 1) * grad_accum, _cm=nxt_cm: stream_pool.next_batch_cpu(
+                                    _st, _idx, use_cuda_workers=True, eff_cap_mix=_cm
+                                )
+                            )
+
                 last_out = out
                 lang_det = out.loss_lang.detach().float()
                 win_lang_sum_t = lang_det.clone() if win_lang_sum_t is None else (win_lang_sum_t + lang_det)
@@ -862,20 +938,36 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 or wall_limit_hit
             )
 
-            # Single D2H sync per optimizer step with full Watchdog health & `max_healthy_gn` coverage
+            # Watchdog D2H health check: every step during warmup/stage-entry/FP16/default, or every
+            # `--watchdog-sync-every N` steps during steady-state BF16 to keep GPU command queue full.
             loss_t = last_out.loss_total.detach() if last_out is not None else torch.tensor(float("nan"), device=device)
+            in_transition_guard = (completed_step <= warmup_steps) or (
+                stage_enter_step > 0 and (step - stage_enter_step) < 50
+            )
+            do_health_sync = (
+                is_log_step
+                or device.type != "cuda"
+                or use_fp16
+                or watchdog_sync_every <= 1
+                or in_transition_guard
+                or (completed_step % watchdog_sync_every == 0)
+            )
             if is_log_step or device.type != "cuda":
                 stats_cpu = torch.stack([loss_t.float(), grad_norm_t.float()]).to("cpu")
                 loss_val = float(stats_cpu[0].item())
                 grad_norm = float(stats_cpu[1].item())
                 step_healthy = bool(math.isfinite(loss_val) and math.isfinite(grad_norm) and grad_norm <= max_healthy_gn)
-            else:
+            elif do_health_sync:
                 healthy_t = torch.isfinite(loss_t) & torch.isfinite(grad_norm_t) & (grad_norm_t <= max_healthy_gn)
                 step_healthy = bool(healthy_t.item())
                 grad_norm = 0.0
                 loss_val = 0.0
+            else:
+                step_healthy = True
+                grad_norm = 0.0
+                loss_val = 0.0
 
-            if dist_ctx.is_distributed:
+            if dist_ctx.is_distributed and do_health_sync:
                 step_healthy = not sync_bool_any(not step_healthy, dist_ctx, device)
 
             if step_healthy:

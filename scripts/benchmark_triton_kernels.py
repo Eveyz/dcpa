@@ -1250,12 +1250,30 @@ def run_e2e_benchmarks(
         "650m": DCPAFlatConfig.flat_650m,
     }
     cfg = cfg_map[preset]()
-    print(f"\n[4/4] End-to-End DCPAModelFlat-{preset.upper()} Inference & Stage 1-3 Training ({str(dtype).replace('torch.', '')})")
+    torch.cuda.empty_cache()
+    total_vram_gib = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+    use_ckpt = bool(preset != "micro" and total_vram_gib < 20.0)
+    ckpt_tag = ", grad_ckpt=True" if use_ckpt else ""
+    print(
+        f"\n[4/4] End-to-End DCPAModelFlat-{preset.upper()} Inference & Stage 1-3 Training "
+        f"({str(dtype).replace('torch.', '')}{ckpt_tag})",
+        flush=True,
+    )
+    print(f"  {'Workload':<38} {'Base(ms)':>9} {'Opt(ms)':>9} {'SpdUp':>7} {'BaseVRAM':>10} {'OptVRAM':>10}", flush=True)
+    print("  " + "-" * 88, flush=True)
     model = DCPAModelFlat(cfg).to(device).eval()
     batch = _make_synthetic_batch(cfg, device)
     use_amp = dtype != torch.float32
 
+    def _print_row(label: str, t0: float, t1: float, m0: float, m1: float) -> None:
+        print(
+            f"  {label:<38} {t0:>9.2f} {t1:>9.2f} {t0/max(t1,1e-6):>6.2f}x {m0:>8.1f}MB {m1:>8.1f}MB",
+            flush=True,
+        )
+
     def _run_stage(stage_name: str, triton_on: bool) -> tuple[float, float]:
+        torch.cuda.empty_cache()
+
         def _fn() -> Any:
             with torch.amp.autocast("cuda", dtype=dtype, enabled=use_amp):
                 return model(batch, stage=stage_name)  # type: ignore[arg-type]
@@ -1265,18 +1283,26 @@ def run_e2e_benchmarks(
 
     t_c_pyt, m_c_pyt = _run_stage("cortex", False)
     t_c_tri, m_c_tri = _run_stage("cortex", True)
+    _print_row("Forward (stage=cortex, PyT->Tri)", t_c_pyt, t_c_tri, m_c_pyt, m_c_tri)
     t_f_pyt, m_f_pyt = _run_stage("full", False)
     t_f_tri, m_f_tri = _run_stage("full", True)
+    _print_row("Forward (stage=full, PyT->Tri)", t_f_pyt, t_f_tri, m_f_pyt, m_f_tri)
 
     # Stage 1 (Sensory) & Stage 2-3 (Cortex) Training Step (Fwd + Bwd): Baseline vs Triton custom_ops + return_logits=False
     def _run_train_step(stage_name: str, triton_on: bool, ret_logits: bool) -> tuple[float, float]:
+        torch.cuda.empty_cache()
         model.train()
         model.set_stage_mode(stage_name)  # type: ignore[arg-type]
 
         def _fn() -> None:
             model.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=dtype, enabled=use_amp):
-                out = model(batch, stage=stage_name, return_logits=ret_logits)  # type: ignore[arg-type]
+                out = model(
+                    batch,
+                    stage=stage_name,  # type: ignore[arg-type]
+                    use_checkpoint=use_ckpt,
+                    return_logits=ret_logits,
+                )
             out.loss_total.backward()
 
         with triton_fused_override(triton_on):
@@ -1285,12 +1311,15 @@ def run_e2e_benchmarks(
             )
         model.zero_grad(set_to_none=True)
         model.eval()
+        torch.cuda.empty_cache()
         return res
 
     t_s1_pyt, m_s1_pyt = _run_train_step("sensory", False, True)
     t_s1_tri, m_s1_tri = _run_train_step("sensory", True, False)
+    _print_row("Train Fwd+Bwd (Stage 1 sensory)", t_s1_pyt, t_s1_tri, m_s1_pyt, m_s1_tri)
     t_s2_pyt, m_s2_pyt = _run_train_step("cortex", False, True)
     t_s2_tri, m_s2_tri = _run_train_step("cortex", True, False)
+    _print_row("Train Fwd+Bwd (Stage 2-3 cortex)", t_s2_pyt, t_s2_tri, m_s2_pyt, m_s2_tri)
 
     # Also measure Stage 4 Hippocampus 2-slot vs K-slot on a 2-chunk slice
     P_h = min(cfg.grid_lanes, 16)
@@ -1319,6 +1348,7 @@ def run_e2e_benchmarks(
     with triton_fused_override(True):
         t_h_k, m_h_k = benchmark_cuda_fn(lambda: _hip_pass(False), warmup=3, iters=10, device=device)
         t_h_2, m_h_2 = benchmark_cuda_fn(lambda: _hip_pass(True), warmup=3, iters=10, device=device)
+    _print_row("Hippocampus (K-slot -> 2-slot compact)", t_h_k, t_h_2, m_h_k, m_h_2)
 
     # Single-document streaming decode latency (128 bytes -> ~13 segments, exercises SGSC skip + PMD + CopyRing + G1/G2)
     doc_stream = torch.randint(32, 126, (128,), device=device, dtype=torch.uint8)
@@ -1336,15 +1366,7 @@ def run_e2e_benchmarks(
             iters=5,
             device=device,
         )
-
-    print(f"  {'Workload':<38} {'Base(ms)':>9} {'Opt(ms)':>9} {'SpdUp':>7} {'BaseVRAM':>10} {'OptVRAM':>10}")
-    print("  " + "-" * 88)
-    print(f"  {'Forward (stage=cortex, PyT->Tri)':<38} {t_c_pyt:>9.2f} {t_c_tri:>9.2f} {t_c_pyt/max(t_c_tri,1e-6):>6.2f}x {m_c_pyt:>8.1f}MB {m_c_tri:>8.1f}MB")
-    print(f"  {'Forward (stage=full, PyT->Tri)':<38} {t_f_pyt:>9.2f} {t_f_tri:>9.2f} {t_f_pyt/max(t_f_tri,1e-6):>6.2f}x {m_f_pyt:>8.1f}MB {m_f_tri:>8.1f}MB")
-    print(f"  {'Train Fwd+Bwd (Stage 1 sensory)':<38} {t_s1_pyt:>9.2f} {t_s1_tri:>9.2f} {t_s1_pyt/max(t_s1_tri,1e-6):>6.2f}x {m_s1_pyt:>8.1f}MB {m_s1_tri:>8.1f}MB")
-    print(f"  {'Train Fwd+Bwd (Stage 2-3 cortex)':<38} {t_s2_pyt:>9.2f} {t_s2_tri:>9.2f} {t_s2_pyt/max(t_s2_tri,1e-6):>6.2f}x {m_s2_pyt:>8.1f}MB {m_s2_tri:>8.1f}MB")
-    print(f"  {'Hippocampus (K-slot -> 2-slot compact)':<38} {t_h_k:>9.2f} {t_h_2:>9.2f} {t_h_k/max(t_h_2,1e-6):>6.2f}x {m_h_k:>8.1f}MB {m_h_2:>8.1f}MB")
-    print(f"  {'Streaming Decode (128B, PyT->Tri)':<38} {t_dec_pyt:>9.2f} {t_dec_tri:>9.2f} {t_dec_pyt/max(t_dec_tri,1e-6):>6.2f}x {m_dec_pyt:>8.1f}MB {m_dec_tri:>8.1f}MB")
+    _print_row("Streaming Decode (128B, PyT->Tri)", t_dec_pyt, t_dec_tri, m_dec_pyt, m_dec_tri)
 
     return {
         "preset": preset,

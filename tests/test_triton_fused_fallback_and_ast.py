@@ -309,8 +309,8 @@ def test_triton_kernels_static_ast_audit() -> None:
     fused_map = _audit_triton_module(TRITON_FILE, min_kernels=18, min_launches=15)
     _audit_triton_module(
         TRITON_TRAIN_FILE,
-        min_kernels=14,
-        min_launches=15,
+        min_kernels=11,
+        min_launches=12,
         extra_kernel_param_map=fused_map,
     )
     # Iron Law #1 check: zero bare `torch.cuda.*` code references in `train/train_flat.py`

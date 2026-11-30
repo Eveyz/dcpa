@@ -27,7 +27,7 @@ model:
   full_gate_center: 0.20
   full_gate_temp: 0.05
   edge_decay: 0.97
-  carrier_grad_guard: none
+  carrier_grad_guard: router_sg  # Stops recurrent routing-scorer BPTT explosion (>1e5 under none) while keeping state backbone 100% grad-flowing
   n_layers: 8
   n_pre_g1_layers: 1
   n_post_g1_layers: 2

@@ -27,7 +27,7 @@ model:
   full_gate_center: 0.20
   full_gate_temp: 0.05
   edge_decay: 0.97
-  carrier_grad_guard: none   # Switch to "router_sg" if 5k Gate B shows grad amplification > 1e3 at 512 steps
+  carrier_grad_guard: router_sg  # Switched from "none" after Stage 2 live training showed >1e5 grad amplification
   n_layers: 8
   n_pre_g1_layers: 1
   n_post_g1_layers: 2

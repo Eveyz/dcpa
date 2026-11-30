@@ -736,7 +736,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             lr_desc = f" | lr_scale={eff_lr_scale:.3f}" if eff_lr_scale != 1.0 else ""
             print(
                 f"[DCPA-Flat v3.3] dist={dist_desc} | device={device} ({hw.device_name}, {hw.vram_gb:.1f}GB) | "
-                f"amp={amp_label} | compile={compiled_mods or 'eager'} | grad_ckpt={use_ckpt} | grad_accum={grad_accum}{lr_desc}{wall_desc} | "
+                f"amp={amp_label} | guard={cfg.carrier_grad_guard} | compile={compiled_mods or 'eager'} | grad_ckpt={use_ckpt} | grad_accum={grad_accum}{lr_desc}{wall_desc} | "
                 f"trainable={param_info['trainable_total']/1e6:.2f}M | active={param_info['active_avg_per_seg']/1e6:.2f}M | "
                 f"steps={start_step}..{total_steps}",
                 flush=True,
@@ -885,6 +885,10 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 if use_fp16:
                     scaler.update()
                 if dist_ctx.is_primary:
+                    if not (is_log_step or device.type != "cuda"):
+                        stats_cpu = torch.stack([loss_t.float(), grad_norm_t.float()]).to("cpu")
+                        loss_val = float(stats_cpu[0].item())
+                        grad_norm = float(stats_cpu[1].item())
                     scale_desc = f" | scale={scaler.get_scale():.0f}" if use_fp16 else ""
                     print(
                         f"[Watchdog][SKIP] step={completed_step} unhealthy loss={loss_val:.4f} grad_norm={grad_norm:.2f}{scale_desc} "

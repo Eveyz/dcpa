@@ -507,6 +507,7 @@ class ScatterBridgeOut:
     s_tilde: torch.Tensor         # [P, T] float32
     mean_info: torch.Tensor       # [P, S] float32
     sem_norm: torch.Tensor        # [P, S] float32
+    prior_ce: Optional[torch.Tensor] = None  # [P, T] float32 cached causal prior CE (= info), avoids dup log_softmax
 
     def validate(self, P: int, T: int, S: int, d_s: int, D: int) -> None:
         checks = (

@@ -22,9 +22,10 @@ Global v3.3 red lines:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Iterator, Literal, Optional
 
 import torch
 import torch.nn as nn
@@ -90,6 +91,48 @@ class DCPAFlatForwardOutput:
         return {k: float(v) for k, v in zip(keys, vals)}
 
 
+class _G2CarrierStepAdapter:
+    """Callable G2 bridge enabling Hippocampus 2-slot eviction compaction & chunk-level weight hoisting."""
+
+    emits_two_slot_eviction: bool = True
+
+    def __init__(self, carrier_g2: ContractiveGraphCarrier) -> None:
+        self._carrier_g2 = carrier_g2
+        self._step_ctx: Optional[dict[str, Any]] = None
+
+    @contextlib.contextmanager
+    def chunk_context(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> Iterator[None]:
+        prev = self._step_ctx
+        self._step_ctx = self._carrier_g2.prepare_step_context(batch_size, device, dtype)
+        try:
+            yield
+        finally:
+            self._step_ctx = prev
+
+    def __call__(
+        self,
+        state: CarrierGraphState,
+        x_in: torch.Tensor,
+        reset: torch.Tensor,
+        valid: torch.Tensor,
+        pin_trig: torch.Tensor,
+        unpin_trig: torch.Tensor,
+    ) -> tuple[CarrierGraphState, CarrierGraphState, torch.Tensor, torch.Tensor, Any]:
+        next_state, prior_state, evict_weight, evict_target, _empty_write, _has_empty, slot_info = (
+            self._carrier_g2.step_single(
+                state=state,
+                x_in=x_in,
+                seg_reset=reset,
+                seg_valid=valid,
+                pin_trig=pin_trig,
+                unpin_trig=unpin_trig,
+                return_slot_info=True,
+                step_ctx=self._step_ctx,
+            )
+        )
+        return next_state, prior_state, evict_weight, evict_target, slot_info
+
+
 class DCPAModelFlat(nn.Module):
     """Top-level DCPA-Flat v3.3 architecture."""
 
@@ -131,6 +174,7 @@ class DCPAModelFlat(nn.Module):
         )
 
         self._init_top_weights()
+        self._g2_carrier_step_adapter = _G2CarrierStepAdapter(self.carrier_g2)
 
     def _init_top_weights(self) -> None:
         nn.init.normal_(self.bos_concept, std=0.02)
@@ -146,29 +190,6 @@ class DCPAModelFlat(nn.Module):
         """Parameter-free Unit-RMSNorm: norm = sqrt(D), O(1) per-dim MSE, immune to scale collapse."""
         xf = x.float()
         return xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-
-    def _g2_carrier_step_adapter(
-        self,
-        state: CarrierGraphState,
-        x_in: torch.Tensor,
-        reset: torch.Tensor,
-        valid: torch.Tensor,
-        pin_trig: torch.Tensor,
-        unpin_trig: torch.Tensor,
-    ) -> tuple[CarrierGraphState, CarrierGraphState, torch.Tensor, torch.Tensor, Any]:
-        """Bridge `ContractiveGraphCarrier.step_single(..., return_slot_info=True)` to `HippocampusFlat`."""
-        next_state, prior_state, evict_weight, evict_target, _empty_write, _has_empty, slot_info = (
-            self.carrier_g2.step_single(
-                state=state,
-                x_in=x_in,
-                seg_reset=reset,
-                seg_valid=valid,
-                pin_trig=pin_trig,
-                unpin_trig=unpin_trig,
-                return_slot_info=True,
-            )
-        )
-        return next_state, prior_state, evict_weight, evict_target, slot_info
 
     # ------------------------------------------------------------------
     # Plugin Hot-Mount & Stage Freeze Controls
@@ -405,15 +426,18 @@ class DCPAModelFlat(nn.Module):
         # 1. SGSCFlat + static S+1 overflow-protected prefix scatter bridge
         bridge: ScatterBridgeOut = self.sgsc(batch, tau_s=tau_s, forced_spikes=forced_spikes, grid_segs=S)
 
-        # Auxiliary SGSC causal byte prior loss (strictly masked over valid non-overflow bytes)
+        # Auxiliary SGSC causal byte prior loss (reuses cached `bridge.prior_ce` to avoid duplicate 134MB log_softmax!)
         with fp32_island(device):
             valid_byte = (batch.doc_id_byte >= 0) & (~bridge.byte_overflow)
             eff_w_byte = batch.loss_weight.float() * valid_byte.float()
-            prior_ce_raw = F.cross_entropy(
-                bridge.prior_logits.float().reshape(P * T, cfg.vocab_size),
-                batch.x_bytes.to(torch.long).reshape(P * T),
-                reduction="none",
-            ).view(P, T)
+            if bridge.prior_ce is not None:
+                prior_ce_raw = bridge.prior_ce.float()
+            else:
+                prior_ce_raw = F.cross_entropy(
+                    bridge.prior_logits.float().reshape(P * T, cfg.vocab_size),
+                    batch.x_bytes.to(torch.long).reshape(P * T),
+                    reduction="none",
+                ).view(P, T)
             loss_sgsc_prior = (prior_ce_raw * eff_w_byte).sum() / eff_w_byte.sum().clamp_min(1.0)
 
             # Spike rate regularization via STE: locks zero-loss equilibrium strictly to TRUE discrete

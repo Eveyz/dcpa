@@ -28,6 +28,7 @@ Global v3.3 hot-path red lines strictly enforced:
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Union
@@ -419,8 +420,14 @@ class HippocampusFlat(nn.Module):
     ) -> None:
         """Compile single fixed-shape `HIPR <-> Carrier G2` step for Stage 4-5 CUDA acceleration."""
         if hasattr(torch, "compile"):
+            use_compact = bool(getattr(carrier_step_fn, "emits_two_slot_eviction", False))
+
             def _bound_step(*args: Any) -> Any:
-                return self._interleaved_step_impl(*args, carrier_step_fn=carrier_step_fn)
+                return self._interleaved_step_impl(
+                    *args,
+                    carrier_step_fn=carrier_step_fn,
+                    compact_two_slot=use_compact,
+                )
 
             self._compiled_interleaved_step = torch.compile(_bound_step, **compile_kwargs)
             self._compiled_carrier_step_id = id(carrier_step_fn)
@@ -714,10 +721,10 @@ class HippocampusFlat(nn.Module):
         base_match: torch.Tensor,
         cur_doc_id: torch.Tensor,
         cur_step: Union[int, torch.Tensor],
-        intra_buf: IntraChunkWriteBuffer,
+        intra_buf: Optional[IntraChunkWriteBuffer],
         cur_doc_group: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Read `M^{C<-L} @ e_k` for all `K` slots & return `(old_c [P, K, D], e_dense [P, K, d_h])`."""
+        """Read `M^{C<-L} @ e_k` for `K_q` slots & return `(old_c [P, K_q, D], e_dense [P, K_q, d_h])`."""
         P, K, s = e_idx.shape
         D = self.cfg.d_concept
         d_h = self.cfg.d_h
@@ -732,6 +739,8 @@ class HippocampusFlat(nn.Module):
         )
 
         e_dense = torch.zeros((P, K, d_h), device=device, dtype=torch.float32).scatter_add(2, e_idx, e_val.float())
+        if intra_buf is None:
+            return old_base, e_dense
 
         C_buf = intra_buf.k_idx.shape[1]
         K_buf = intra_buf.k_idx.shape[2]
@@ -848,6 +857,139 @@ class HippocampusFlat(nn.Module):
             c_hip=c_hip,
         )
 
+    def _solve_step_writes(
+        self,
+        *,
+        elig_idx: torch.Tensor,
+        elig_val: torch.Tensor,
+        elig_f: torch.Tensor,
+        elig_eta: torch.Tensor,
+        ev_w: torch.Tensor,
+        ev_t: torch.Tensor,
+        prior_edges: torch.Tensor,
+        val_s: torch.Tensor,
+        w_thresh_t: torch.Tensor,
+        m_c_base: torch.Tensor,
+        base_active: torch.Tensor,
+        doc_s: torch.Tensor,
+        cur_step_t: Union[int, torch.Tensor],
+        intra_buf: Optional[IntraChunkWriteBuffer],
+        cur_doc_group: torch.Tensor,
+        eye_k: torch.Tensor,
+        slot_info: Any,
+        compact_two_slot: bool,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Compute step writes `(e_idx_w, e_val_w, delta_w, beta_w, ev_t_w, tgt_f_w, beta_full)`.
+
+        When `compact_two_slot=True` and `slot_info` provides sorted `"evict_pair"` `[P, 2]`
+        (`u* < v*`, guaranteed to contain 100% of non-zero `ev_w` entries for `ContractiveGraphCarrier`),
+        compacts `K -> 2` slots and solves the 2x2 unit-lower-triangular WY system in closed form
+        (`4x` smaller `e_dense`/`dg_sem`/write buffers, `64x` fewer `solve_triangular` FLOPs, bit-exact!).
+        Otherwise runs the general `K`-slot WY solver (supporting arbitrary multi-slot carriers).
+        """
+        P, K, s_act = elig_idx.shape
+        D = ev_t.shape[-1]
+        d_s = elig_f.shape[-1]
+        device = elig_idx.device
+
+        evict_pair: Optional[torch.Tensor] = None
+        if compact_two_slot and isinstance(slot_info, dict):
+            ep = slot_info.get("evict_pair", None)
+            if isinstance(ep, torch.Tensor) and ep.ndim == 2 and ep.shape[1] == 2:
+                evict_pair = ep.to(torch.int64)
+            else:
+                wi = slot_info.get("win_i", None)
+                wj = slot_info.get("win_j", None)
+                if isinstance(wi, torch.Tensor) and isinstance(wj, torch.Tensor):
+                    u_p = torch.minimum(wi.to(torch.int64), wj.to(torch.int64))
+                    v_p = torch.maximum(wi.to(torch.int64), wj.to(torch.int64))
+                    evict_pair = torch.stack([u_p, v_p], dim=-1)
+
+        if evict_pair is not None:
+            p_idx_s = evict_pair.unsqueeze(-1).expand(P, 2, s_act)
+            p_idx_d = evict_pair.unsqueeze(-1).expand(P, 2, D)
+            p_idx_ds = evict_pair.unsqueeze(-1).expand(P, 2, d_s)
+            d_r = prior_edges.shape[-1]
+
+            e_eta_w = elig_eta.gather(1, evict_pair)  # [P, 2]
+            ev_w_w = ev_w.gather(1, evict_pair)       # [P, 2]
+            ev_t_w = ev_t.gather(1, p_idx_d)          # [P, 2, D]
+            edges_w = prior_edges.gather(
+                1, evict_pair.view(P, 2, 1, 1).expand(P, 2, K, d_r)
+            )                                         # [P, 2, K, d_r]
+            e_idx_w = elig_idx.gather(1, p_idx_s)     # [P, 2, s]
+            e_val_w = elig_val.gather(1, p_idx_s)     # [P, 2, s]
+            tgt_f_w = elig_f.gather(1, p_idx_ds)      # [P, 2, d_s]
+
+            _, beta_w = self._compute_three_factor_beta(
+                elig_eta=e_eta_w,
+                evict_weight=ev_w_w,
+                evict_target=ev_t_w,
+                edges=edges_w,
+                valid=val_s,
+                write_threshold=w_thresh_t,
+            )  # [P, 2]
+
+            old_c, e_dense_w = self._read_c_from_base_and_buf_multi(
+                e_idx=e_idx_w,
+                e_val=e_val_w,
+                m_c_base=m_c_base,
+                base_match=base_active,
+                cur_doc_id=doc_s,
+                cur_step=cur_step_t,
+                intra_buf=intra_buf,
+                cur_doc_group=cur_doc_group,
+            )  # [P, 2, D], [P, 2, d_h]
+            rhs_c = beta_w.unsqueeze(-1) * (ev_t_w.float() - old_c)  # [P, 2, D]
+            # Exact closed-form 2x2 unit-lower-triangular WY solve (zero bmm, zero solve_triangular!)
+            g_10 = (e_dense_w[:, 0, :].gather(1, e_idx_w[:, 1, :]) * e_val_w[:, 1, :].float()).sum(dim=-1)  # [P]
+            l_10 = (beta_w[:, 1] * g_10).unsqueeze(-1)  # [P, 1]
+            delta_0 = rhs_c[:, 0, :]
+            delta_1 = rhs_c[:, 1, :] - l_10 * delta_0
+            delta_w = torch.stack([delta_0, delta_1], dim=1)  # [P, 2, D]
+            beta_full = torch.zeros((P, K), device=device, dtype=torch.float32).scatter(1, evict_pair, beta_w)
+            return e_idx_w, e_val_w, delta_w, beta_w, ev_t_w, tgt_f_w, beta_full
+
+        _, beta_s = self._compute_three_factor_beta(
+            elig_eta=elig_eta,
+            evict_weight=ev_w,
+            evict_target=ev_t,
+            edges=prior_edges,
+            valid=val_s,
+            write_threshold=w_thresh_t,
+        )
+        old_c, e_dense = self._read_c_from_base_and_buf_multi(
+            e_idx=elig_idx,
+            e_val=elig_val,
+            m_c_base=m_c_base,
+            base_match=base_active,
+            cur_doc_id=doc_s,
+            cur_step=cur_step_t,
+            intra_buf=intra_buf,
+            cur_doc_group=cur_doc_group,
+        )
+        rhs_c = beta_s.unsqueeze(-1) * (ev_t.float() - old_c)  # [P, K, D]
+        gram_c = torch.bmm(e_dense, e_dense.transpose(1, 2))   # [P, K, K]
+        l_c = torch.tril(beta_s.unsqueeze(-1) * gram_c, diagonal=-1)
+        if K <= 8:
+            l2 = torch.bmm(l_c, l_c)
+            l4 = torch.bmm(l2, l2)
+            inv_c = torch.bmm(torch.bmm(eye_k - l_c, eye_k + l2), eye_k + l4)
+            delta_c = torch.bmm(inv_c, rhs_c)  # [P, K, D]
+        else:
+            delta_c = torch.linalg.solve_triangular(
+                eye_k + l_c, rhs_c, upper=False, unitriangular=True
+            )  # [P, K, D]
+        return elig_idx, elig_val, delta_c, beta_s, ev_t, elig_f, beta_s
+
     def _interleaved_step_impl(
         self,
         g2_slots: torch.Tensor,
@@ -894,10 +1036,10 @@ class HippocampusFlat(nn.Module):
         w_thresh_t: torch.Tensor,
         *,
         carrier_step_fn: CarrierStepFn,
+        compact_two_slot: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Single fixed-shape causal `HIPR <-> Carrier G2` step (safe for `torch.compile(dynamic=False)`)."""
         P = int(x3_s.shape[0])
-        K = self.cfg.k_slots
         gamma = float(self.cfg.gamma_hip)
         device = x3_s.device
 
@@ -963,57 +1105,43 @@ class HippocampusFlat(nn.Module):
             unpin_s,
         )
 
-        # 4. Write-Before-Merge: 3-factor crystallization & exact K-slot WY Gated-Delta
+        # 4. Write-Before-Merge: 3-factor crystallization & WY Gated-Delta (2-slot compact or K-slot)
         with fp32_island(device):
-            _, beta_s = self._compute_three_factor_beta(
+            e_idx_w, e_val_w, delta_w, beta_w, ev_t_w, tgt_f_w, beta_full = self._solve_step_writes(
+                elig_idx=elig_idx,
+                elig_val=elig_val,
+                elig_f=elig_f,
                 elig_eta=elig_eta,
-                evict_weight=ev_w,
-                evict_target=ev_t,
-                edges=prior_g2.edges,
-                valid=val_s,
-                write_threshold=w_thresh_t,
-            )
-
-            old_c, e_dense = self._read_c_from_base_and_buf_multi(
-                e_idx=elig_idx,
-                e_val=elig_val,
+                ev_w=ev_w,
+                ev_t=ev_t,
+                prior_edges=prior_g2.edges,
+                val_s=val_s,
+                w_thresh_t=w_thresh_t,
                 m_c_base=m_c_base,
-                base_match=base_active,
-                cur_doc_id=doc_s,
-                cur_step=cur_step_t,
+                base_active=base_active,
+                doc_s=doc_s,
+                cur_step_t=cur_step_t,
                 intra_buf=intra_buf,
                 cur_doc_group=cur_doc_group,
+                eye_k=eye_k,
+                slot_info=slot_info,
+                compact_two_slot=compact_two_slot,
             )
-            rhs_c = beta_s.unsqueeze(-1) * (ev_t.float() - old_c)  # [P, K, D]
-            gram_c = torch.bmm(e_dense, e_dense.transpose(1, 2))   # [P, K, K]
-            l_c = torch.tril(beta_s.unsqueeze(-1) * gram_c, diagonal=-1)
-            if K <= 8:
-                l2 = torch.bmm(l_c, l_c)
-                l4 = torch.bmm(l2, l2)
-                inv_c = torch.bmm(torch.bmm(eye_k - l_c, eye_k + l2), eye_k + l4)
-                delta_c = torch.bmm(inv_c, rhs_c)  # [P, K, D]
-            else:
-                delta_c = torch.linalg.solve_triangular(
-                    eye_k + l_c, rhs_c, upper=False, unitriangular=True
-                )  # [P, K, D]
 
-            # Functional out-of-place update of fixed-shape intra-chunk buffer
-            buf_k_idx = torch.where(step_b4, elig_idx.unsqueeze(1), buf_k_idx)
-            buf_k_val = torch.where(step_b4, elig_val.unsqueeze(1), buf_k_val)
-            buf_delta = buf_delta + step_f4 * delta_c.unsqueeze(1)
-            buf_beta = buf_beta + step_f3 * beta_s.unsqueeze(1)
+            # Functional out-of-place update of fixed-shape intra-chunk buffer (for torch.compile)
+            buf_k_idx = torch.where(step_b4, e_idx_w.unsqueeze(1), buf_k_idx)
+            buf_k_val = torch.where(step_b4, e_val_w.unsqueeze(1), buf_k_val)
+            buf_delta = buf_delta + step_f4 * delta_w.unsqueeze(1)
+            buf_beta = buf_beta + step_f3 * beta_w.unsqueeze(1)
             buf_doc_id = torch.where(step_b2, doc_s.unsqueeze(1), buf_doc_id)
             buf_group = torch.where(step_b2, cur_doc_group.unsqueeze(1), buf_group)
-
-            # Snapshot pre-update elig_f for expression write events BEFORE eligibility update
-            tgt_f_s = elig_f
 
             # Update u_lex (exact commutative log-retention + end-of-step gamma_hip decay)
             u_lex = self._update_familiarity_step(
                 u=u_lex,
-                key_idx=elig_idx,
-                key_val=elig_val,
-                beta=beta_s,
+                key_idx=e_idx_w,
+                key_val=e_val_w,
+                beta=beta_w,
                 valid=val_s,
                 gamma_hip=gamma,
             )
@@ -1024,7 +1152,7 @@ class HippocampusFlat(nn.Module):
                 elig_val=elig_val,
                 elig_f=elig_f,
                 elig_eta=elig_eta,
-                beta=beta_s,
+                beta=beta_full,
                 evict_weight=ev_w,
                 psi_idx=psi_i_s,
                 psi_val=psi_v_s,
@@ -1059,13 +1187,14 @@ class HippocampusFlat(nn.Module):
             prior_g2.occ,
             ev_w.float(),
             ev_t,
+            ev_t_w,
             read_out.c_fused,
             read_out.prec_bu,
             read_out.c_hip,
             read_out.ach_signal,
             read_out.gamma_hip,
-            tgt_f_s,
-            beta_s,
+            tgt_f_w,
+            beta_w,
         )
 
     def _run_interleaved_chunk(
@@ -1101,53 +1230,19 @@ class HippocampusFlat(nn.Module):
         *,
         carrier_step_fn: CarrierStepFn,
         detach_chunk_base: bool,
+        compact_two_slot: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         P, Cc, D = x3_c.shape
-        K = self.cfg.k_slots
+        K_w = 2 if compact_two_slot else self.cfg.k_slots
         s_act = self.cfg.s_active
         d_h = self.cfg.d_h
         gamma = float(self.cfg.gamma_hip)
         device = x3_c.device
 
-        # Fixed-shape intra-chunk write buffer for M^{C<-L} (ZERO dynamic lists!)
-        buf_k_idx = torch.zeros((P, Cc, K, s_act), device=device, dtype=torch.int64)
-        buf_k_val = torch.zeros((P, Cc, K, s_act), device=device, dtype=torch.float32)
-        buf_delta = torch.zeros((P, Cc, K, D), device=device, dtype=torch.float32)
-        buf_beta = torch.zeros((P, Cc, K), device=device, dtype=torch.float32)
-        buf_doc_id = torch.full((P, Cc), EMPTY_DOC_SENTINEL, device=device, dtype=torch.int32)
-        buf_group = torch.full((P, Cc), -1, device=device, dtype=torch.int32)
         buf_step = torch.arange(Cc, device=device, dtype=torch.int64)
-        eye_c = torch.eye(Cc, device=device, dtype=torch.float32)
-        eye_c_bool = eye_c > 0.5
-
         orig_base_doc = base_doc_id
         base_active = torch.ones((P,), device=device, dtype=torch.bool)
         cur_doc_group = torch.zeros((P,), device=device, dtype=torch.int32)
-
-        # Align step-0 carry tensor requires_grad flags with step-1..Cc outputs so torch.compile compiles ONCE!
-        if torch.is_grad_enabled() and (
-            x3_c.requires_grad or self.alpha_1.requires_grad or self.alpha_q.requires_grad or g2_slots.requires_grad
-        ):
-            if not g2_slots.requires_grad:
-                g2_slots = g2_slots.detach().requires_grad_(True)
-            if not g2_edges.requires_grad:
-                g2_edges = g2_edges.detach().requires_grad_(True)
-            if not g2_occ.requires_grad:
-                g2_occ = g2_occ.detach().requires_grad_(True)
-            if not u_lex.requires_grad:
-                u_lex = u_lex.detach().requires_grad_(True)
-            if not elig_eta.requires_grad:
-                elig_eta = elig_eta.detach().requires_grad_(True)
-            if not buf_delta.requires_grad:
-                buf_delta = buf_delta.requires_grad_(True)
-            if not buf_beta.requires_grad:
-                buf_beta = buf_beta.requires_grad_(True)
-            if psi_v_c.requires_grad and not elig_val.requires_grad:
-                elig_val = elig_val.detach().requires_grad_(True)
-            if psi_v_c.requires_grad and not buf_k_val.requires_grad:
-                buf_k_val = buf_k_val.requires_grad_(True)
-            if f_stem_c.requires_grad and not elig_f.requires_grad:
-                elig_f = elig_f.detach().requires_grad_(True)
 
         use_compiled = (
             self._compiled_interleaved_step is not None
@@ -1159,6 +1254,7 @@ class HippocampusFlat(nn.Module):
         c_prior_occ: list[torch.Tensor] = []
         c_evict_w: list[torch.Tensor] = []
         c_evict_t: list[torch.Tensor] = []
+        c_evict_t_w: list[torch.Tensor] = []
         c_fused: list[torch.Tensor] = []
         c_prec_bu: list[torch.Tensor] = []
         c_hip: list[torch.Tensor] = []
@@ -1167,108 +1263,346 @@ class HippocampusFlat(nn.Module):
         c_target_f: list[torch.Tensor] = []
         c_beta: list[torch.Tensor] = []
 
-        for s_loc in range(Cc):
-            step_args = (
-                g2_slots,
-                g2_edges,
-                g2_occ,
-                g2_pinned,
-                m_c_base,
-                m_l_base,
-                u_lex,
-                u_sem,
-                orig_base_doc,
-                base_active,
-                cur_doc_group,
-                elig_idx,
-                elig_val,
-                elig_f,
-                elig_eta,
-                buf_k_idx,
-                buf_k_val,
-                buf_delta,
-                buf_beta,
-                buf_doc_id,
-                buf_group,
-                buf_step,
-                eye_k,
-                doc_c[:, s_loc],
-                rst_c[:, s_loc],
-                val_c[:, s_loc],
-                pin_c[:, s_loc],
-                unpin_c[:, s_loc],
-                x3_c[:, s_loc, :],
-                f_stem_c[:, s_loc, :],
-                sem_norm_c[:, s_loc],
-                mean_info_c[:, s_loc],
-                psi_i_c[:, s_loc, :],
-                psi_v_c[:, s_loc, :],
-                pi_cort_c[:, s_loc, :],
-                gamma_slow_c[:, s_loc],
-                buf_step[s_loc],
-                eye_c_bool[s_loc].view(1, Cc, 1, 1),
-                eye_c_bool[s_loc].view(1, Cc),
-                eye_c[s_loc].view(1, Cc, 1, 1),
-                eye_c[s_loc].view(1, Cc, 1),
-                w_thresh_t,
-            )
-            if use_compiled:
-                res = self._compiled_interleaved_step(*step_args)
+        if use_compiled:
+            # Fixed-shape functional buffer path for `torch.compile(dynamic=False)`
+            buf_k_idx = torch.zeros((P, Cc, K_w, s_act), device=device, dtype=torch.int64)
+            buf_k_val = torch.zeros((P, Cc, K_w, s_act), device=device, dtype=torch.float32)
+            buf_delta = torch.zeros((P, Cc, K_w, D), device=device, dtype=torch.float32)
+            buf_beta = torch.zeros((P, Cc, K_w), device=device, dtype=torch.float32)
+            buf_doc_id = torch.full((P, Cc), EMPTY_DOC_SENTINEL, device=device, dtype=torch.int32)
+            buf_group = torch.full((P, Cc), -1, device=device, dtype=torch.int32)
+            eye_c = torch.eye(Cc, device=device, dtype=torch.float32)
+            eye_c_bool = eye_c > 0.5
+
+            if torch.is_grad_enabled() and (
+                x3_c.requires_grad or self.alpha_1.requires_grad or self.alpha_q.requires_grad or g2_slots.requires_grad
+            ):
+                if not g2_slots.requires_grad:
+                    g2_slots = g2_slots.detach().requires_grad_(True)
+                if not g2_edges.requires_grad:
+                    g2_edges = g2_edges.detach().requires_grad_(True)
+                if not g2_occ.requires_grad:
+                    g2_occ = g2_occ.detach().requires_grad_(True)
+                if not u_lex.requires_grad:
+                    u_lex = u_lex.detach().requires_grad_(True)
+                if not elig_eta.requires_grad:
+                    elig_eta = elig_eta.detach().requires_grad_(True)
+                if not buf_delta.requires_grad:
+                    buf_delta = buf_delta.requires_grad_(True)
+                if not buf_beta.requires_grad:
+                    buf_beta = buf_beta.requires_grad_(True)
+                if psi_v_c.requires_grad and not elig_val.requires_grad:
+                    elig_val = elig_val.detach().requires_grad_(True)
+                if psi_v_c.requires_grad and not buf_k_val.requires_grad:
+                    buf_k_val = buf_k_val.requires_grad_(True)
+                if f_stem_c.requires_grad and not elig_f.requires_grad:
+                    elig_f = elig_f.detach().requires_grad_(True)
+
+            for s_loc in range(Cc):
+                res = self._compiled_interleaved_step(
+                    g2_slots,
+                    g2_edges,
+                    g2_occ,
+                    g2_pinned,
+                    m_c_base,
+                    m_l_base,
+                    u_lex,
+                    u_sem,
+                    orig_base_doc,
+                    base_active,
+                    cur_doc_group,
+                    elig_idx,
+                    elig_val,
+                    elig_f,
+                    elig_eta,
+                    buf_k_idx,
+                    buf_k_val,
+                    buf_delta,
+                    buf_beta,
+                    buf_doc_id,
+                    buf_group,
+                    buf_step,
+                    eye_k,
+                    doc_c[:, s_loc],
+                    rst_c[:, s_loc],
+                    val_c[:, s_loc],
+                    pin_c[:, s_loc],
+                    unpin_c[:, s_loc],
+                    x3_c[:, s_loc, :],
+                    f_stem_c[:, s_loc, :],
+                    sem_norm_c[:, s_loc],
+                    mean_info_c[:, s_loc],
+                    psi_i_c[:, s_loc, :],
+                    psi_v_c[:, s_loc, :],
+                    pi_cort_c[:, s_loc, :],
+                    gamma_slow_c[:, s_loc],
+                    buf_step[s_loc],
+                    eye_c_bool[s_loc].view(1, Cc, 1, 1),
+                    eye_c_bool[s_loc].view(1, Cc),
+                    eye_c[s_loc].view(1, Cc, 1, 1),
+                    eye_c[s_loc].view(1, Cc, 1),
+                    w_thresh_t,
+                )
+                (
+                    g2_slots,
+                    g2_edges,
+                    g2_occ,
+                    g2_pinned,
+                    base_active,
+                    cur_doc_group,
+                    u_lex,
+                    elig_idx,
+                    elig_val,
+                    elig_f,
+                    elig_eta,
+                    buf_k_idx,
+                    buf_k_val,
+                    buf_delta,
+                    buf_beta,
+                    buf_doc_id,
+                    buf_group,
+                    pr_slots,
+                    pr_edges,
+                    pr_occ,
+                    ev_w_s,
+                    ev_t_s,
+                    ev_t_w_s,
+                    cf_s,
+                    pb_s,
+                    ch_s,
+                    ach_s,
+                    gh_s,
+                    tf_s,
+                    b_s,
+                ) = res
+                c_prior_slots.append(pr_slots)
+                c_prior_edges.append(pr_edges)
+                c_prior_occ.append(pr_occ)
+                c_evict_w.append(ev_w_s)
+                c_evict_t.append(ev_t_s)
+                c_evict_t_w.append(ev_t_w_s)
+                c_fused.append(cf_s)
+                c_prec_bu.append(pb_s)
+                c_hip.append(ch_s)
+                c_ach.append(ach_s)
+                c_gamma_hip.append(gh_s)
+                c_target_f.append(tf_s)
+                c_beta.append(b_s)
+        else:
+            # Eager / checkpointed / inference fast path:
+            # - Zero 32x full `[P, Cc, K, D]` functional copy bomb!
+            # - Inference writes directly in-place into `[P, Cc, K_w, D]` and slices zero-copy `[:, :s_loc]`.
+            # - Training accumulates compact `[P, K_w, D]` step tensors and reads strictly active prefix `0..s_loc-1`.
+            # - Optional chunk-level carrier context hoisting avoids 32x per-chunk weight concatenations.
+            grad_on = torch.is_grad_enabled()
+            if not grad_on:
+                buf_k_idx = torch.zeros((P, Cc, K_w, s_act), device=device, dtype=torch.int64)
+                buf_doc_id = torch.full((P, Cc), EMPTY_DOC_SENTINEL, device=device, dtype=torch.int32)
+                buf_group = torch.full((P, Cc), -1, device=device, dtype=torch.int32)
+                buf_k_val = torch.zeros((P, Cc, K_w, s_act), device=device, dtype=torch.float32)
+                buf_delta = torch.zeros((P, Cc, K_w, D), device=device, dtype=torch.float32)
+                buf_beta = torch.zeros((P, Cc, K_w), device=device, dtype=torch.float32)
             else:
-                res = self._interleaved_step_impl(*step_args, carrier_step_fn=carrier_step_fn)
+                step_k_idx_list: list[torch.Tensor] = []
+                step_k_val_list: list[torch.Tensor] = []
+                step_delta_list: list[torch.Tensor] = []
+                step_beta_list: list[torch.Tensor] = []
+                step_doc_id_list: list[torch.Tensor] = []
+                step_group_list: list[torch.Tensor] = []
 
-            (
-                g2_slots,
-                g2_edges,
-                g2_occ,
-                g2_pinned,
-                base_active,
-                cur_doc_group,
-                u_lex,
-                elig_idx,
-                elig_val,
-                elig_f,
-                elig_eta,
-                buf_k_idx,
-                buf_k_val,
-                buf_delta,
-                buf_beta,
-                buf_doc_id,
-                buf_group,
-                pr_slots,
-                pr_edges,
-                pr_occ,
-                ev_w_s,
-                ev_t_s,
-                cf_s,
-                pb_s,
-                ch_s,
-                ach_s,
-                gh_s,
-                tf_s,
-                b_s,
-            ) = res
+            ctx_factory = getattr(carrier_step_fn, "chunk_context", None)
+            chunk_ctx = ctx_factory(P, device, x3_c.dtype) if callable(ctx_factory) else contextlib.nullcontext()
+            with chunk_ctx:
+                for s_loc in range(Cc):
+                    doc_s = doc_c[:, s_loc]
+                    rst_s = rst_c[:, s_loc]
+                    val_s = val_c[:, s_loc]
+                    pin_s = pin_c[:, s_loc]
+                    unpin_s = unpin_c[:, s_loc]
+                    x3_s = x3_c[:, s_loc, :]
+                    f_stem_s = f_stem_c[:, s_loc, :]
+                    sem_norm_s = sem_norm_c[:, s_loc]
+                    mean_info_s = mean_info_c[:, s_loc]
+                    psi_i_s = psi_i_c[:, s_loc, :]
+                    psi_v_s = psi_v_c[:, s_loc, :]
+                    pi_cort_s = pi_cort_c[:, s_loc, :]
+                    gamma_slow_s = gamma_slow_c[:, s_loc]
+                    cur_step_t = buf_step[s_loc]
 
-            c_prior_slots.append(pr_slots)
-            c_prior_edges.append(pr_edges)
-            c_prior_occ.append(pr_occ)
-            c_evict_w.append(ev_w_s)
-            c_evict_t.append(ev_t_s)
-            c_fused.append(cf_s)
-            c_prec_bu.append(pb_s)
-            c_hip.append(ch_s)
-            c_ach.append(ach_s)
-            c_gamma_hip.append(gh_s)
-            c_target_f.append(tf_s)
-            c_beta.append(b_s)
+                    # 1. Lazy doc-boundary masking/reset on seg_reset (zero cross-doc bleed!)
+                    base_active = base_active & (~rst_s) & (doc_s == orig_base_doc)
+                    cur_doc_group = cur_doc_group + rst_s.to(torch.int32)
 
-        # Per-chunk batched semantic DG for expression write keys (peak VRAM <= 1 chunk)
+                    rst_1 = rst_s.unsqueeze(-1)
+                    rst_2 = rst_s.view(P, 1, 1)
+                    u_lex = torch.where(rst_1, torch.zeros_like(u_lex), u_lex)
+                    elig_idx = torch.where(rst_2, torch.zeros_like(elig_idx), elig_idx)
+                    elig_val = torch.where(rst_2, torch.zeros_like(elig_val), elig_val)
+                    elig_f = torch.where(rst_2, torch.zeros_like(elig_f), elig_f)
+                    elig_eta = torch.where(rst_1, torch.zeros_like(elig_eta), elig_eta)
+
+                    chunk_state_view = HippocampusChunkState(
+                        m_c_base=m_c_base,
+                        m_l_base=m_l_base,
+                        u_lex=u_lex,
+                        u_sem=u_sem,
+                        base_doc_id=orig_base_doc,
+                        elig_idx=elig_idx,
+                        elig_val=elig_val,
+                        elig_f=elig_f,
+                        elig_eta=elig_eta,
+                    )
+                    if s_loc == 0:
+                        intra_buf: Optional[IntraChunkWriteBuffer] = None
+                    elif not grad_on:
+                        intra_buf = IntraChunkWriteBuffer(
+                            k_idx=buf_k_idx[:, :s_loc],
+                            k_val=buf_k_val[:, :s_loc],
+                            delta=buf_delta[:, :s_loc],
+                            write_doc_id=buf_doc_id[:, :s_loc],
+                            write_step=buf_step[:s_loc],
+                            write_group=buf_group[:, :s_loc],
+                            beta=buf_beta[:, :s_loc],
+                        )
+                    else:
+                        intra_buf = IntraChunkWriteBuffer(
+                            k_idx=torch.stack(step_k_idx_list, dim=1),
+                            k_val=torch.stack(step_k_val_list, dim=1),
+                            delta=torch.stack(step_delta_list, dim=1),
+                            write_doc_id=torch.stack(step_doc_id_list, dim=1),
+                            write_step=buf_step[:s_loc],
+                            write_group=torch.stack(step_group_list, dim=1),
+                            beta=torch.stack(step_beta_list, dim=1),
+                        )
+
+                    # 2. HIPR comprehension read using m_c_base + strictly prior (< s_loc) writes
+                    read_out = self.read_comprehension_from_state(
+                        psi_idx=psi_i_s,
+                        psi_val=psi_v_s,
+                        c_slow=x3_s,
+                        sem_norm=sem_norm_s,
+                        mean_info=mean_info_s,
+                        cur_doc_id=doc_s,
+                        cur_step=cur_step_t,
+                        chunk_state=chunk_state_view,
+                        intra_buf=intra_buf,
+                        base_active_mask=base_active,
+                        cur_doc_group=cur_doc_group,
+                        u_lex_override=u_lex,
+                        pi_cort_override=pi_cort_s,
+                        gamma_slow_override=gamma_slow_s,
+                    )
+
+                    # 3. Advance Carrier G2 one step with fused concept (strictly causal G2_prior!)
+                    cur_g2_in = CarrierGraphState(slots=g2_slots, edges=g2_edges, occ=g2_occ, slot0_pinned=g2_pinned)
+                    cur_g2, prior_g2, ev_w, ev_t, slot_info = carrier_step_fn(
+                        cur_g2_in,
+                        read_out.c_fused,
+                        rst_s,
+                        val_s,
+                        pin_s,
+                        unpin_s,
+                    )
+                    g2_slots, g2_edges, g2_occ, g2_pinned = (
+                        cur_g2.slots,
+                        cur_g2.edges,
+                        cur_g2.occ,
+                        cur_g2.slot0_pinned,
+                    )
+
+                    # 4. Write-Before-Merge: 3-factor crystallization & WY Gated-Delta (2-slot compact or K-slot)
+                    with fp32_island(device):
+                        e_idx_w, e_val_w, delta_w, beta_w, ev_t_w, tgt_f_w, beta_full = self._solve_step_writes(
+                            elig_idx=elig_idx,
+                            elig_val=elig_val,
+                            elig_f=elig_f,
+                            elig_eta=elig_eta,
+                            ev_w=ev_w,
+                            ev_t=ev_t,
+                            prior_edges=prior_g2.edges,
+                            val_s=val_s,
+                            w_thresh_t=w_thresh_t,
+                            m_c_base=m_c_base,
+                            base_active=base_active,
+                            doc_s=doc_s,
+                            cur_step_t=cur_step_t,
+                            intra_buf=intra_buf,
+                            cur_doc_group=cur_doc_group,
+                            eye_k=eye_k,
+                            slot_info=slot_info,
+                            compact_two_slot=compact_two_slot,
+                        )
+
+                        # Record step into intra-chunk buffer without full-chunk copies (autograd-safe!)
+                        if not grad_on:
+                            buf_k_idx[:, s_loc] = e_idx_w
+                            buf_doc_id[:, s_loc] = doc_s
+                            buf_group[:, s_loc] = cur_doc_group
+                            buf_k_val[:, s_loc] = e_val_w
+                            buf_delta[:, s_loc] = delta_w
+                            buf_beta[:, s_loc] = beta_w
+                        else:
+                            step_k_idx_list.append(e_idx_w)
+                            step_k_val_list.append(e_val_w)
+                            step_delta_list.append(delta_w)
+                            step_beta_list.append(beta_w)
+                            step_doc_id_list.append(doc_s)
+                            step_group_list.append(cur_doc_group)
+
+                        u_lex = self._update_familiarity_step(
+                            u=u_lex,
+                            key_idx=e_idx_w,
+                            key_val=e_val_w,
+                            beta=beta_w,
+                            valid=val_s,
+                            gamma_hip=gamma,
+                        )
+                        elig_idx, elig_val, elig_f, elig_eta = self._update_eligibility_after_write(
+                            elig_idx=elig_idx,
+                            elig_val=elig_val,
+                            elig_f=elig_f,
+                            elig_eta=elig_eta,
+                            beta=beta_full,
+                            evict_weight=ev_w,
+                            psi_idx=psi_i_s,
+                            psi_val=psi_v_s,
+                            f_cur=f_stem_s,
+                            ach=read_out.ach_signal,
+                            valid=val_s,
+                            next_slots=g2_slots,
+                            x_in=read_out.c_fused,
+                            slot_assign_or_merge_info=slot_info,
+                        )
+
+                    c_prior_slots.append(prior_g2.slots)
+                    c_prior_edges.append(prior_g2.edges)
+                    c_prior_occ.append(prior_g2.occ)
+                    c_evict_w.append(ev_w.float())
+                    c_evict_t.append(ev_t)
+                    c_evict_t_w.append(ev_t_w)
+                    c_fused.append(read_out.c_fused)
+                    c_prec_bu.append(read_out.prec_bu)
+                    c_hip.append(read_out.c_hip)
+                    c_ach.append(read_out.ach_signal)
+                    c_gamma_hip.append(read_out.gamma_hip)
+                    c_target_f.append(tgt_f_w)
+                    c_beta.append(beta_w)
+
+            if grad_on:
+                buf_k_idx = torch.stack(step_k_idx_list, dim=1)
+                buf_k_val = torch.stack(step_k_val_list, dim=1)
+                buf_delta = torch.stack(step_delta_list, dim=1)
+                buf_doc_id = torch.stack(step_doc_id_list, dim=1)
+                buf_group = torch.stack(step_group_list, dim=1)
+
+        # Per-chunk batched semantic DG for expression write keys (4x smaller when compact_two_slot=True!)
         chunk_ev_t_stacked = torch.stack(c_evict_t, dim=1)  # [P, Cc, K, D]
-        phi_i_c, phi_v_c = self.dg.dg_sem(chunk_ev_t_stacked)  # [P, Cc, K, s]
+        chunk_ev_t_w_stacked = torch.stack(c_evict_t_w, dim=1) if compact_two_slot else chunk_ev_t_stacked
+        phi_i_c, phi_v_c = self.dg.dg_sem(chunk_ev_t_w_stacked)  # [P, Cc, K_w, s]
 
         # Chunk-end fold into m_c_base ONLY for writes matching the lane's ending doc & group
         with fp32_island(device):
-            M = Cc * K
+            M = Cc * K_w
             last_doc = doc_c[:, Cc - 1]
             last_grp = cur_doc_group
             base_survives = base_active & (last_doc == orig_base_doc)
@@ -1277,9 +1611,9 @@ class HippocampusFlat(nn.Module):
             k_dense_c = torch.zeros((P, M, d_h), device=device, dtype=torch.float32).scatter_add(
                 2, buf_k_idx.reshape(P, M, s_act), buf_k_val.reshape(P, M, s_act)
             )
-            doc_m = buf_doc_id.unsqueeze(2).expand(P, Cc, K).reshape(P, M)
-            grp_m = buf_group.unsqueeze(2).expand(P, Cc, K).reshape(P, M)
-            step_m = buf_step.unsqueeze(1).expand(Cc, K).reshape(M)
+            doc_m = buf_doc_id.unsqueeze(2).expand(P, Cc, K_w).reshape(P, M)
+            grp_m = buf_group.unsqueeze(2).expand(P, Cc, K_w).reshape(P, M)
+            step_m = buf_step.unsqueeze(1).expand(Cc, K_w).reshape(M)
 
             fold_mask = ((doc_m == last_doc.unsqueeze(1)) & (grp_m == last_grp.unsqueeze(1))).to(torch.float32)
             fold_decay = torch.pow(gamma, (Cc - step_m).to(torch.float32))
@@ -1337,6 +1671,7 @@ class HippocampusFlat(nn.Module):
         detach_chunk_base: bool = True,
         update_homeostasis: bool = False,
         use_checkpoint: bool = False,
+        compact_two_slot: Optional[bool] = None,
     ) -> HippocampusInterleavedOut:
         """R4 `HIPR <-> Carrier G2` causal chunk-interleaved forward scan (`C = cfg.hip_chunk_size`)."""
         P, S, D = x3.shape
@@ -1469,12 +1804,18 @@ class HippocampusFlat(nn.Module):
         all_beta: list[torch.Tensor] = []
 
         do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
+        use_compact = (
+            bool(getattr(carrier_step_fn, "emits_two_slot_eviction", False))
+            if compact_two_slot is None
+            else bool(compact_two_slot)
+        )
 
         def _chunk_fn(*c_args: torch.Tensor) -> tuple[torch.Tensor, ...]:
             return self._run_interleaved_chunk(
                 *c_args,
                 carrier_step_fn=carrier_step_fn,
                 detach_chunk_base=detach_chunk_base,
+                compact_two_slot=use_compact,
             )
 
         for s0 in range(0, S, C):
@@ -1636,7 +1977,7 @@ class HippocampusFlat(nn.Module):
         device = q_concept.device
         d_s = self.cfg.d_s
         d_h = self.cfg.d_h
-        K = self.cfg.k_slots
+        K_w = int(write_events.beta.shape[2])
         s_act = self.cfg.s_active
         C = int(self.cfg.hip_chunk_size)
         gamma = float(self.cfg.gamma_hip)
@@ -1668,7 +2009,7 @@ class HippocampusFlat(nn.Module):
             for s0 in range(0, S, C):
                 s1 = min(s0 + C, S)
                 Cc = s1 - s0
-                M = Cc * K
+                M = Cc * K_w
 
                 q_c = q_concept[:, s0:s1, :]
                 doc_c = seg_doc_id[:, s0:s1]
@@ -1694,11 +2035,11 @@ class HippocampusFlat(nn.Module):
                 )
 
                 step_idx_c = torch.arange(Cc, device=device, dtype=torch.int64)
-                write_step = step_idx_c.unsqueeze(1).expand(Cc, K).reshape(M)
+                write_step = step_idx_c.unsqueeze(1).expand(Cc, K_w).reshape(M)
                 base_decay_c = torch.pow(gamma, step_idx_c.to(torch.float32))
                 base_decay_m = torch.pow(gamma, write_step.to(torch.float32))
 
-                use_base_m = use_base.unsqueeze(2).expand(P, Cc, K).reshape(P, M).to(torch.float32)
+                use_base_m = use_base.unsqueeze(2).expand(P, Cc, K_w).reshape(P, M).to(torch.float32)
                 old_base_m = torch.bmm(k_dense, m_l_base) * (use_base_m * base_decay_m.unsqueeze(0)).unsqueeze(-1)
 
                 beta_m = (beta_c.float() * val_c.to(torch.float32).unsqueeze(-1)).reshape(P, M)
@@ -1707,8 +2048,8 @@ class HippocampusFlat(nn.Module):
 
                 # Doc-isolated strictly lower-triangular Gram system (I + L) Delta = B
                 gram_kk = torch.bmm(k_dense, k_dense.transpose(1, 2))  # [P, M, M]
-                doc_m = doc_c.unsqueeze(2).expand(P, Cc, K).reshape(P, M)
-                grp_m = doc_group.unsqueeze(2).expand(P, Cc, K).reshape(P, M)
+                doc_m = doc_c.unsqueeze(2).expand(P, Cc, K_w).reshape(P, M)
+                grp_m = doc_group.unsqueeze(2).expand(P, Cc, K_w).reshape(P, M)
                 same_doc_mm = (doc_m.unsqueeze(2) == doc_m.unsqueeze(1)) & (grp_m.unsqueeze(2) == grp_m.unsqueeze(1))
                 step_diff_mm = (write_step.unsqueeze(1) - write_step.unsqueeze(0)).clamp_min(0).to(torch.float32)
                 decay_mm = torch.pow(gamma, step_diff_mm)

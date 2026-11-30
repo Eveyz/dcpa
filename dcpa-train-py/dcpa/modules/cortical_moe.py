@@ -51,6 +51,12 @@ from dcpa.interfaces import (
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.rope import apply_concept_rope_2d
+from dcpa.ops.triton_fused import (
+    fused_masked_swiglu,
+    fused_moe_unpermute_residual,
+    fused_swiglu_inplace_left,
+    fused_window_graph_attn,
+)
 
 _GROUPED_MM_OP: Any = getattr(F, "grouped_mm", getattr(torch, "_grouped_mm", None))
 _SM80_GROUPED_MM_CACHE: dict[int, bool] = {}
@@ -300,6 +306,9 @@ class DecoupledPluggableMoE(nn.Module):
         self,
         x: torch.Tensor,
         sample_mask: Optional[torch.Tensor] = None,
+        *,
+        x_norm: Optional[torch.Tensor] = None,
+        inplace_x: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass: `x [N, D]` -> `(y [N, D], expert_counts [E] fp32)`."""
         N, D = x.shape
@@ -307,11 +316,10 @@ class DecoupledPluggableMoE(nn.Module):
         E = self.num_experts
         top_k = self.top_k
 
-        x_n = self.norm(x)
+        x_n = self.norm(x) if x_norm is None else x_norm
 
-        # 1. Always-on Shared SwiGLU Expert
-        s_g, s_u = self.shared_w_gu(x_n).chunk(2, dim=-1)
-        y_shared = self.shared_w_d(F.silu(s_g) * s_u)
+        # 1. Always-on Shared SwiGLU Expert (in-place left-half SwiGLU on CUDA+Triton inference)
+        y_shared = self.shared_w_d(fused_swiglu_inplace_left(self.shared_w_gu(x_n)))
 
         # 2. Base Router (fp32 island): b_bal used ONLY for selection, NEVER multiplied into gate!
         with fp32_island(dev):
@@ -362,16 +370,8 @@ class DecoupledPluggableMoE(nn.Module):
                 active_row = (e_sorted < E).unsqueeze(-1)
                 x_in_gmm = torch.where(active_row, x_sorted, torch.zeros_like(x_sorted))
                 gu_raw = _GROUPED_MM_OP(x_in_gmm, w_gu_t, offs=offs)
-                gu_out = torch.where(active_row, gu_raw, torch.zeros_like(gu_raw))
-                g_r, u_r = gu_out.chunk(2, dim=-1)
-                act_r = torch.where(active_row, F.silu(g_r) * u_r, torch.zeros_like(g_r)).contiguous()
+                act_r = fused_masked_swiglu(gu_raw, active_row=active_row)
                 y_raw = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
-                y_sorted = torch.where(active_row, y_raw, torch.zeros_like(y_raw))
-                gate_sorted = torch.where(
-                    active_row,
-                    g_base.reshape(-1)[perm].unsqueeze(-1),
-                    torch.zeros((N * top_k, 1), device=dev, dtype=torch.float32),
-                )
             else:
                 perm = torch.argsort(flat_e_raw, stable=True)
                 e_sorted = flat_e_raw[perm]
@@ -382,14 +382,17 @@ class DecoupledPluggableMoE(nn.Module):
                 )
                 offs = torch.cumsum(cnt, dim=0, dtype=torch.int32)
                 gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
-                g_r, u_r = gu_out.chunk(2, dim=-1)
-                act_r = (F.silu(g_r) * u_r).contiguous()
-                y_sorted = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
-                gate_sorted = g_base.reshape(-1)[perm].unsqueeze(-1)
-            y_routed = (
-                torch.zeros((N, D), device=dev, dtype=torch.float32)
-                .index_add(0, tok_sorted, y_sorted.float() * gate_sorted)
-                .to(x.dtype)
+                act_r = fused_masked_swiglu(gu_out, active_row=None)
+                y_raw = _GROUPED_MM_OP(act_r, w_d_t, offs=offs)
+            # Atomic-free Triton gather-unpermute + 3-way residual add on CUDA inference; exact fallback otherwise
+            y_base = fused_moe_unpermute_residual(
+                x,
+                y_shared,
+                y_raw,
+                perm,
+                g_base,
+                sample_mask=sample_mask,
+                inplace_x=inplace_x,
             )
         elif (
             not self.training
@@ -412,14 +415,14 @@ class DecoupledPluggableMoE(nn.Module):
                 yk = torch.bmm((F.silu(gk) * uk).unsqueeze(1), w_d_f[e_ids].transpose(1, 2)).squeeze(1)
                 y_routed_f = y_routed_f + g_base[:, k_i : k_i + 1] * yk
             y_routed = y_routed_f.to(x.dtype)
+            y_base = x + y_shared + y_routed
         else:
             gate_full = torch.zeros((N, E), device=dev, dtype=torch.float32).scatter_add(1, top_idx, g_base)
             x_e = x_n.unsqueeze(0).expand(E, -1, -1)  # [E, N, D]
             g_all, u_all = torch.bmm(x_e, w_gu_t).chunk(2, dim=-1)
             y_all = torch.bmm(F.silu(g_all) * u_all, w_d_t)  # [E, N, D]
             y_routed = torch.einsum("ne,end->nd", gate_full, y_all.float()).to(x.dtype)
-
-        y_base = x + y_shared + y_routed
+            y_base = x + y_shared + y_routed
 
         # 4. Orthogonal Additive Dead-Zone Plugin Pool (0.0 bit-exact drift when inactive!)
         if len(self._plugin_packs) == 0:
@@ -567,45 +570,76 @@ class PreG1CorticalLayer(nn.Module):
 
             seg_pos = torch.arange(S, device=dev, dtype=torch.int64).unsqueeze(0).expand(P, S)
             q_rot = apply_concept_rope_2d(
-                q, seg_pos, seg_end_depth, theta_base=self.cfg.rope_theta_concept, scope_period=self.cfg.rope_period
+                q,
+                seg_pos,
+                seg_end_depth,
+                theta_base=self.cfg.rope_theta_concept,
+                scope_period=self.cfg.rope_period,
+                inplace=True,
             )
             k_rot = apply_concept_rope_2d(
-                k, seg_pos, seg_end_depth, theta_base=self.cfg.rope_theta_concept, scope_period=self.cfg.rope_period
+                k,
+                seg_pos,
+                seg_end_depth,
+                theta_base=self.cfg.rope_theta_concept,
+                scope_period=self.cfg.rope_period,
+                inplace=True,
             )
 
-            # Chunk within each lane `[P, Nc, H, W, Dh]` — NEVER cross lane boundaries!
-            q_t = q_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)  # [P, Nc, H, W, Dh]
-            k_t = k_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
-            v_t = v.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
-            doc_t = seg_doc_id.view(P, n_chunks, W)
-            val_t = seg_valid.bool().view(P, n_chunks, W)
-
-            z_kv = torch.zeros((P, 1, H, W, Dh), device=dev, dtype=k_t.dtype)
-            k_2w = torch.cat([torch.cat([z_kv, k_t[:, :-1]], dim=1), k_t], dim=3)  # [P, Nc, H, 2W, Dh]
-            v_2w = torch.cat([torch.cat([z_kv.to(v_t.dtype), v_t[:, :-1]], dim=1), v_t], dim=3)
-            neg_d = torch.full((P, 1, W), -1, device=dev, dtype=doc_t.dtype)
-            doc_2w = torch.cat([torch.cat([neg_d, doc_t[:, :-1]], dim=1), doc_t], dim=2)  # [P, Nc, 2W]
-
-            q_loc = torch.arange(W, device=dev, dtype=torch.int64) + W
-            k_loc = torch.arange(2 * W, device=dev, dtype=torch.int64)
-            diff = q_loc.unsqueeze(1) - k_loc.unsqueeze(0)  # [W, 2W]
-            in_win = (diff >= 0) & (diff < W)
-            same_doc = (doc_t.unsqueeze(-1) == doc_2w.unsqueeze(-2)) & (doc_t.unsqueeze(-1) >= 0) & val_t.unsqueeze(-1)
-            valid = same_doc & in_win.view(1, 1, W, 2 * W)
-            # Safe self-diagonal fallback for padded invalid rows to prevent 0/0 NaN
-            diag_fb = (diff == 0).view(1, 1, W, 2 * W) & (~val_t.unsqueeze(-1) | (doc_t.unsqueeze(-1) < 0))
-            mask = (valid | diag_fb).unsqueeze(2)  # [P, Nc, 1, W, 2W]
-
             scale = 1.0 / math.sqrt(float(Dh))
-            # Keep Q@K^T & Attn@V on native BF16/FP32 Tensor Cores; keep mask + softmax strictly FP32
-            scores_raw = torch.matmul(q_t, k_2w.transpose(-2, -1))
-            with fp32_island(dev):
-                scores = scores_raw.float() * scale
-                scores = torch.where(mask, scores, torch.full_like(scores, -1.0e9))
-                attn = F.softmax(scores, dim=-1)
-            ctx_t = torch.matmul(attn.to(orig_dtype), v_2w)  # [P, Nc, H, W, Dh]
-            ctx = ctx_t.permute(0, 1, 3, 2, 4).reshape(P, S, D).to(orig_dtype)
-            x = x + self.w_o(ctx)
+            ctx_fused = fused_window_graph_attn(
+                q_rot,
+                k_rot,
+                v,
+                seg_doc_id,
+                seg_valid,
+                window_size=W,
+                scale=scale,
+                strict_past=False,
+            )
+            if ctx_fused is not None:
+                ctx = ctx_fused.reshape(P, S, D).to(orig_dtype)
+            else:
+                # Chunk within each lane `[P, Nc, H, W, Dh]` — NEVER cross lane boundaries!
+                q_t = q_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)  # [P, Nc, H, W, Dh]
+                k_t = k_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
+                v_t = v.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
+                doc_t = seg_doc_id.view(P, n_chunks, W)
+                val_t = seg_valid.bool().view(P, n_chunks, W)
+
+                z_kv = torch.zeros((P, 1, H, W, Dh), device=dev, dtype=k_t.dtype)
+                k_2w = torch.cat([torch.cat([z_kv, k_t[:, :-1]], dim=1), k_t], dim=3)  # [P, Nc, H, 2W, Dh]
+                v_2w = torch.cat([torch.cat([z_kv.to(v_t.dtype), v_t[:, :-1]], dim=1), v_t], dim=3)
+                neg_d = torch.full((P, 1, W), -1, device=dev, dtype=doc_t.dtype)
+                doc_2w = torch.cat([torch.cat([neg_d, doc_t[:, :-1]], dim=1), doc_t], dim=2)  # [P, Nc, 2W]
+
+                q_loc = torch.arange(W, device=dev, dtype=torch.int64) + W
+                k_loc = torch.arange(2 * W, device=dev, dtype=torch.int64)
+                diff = q_loc.unsqueeze(1) - k_loc.unsqueeze(0)  # [W, 2W]
+                in_win = (diff >= 0) & (diff < W)
+                same_doc = (doc_t.unsqueeze(-1) == doc_2w.unsqueeze(-2)) & (doc_t.unsqueeze(-1) >= 0) & val_t.unsqueeze(-1)
+                valid = same_doc & in_win.view(1, 1, W, 2 * W)
+                # Safe self-diagonal fallback for padded invalid rows to prevent 0/0 NaN
+                diag_fb = (diff == 0).view(1, 1, W, 2 * W) & (~val_t.unsqueeze(-1) | (doc_t.unsqueeze(-1) < 0))
+                mask = (valid | diag_fb).unsqueeze(2)  # [P, Nc, 1, W, 2W]
+
+                # Keep Q@K^T & Attn@V on native BF16/FP32 Tensor Cores; keep mask + softmax strictly FP32
+                scores_raw = torch.matmul(q_t, k_2w.transpose(-2, -1))
+                with fp32_island(dev):
+                    scores = scores_raw.float() * scale
+                    scores = torch.where(mask, scores, torch.full_like(scores, -1.0e9))
+                    attn = F.softmax(scores, dim=-1)
+                ctx_t = torch.matmul(attn.to(orig_dtype), v_2w)  # [P, Nc, H, W, Dh]
+                ctx = ctx_t.permute(0, 1, 3, 2, 4).reshape(P, S, D).to(orig_dtype)
+
+            x_mid, x_mid_norm = self.moe.norm.forward_residual_inplace(x, self.w_o(ctx), mutate_target="delta")
+            y_flat, counts = self.moe(
+                x_mid.reshape(P * S, D),
+                sample_mask=seg_valid.reshape(P * S),
+                x_norm=x_mid_norm.reshape(P * S, D),
+                inplace_x=True,
+            )
+            return y_flat.view(P, S, D), counts
 
         y_flat, counts = self.moe(x.reshape(P * S, D), sample_mask=seg_valid.reshape(P * S))
         return y_flat.view(P, S, D), counts
@@ -750,8 +784,13 @@ class GraphCrossAttnCorticalLayer(nn.Module):
             max_slot_w = attn.mean(dim=-2).amax(dim=-1)  # [...] diagnostic
 
         ctx = torch.matmul(attn.to(orig_dtype).unsqueeze(-2), graph_kv.v_g).squeeze(-2).reshape(*lead, D)
-        x_mid = x + self.w_o(ctx)
-        y_flat, counts = self.moe(x_mid.reshape(-1, D), sample_mask=sample_mask)
+        x_mid, x_mid_norm = self.moe.norm.forward_residual_inplace(x, self.w_o(ctx), mutate_target="delta")
+        y_flat, counts = self.moe(
+            x_mid.reshape(-1, D),
+            sample_mask=sample_mask,
+            x_norm=x_mid_norm.reshape(-1, D),
+            inplace_x=True,
+        )
         return y_flat.view(*lead, D), counts, max_slot_w
 
 
@@ -836,51 +875,11 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
         k_raw = self.w_uk(ring_kv.to(x_n.dtype)).view(P, S, H, Dh)
         v_win = self.w_uv(ring_kv.to(x_n.dtype)).view(P, S, H, Dh)
 
-        # Strictly causal RoPE: query uses seg_start_depth[s], completed strict-past keys use seg_end_depth[n<s]
-        seg_pos = torch.arange(S, device=dev, dtype=torch.int64).unsqueeze(0).expand(P, S)
-        q_rot = apply_concept_rope_2d(
-            q_raw, seg_pos, seg_start_depth,
-            theta_base=self.cfg.rope_theta_concept, scope_period=self.cfg.rope_period,
-        )
-        k_rot = apply_concept_rope_2d(
-            k_raw, seg_pos, seg_end_depth,
-            theta_base=self.cfg.rope_theta_concept, scope_period=self.cfg.rope_period,
-        )
-
-        # Chunk within each lane `[P, Nc, H, W, Dh]`
-        q_t = q_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
-        k_t = k_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
-        v_t = v_win.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
-        doc_t = seg_doc_id.view(P, n_chunks, W)
-        val_t = seg_valid.bool().view(P, n_chunks, W)
-
-        z_kv = torch.zeros((P, 1, H, W, Dh), device=dev, dtype=k_t.dtype)
-        k_2w = torch.cat([torch.cat([z_kv, k_t[:, :-1]], dim=1), k_t], dim=3)  # [P, Nc, H, 2W, Dh]
-        v_2w = torch.cat([torch.cat([z_kv.to(v_t.dtype), v_t[:, :-1]], dim=1), v_t], dim=3)
-        neg_d = torch.full((P, 1, W), -1, device=dev, dtype=doc_t.dtype)
-        doc_2w = torch.cat([torch.cat([neg_d, doc_t[:, :-1]], dim=1), doc_t], dim=2)  # [P, Nc, 2W]
-
-        q_loc = torch.arange(W, device=dev, dtype=torch.int64) + W
-        k_loc = torch.arange(2 * W, device=dev, dtype=torch.int64)
-        diff = q_loc.unsqueeze(1) - k_loc.unsqueeze(0)  # [W, 2W]
-        # STRICT PAST: 1 <= Δs <= W (never peeks at current segment s!)
-        in_strict_past = (diff >= 1) & (diff <= W)
-        valid_win = (
-            (doc_t.unsqueeze(-1) == doc_2w.unsqueeze(-2))
-            & (doc_t.unsqueeze(-1) >= 0)
-            & val_t.unsqueeze(-1)
-            & in_strict_past.view(1, 1, W, 2 * W)
-        ).unsqueeze(2)  # [P, Nc, 1, W, 2W]
-
         scale = 1.0 / math.sqrt(float(Dh))
-        # Keep window & graph Q@K^T + Attn@V on native BF16 Tensor Cores; keep unified 265-col softmax strictly FP32
-        scores_win_raw = torch.matmul(q_t, k_2w.transpose(-2, -1))  # [P, Nc, H, W, 2W]
+        # Compute un-rotated graph attention logits BEFORE in-place Concept-RoPE on q_raw!
         scores_g_raw = torch.matmul(q_raw.unsqueeze(-2), graph_kv.k_g.transpose(-2, -1)).squeeze(-2)  # [P, S, H, K]
         ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g, graph_kv.k_g_unit)  # [P, S, H, K]
         with fp32_island(dev):
-            scores_win = scores_win_raw.float() * scale
-            scores_win = torch.where(valid_win, scores_win, torch.full_like(scores_win, -1.0e9))
-
             reg_bias = 2.0 * torch.tanh(
                 F.linear(seg_l_reg.float(), self.w_reg_bias.weight.float())
             ).view(P, S, H, K)
@@ -891,24 +890,96 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
                 + reg_bias
                 + ior
             )  # [P, S, H, K]
-            scores_g = scores_g_full.view(P, n_chunks, W, H, K).permute(0, 1, 3, 2, 4)  # [P, Nc, H, W, K]
 
-            # Always-open learnable sink column (column 2W + K, zero value vector)
-            scores_sink = self.b_sink.float().view(1, 1, H, 1, 1).expand(P, n_chunks, H, W, 1)
+        # Strictly causal RoPE: query uses seg_start_depth[s], completed strict-past keys use seg_end_depth[n<s]
+        seg_pos = torch.arange(S, device=dev, dtype=torch.int64).unsqueeze(0).expand(P, S)
+        q_rot = apply_concept_rope_2d(
+            q_raw,
+            seg_pos,
+            seg_start_depth,
+            theta_base=self.cfg.rope_theta_concept,
+            scope_period=self.cfg.rope_period,
+            inplace=True,
+        )
+        k_rot = apply_concept_rope_2d(
+            k_raw,
+            seg_pos,
+            seg_end_depth,
+            theta_base=self.cfg.rope_theta_concept,
+            scope_period=self.cfg.rope_period,
+            inplace=True,
+        )
 
-            # Unified single-softmax across all 2*W + K + 1 columns (=265 at W=128, K=8)
-            all_scores = torch.cat([scores_win, scores_g, scores_sink], dim=-1)
-            all_attn = F.softmax(all_scores, dim=-1)
-            attn_win = all_attn[..., : 2 * W]
-            attn_g = all_attn[..., 2 * W : 2 * W + K]
+        # Kernel 4 fast path (CUDA + Triton inference): eliminates 2W KV copy & 265-col softmax matrix
+        ctx_fused = fused_window_graph_attn(
+            q_rot,
+            k_rot,
+            v_win,
+            seg_doc_id,
+            seg_valid,
+            window_size=W,
+            scale=scale,
+            strict_past=True,
+            scores_g=scores_g_full,
+            v_g=graph_kv.v_g,
+            b_sink=self.b_sink,
+        )
+        if ctx_fused is not None:
+            ctx = ctx_fused.reshape(P, S, D)
+        else:
+            # Chunk within each lane `[P, Nc, H, W, Dh]`
+            q_t = q_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
+            k_t = k_rot.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
+            v_t = v_win.view(P, n_chunks, W, H, Dh).permute(0, 1, 3, 2, 4)
+            doc_t = seg_doc_id.view(P, n_chunks, W)
+            val_t = seg_valid.bool().view(P, n_chunks, W)
 
-        gv_t = graph_kv.v_g.view(P, n_chunks, W, H, K, Dh).permute(0, 1, 3, 2, 4, 5)
-        ctx_g = torch.matmul(attn_g.to(orig_dtype).unsqueeze(-2), gv_t).squeeze(-2)  # [P, Nc, H, W, Dh]
-        ctx_win = torch.matmul(attn_win.to(orig_dtype), v_2w)  # [P, Nc, H, W, Dh]
-        ctx = (ctx_win + ctx_g).permute(0, 1, 3, 2, 4).reshape(P, S, D)
+            z_kv = torch.zeros((P, 1, H, W, Dh), device=dev, dtype=k_t.dtype)
+            k_2w = torch.cat([torch.cat([z_kv, k_t[:, :-1]], dim=1), k_t], dim=3)  # [P, Nc, H, 2W, Dh]
+            v_2w = torch.cat([torch.cat([z_kv.to(v_t.dtype), v_t[:, :-1]], dim=1), v_t], dim=3)
+            neg_d = torch.full((P, 1, W), -1, device=dev, dtype=doc_t.dtype)
+            doc_2w = torch.cat([torch.cat([neg_d, doc_t[:, :-1]], dim=1), doc_t], dim=2)  # [P, Nc, 2W]
 
-        x_mid = x + self.w_o(ctx)
-        y_flat, counts = self.moe(x_mid.reshape(P * S, D), sample_mask=seg_valid.reshape(P * S))
+            q_loc = torch.arange(W, device=dev, dtype=torch.int64) + W
+            k_loc = torch.arange(2 * W, device=dev, dtype=torch.int64)
+            diff = q_loc.unsqueeze(1) - k_loc.unsqueeze(0)  # [W, 2W]
+            # STRICT PAST: 1 <= Δs <= W (never peeks at current segment s!)
+            in_strict_past = (diff >= 1) & (diff <= W)
+            valid_win = (
+                (doc_t.unsqueeze(-1) == doc_2w.unsqueeze(-2))
+                & (doc_t.unsqueeze(-1) >= 0)
+                & val_t.unsqueeze(-1)
+                & in_strict_past.view(1, 1, W, 2 * W)
+            ).unsqueeze(2)  # [P, Nc, 1, W, 2W]
+
+            # Keep window & graph Q@K^T + Attn@V on native BF16 Tensor Cores; keep unified 265-col softmax strictly FP32
+            scores_win_raw = torch.matmul(q_t, k_2w.transpose(-2, -1))  # [P, Nc, H, W, 2W]
+            with fp32_island(dev):
+                scores_win = scores_win_raw.float() * scale
+                scores_win = torch.where(valid_win, scores_win, torch.full_like(scores_win, -1.0e9))
+                scores_g = scores_g_full.view(P, n_chunks, W, H, K).permute(0, 1, 3, 2, 4)  # [P, Nc, H, W, K]
+
+                # Always-open learnable sink column (column 2W + K, zero value vector)
+                scores_sink = self.b_sink.float().view(1, 1, H, 1, 1).expand(P, n_chunks, H, W, 1)
+
+                # Unified single-softmax across all 2*W + K + 1 columns (=265 at W=128, K=8)
+                all_scores = torch.cat([scores_win, scores_g, scores_sink], dim=-1)
+                all_attn = F.softmax(all_scores, dim=-1)
+                attn_win = all_attn[..., : 2 * W]
+                attn_g = all_attn[..., 2 * W : 2 * W + K]
+
+            gv_t = graph_kv.v_g.view(P, n_chunks, W, H, K, Dh).permute(0, 1, 3, 2, 4, 5)
+            ctx_g = torch.matmul(attn_g.to(orig_dtype).unsqueeze(-2), gv_t).squeeze(-2)  # [P, Nc, H, W, Dh]
+            ctx_win = torch.matmul(attn_win.to(orig_dtype), v_2w)  # [P, Nc, H, W, Dh]
+            ctx = (ctx_win + ctx_g).permute(0, 1, 3, 2, 4).reshape(P, S, D)
+
+        x_mid, x_mid_norm = self.moe.norm.forward_residual_inplace(x, self.w_o(ctx), mutate_target="delta")
+        y_flat, counts = self.moe(
+            x_mid.reshape(P * S, D),
+            sample_mask=seg_valid.reshape(P * S),
+            x_norm=x_mid_norm.reshape(P * S, D),
+            inplace_x=True,
+        )
         return y_flat.view(P, S, D), counts
 
     def step_streaming(
@@ -1265,6 +1336,16 @@ class CorticalStackFlat(nn.Module):
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], dict[str, Any]]:
         """Post-G1 stack: shared `G1` KV graph cross-attention + MoE + optional `c_kv_sem`."""
         if self._deep_chunked_ckpt:
+            do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
+            # When not checkpointing and not compiled-chunked, compute shared kv_g1 ONCE instead of per 2-layer chunk!
+            if (not do_ckpt) and self._compiled_post_g1_chunks is None:
+                x3, c_kv_sem, counts_stacked, max_slot_attn = self._forward_post_g1_impl(
+                    x1, g1_out.slots_seq, g1_out.edges_seq, g1_out.occ_seq, seg_l_reg, seg_valid
+                )
+                return x3, c_kv_sem, {
+                    "expert_counts": list(counts_stacked.unbind(0)),
+                    "max_slot_attn": max_slot_attn,
+                }
             fns = (
                 self._compiled_post_g1_chunks
                 if self._compiled_post_g1_chunks is not None
@@ -1273,7 +1354,6 @@ class CorticalStackFlat(nn.Module):
             x = x1
             counts_chunks: list[torch.Tensor] = []
             max_slot_attn_chunks: list[torch.Tensor] = []
-            do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
             for fn in fns:
                 if do_ckpt:
                     x, c_chunk, msw_chunk = torch_checkpoint(
@@ -1645,6 +1725,48 @@ class CorticalStackFlat(nn.Module):
     ) -> CorticalPredOut:
         """Full prediction stack (with unified local-window + graph softmax where enabled) + R5 MoD refine."""
         if self._deep_chunked_ckpt:
+            do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
+            # When not checkpointing and not compiled-chunked, compute shared kv_g2 ONCE instead of 5-6x!
+            if (not do_ckpt) and self._compiled_pred_chunks is None and self._compiled_refine_only is None:
+                kv_g2 = self.build_graph_kv(
+                    g2_prior.slots_seq, g2_prior.edges_seq, g2_prior.occ_seq, which="g2"
+                )
+                x = x_seed + self.w_reg_pred(seg_l_reg.to(x_seed.dtype))
+                pred_start = self.cfg.n_pre_g1_layers + self.cfg.n_post_g1_layers
+                pred_end = pred_start + self.cfg.n_predict_full_layers
+                x, counts_pred = self._run_predict_layer_range(
+                    x,
+                    x3_prev,
+                    kv_g2,
+                    ring_kv,
+                    seg_doc_id,
+                    seg_start_depth,
+                    seg_end_depth,
+                    seg_l_reg,
+                    seg_valid,
+                    pred_start,
+                    pred_end,
+                )
+                z_hat_6, z_hat, u_n, refine_mask, refine_gate, counts_ref, kth_valid, kth_val = (
+                    self._run_norm_unc_and_refine(x, x3_prev, kv_g2, seg_l_reg, seg_valid)
+                )
+                if self.training:
+                    with torch.no_grad():
+                        tau_f = self.tau_think.float()
+                        new_tau = (
+                            self.cfg.tau_think_ema * tau_f
+                            + (1.0 - self.cfg.tau_think_ema) * kth_val.detach().float()
+                        )
+                        self.tau_think.copy_(torch.where(kth_valid, new_tau, tau_f).to(self.tau_think.dtype))
+                return CorticalPredOut(
+                    z_hat_6=z_hat_6,
+                    z_hat=z_hat,
+                    u_n=u_n,
+                    refine_mask=refine_mask,
+                    refine_gate=refine_gate,
+                    tau_think=self.tau_think.detach().clone(),
+                    expert_counts=counts_pred + counts_ref,
+                )
             pred_fns = (
                 self._compiled_pred_chunks
                 if self._compiled_pred_chunks is not None
@@ -1657,7 +1779,6 @@ class CorticalStackFlat(nn.Module):
             )
             x = x_seed
             counts_chunks: list[torch.Tensor] = []
-            do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
             for fn in pred_fns:
                 if do_ckpt:
                     x, c_chunk = torch_checkpoint(

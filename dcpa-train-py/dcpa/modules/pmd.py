@@ -33,7 +33,7 @@ from dcpa.modules.bcg_pc import ConceptGraphState
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.ragged import ragged_local_offsets, ragged_segment_cumsum
 from dcpa.ops.rmsnorm import RMSNorm
-from dcpa.ops.rope import apply_holographic_rope
+from dcpa.ops.rope import apply_holographic_rope, gather_and_apply_holographic_rope
 from dcpa.ops.scan import HAS_TRITON, parallel_diag_scan, parallel_stack_scan
 from dcpa.ops.static_grid import gather_seg_to_byte, segmented_scan_4step_affine
 from dcpa.stream_carry import RowLayout, from_rows, pad_entries, to_rows
@@ -984,9 +984,9 @@ class PMDFlat(nn.Module):
         delta_syn_s = self._resolve_delta_syn(f_out_seg, l_reg_seg, delta_syn_seg)
 
         demod_seg = self.u_demod(f_out_seg)  # [P, S, d_s]
-        demod_bt = gather_seg_to_byte(demod_seg, bridge.byte_to_seg)  # [P, T, d_s]
-        d_stem = apply_holographic_rope(
-            demod_bt,
+        d_stem = gather_and_apply_holographic_rope(
+            demod_seg,
+            bridge.byte_to_seg,
             bridge.intra_seg_pos,
             period=self.cfg.rope_period,
             num_harmonics=self.cfg.rope_num_harmonics,
@@ -1123,6 +1123,7 @@ class PMDFlat(nn.Module):
             num_harmonics=self.cfg.rope_num_harmonics,
             inverse=True,
             max_pos=self.cfg.max_seg_len,
+            inplace=True,
         )
         chi = torch.sigmoid(self.w_chi(torch.cat([d_stem, u_prev, dsyn], dim=-1)))
         d_drive = chi * d_stem + (1.0 - chi) * dsyn

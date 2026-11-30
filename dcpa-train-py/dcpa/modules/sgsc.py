@@ -692,6 +692,7 @@ class SGSCFlat(nn.Module):
             num_harmonics=self.cfg.rope_num_harmonics,
             inverse=False,
             max_pos=self.cfg.max_seg_len,
+            inplace=True,
         )  # [P, S, d_s]
         q_byte = gather_seg_to_byte(q_seg, seg_map.byte_to_seg)  # [P, T, d_s]
         k_byte = apply_holographic_rope(
@@ -701,6 +702,7 @@ class SGSCFlat(nn.Module):
             num_harmonics=self.cfg.rope_num_harmonics,
             inverse=False,
             max_pos=self.cfg.max_seg_len,
+            inplace=True,
         )  # [P, T, d_s]
 
         with fp32_island(device):
@@ -714,13 +716,14 @@ class SGSCFlat(nn.Module):
             num_harmonics=self.cfg.rope_num_harmonics,
             inverse=False,
             max_pos=self.cfg.max_seg_len,
+            inplace=True,
         )  # [P, T, d_s]
         weighted_v = gamma.unsqueeze(-1).to(v_rot.dtype) * v_rot
         agg = static_segment_scatter_add(weighted_v, seg_map.byte_to_seg, S)  # [P, S, d_s]
 
         # Detach s_ste_end (identically 1.0 on valid segment ends) so norm_f scale invariance never
         # injects spurious <grad, agg> residual-balance gradients into theta_raw / prior_logits!
-        f_stem_raw = self.norm_f(h_end + s_ste_end.detach().unsqueeze(-1).to(agg.dtype) * agg)
+        f_stem_raw = self.norm_f.forward_add(h_end, s_ste_end.detach().unsqueeze(-1).to(agg.dtype) * agg)
         valid_3d = seg_map.seg_valid.unsqueeze(-1)
         f_stem = torch.where(valid_3d, f_stem_raw, torch.zeros_like(f_stem_raw))
 
@@ -731,7 +734,7 @@ class SGSCFlat(nn.Module):
             sem_proj.float().norm(dim=-1),
             torch.zeros((P, S), device=device, dtype=torch.float32),
         )
-        x0_raw = self.norm_c(self.w_res(h_end) + sem_proj)
+        x0_raw = self.norm_c.forward_add(self.w_res(h_end), sem_proj)
         x0 = torch.where(valid_3d, x0_raw, torch.zeros_like(x0_raw))
         mean_info = static_segment_mean(info, seg_map.byte_to_seg, seg_map.seg_lens, S)
 
@@ -772,6 +775,7 @@ class SGSCFlat(nn.Module):
             s_tilde=s_tilde,
             mean_info=mean_info,
             sem_norm=sem_norm,
+            prior_ce=info,
         )
 
     def init_stream_state(
@@ -892,43 +896,57 @@ class SGSCFlat(nn.Module):
         seg_pin_upd = state.seg_pin | pin_hit
         seg_unpin_upd = state.seg_unpin | unpin_hit
 
-        # Vectorized segment readout (exact match to batched SGSCFlat when fire == True)
-        pos_tbl = torch.arange(1, L_max + 1, device=device, dtype=torch.int32).unsqueeze(0).expand(B, L_max)
-        valid_pos = pos_tbl <= seg_len_new.unsqueeze(1)
-        q_seg = apply_holographic_rope(
-            self.w_q(h_new),
-            seg_len_new.clamp(1, L_max),
-            period=self.cfg.rope_period,
-            num_harmonics=self.cfg.rope_num_harmonics,
-            inverse=False,
-            max_pos=L_max,
-        )  # [B, d_s]
-        k_buf = apply_holographic_rope(
-            self.w_k(seg_h_buf_upd),
-            pos_tbl,
-            period=self.cfg.rope_period,
-            num_harmonics=self.cfg.rope_num_harmonics,
-            inverse=False,
-            max_pos=L_max,
-        )  # [B, L_max, d_s]
-        with fp32_island(device):
-            scores = (k_buf.float() * q_seg.float().unsqueeze(1)).sum(dim=-1) / math.sqrt(float(self.cfg.d_s))
-            scores = torch.where(valid_pos, scores, torch.full_like(scores, float("-inf")))
-            gamma = F.softmax(scores, dim=-1)  # [B, L_max]
-        v_buf = apply_holographic_rope(
-            self.w_f(seg_h_buf_upd),
-            pos_tbl,
-            period=self.cfg.rope_period,
-            num_harmonics=self.cfg.rope_num_harmonics,
-            inverse=False,
-            max_pos=L_max,
+        # Vectorized segment readout (skip ~90% non-firing bytes during no-grad streaming!)
+        skip_readout = (
+            (not torch.is_grad_enabled())
+            and (not torch.compiler.is_compiling())
+            and (not bool(fire.any()))
         )
-        agg = (gamma.unsqueeze(-1).to(v_buf.dtype) * v_buf).sum(dim=1)  # [B, d_s]
-        f_stem = self.norm_f(h_new + agg)
-        sem_proj = self.w_sem(f_stem)
-        sem_norm = sem_proj.float().norm(dim=-1)
-        x0 = self.norm_c(self.w_res(h_new) + sem_proj)
-        mean_info = seg_info_sum_upd / seg_len_new.float().clamp_min(1.0)
+        if skip_readout:
+            f_stem = torch.zeros((B, self.cfg.d_s), device=device, dtype=h_new.dtype)
+            x0 = torch.zeros((B, self.cfg.d_concept), device=device, dtype=h_new.dtype)
+            sem_norm = torch.zeros((B,), device=device, dtype=torch.float32)
+            mean_info = torch.zeros((B,), device=device, dtype=torch.float32)
+        else:
+            pos_tbl = torch.arange(1, L_max + 1, device=device, dtype=torch.int32).unsqueeze(0).expand(B, L_max)
+            valid_pos = pos_tbl <= seg_len_new.unsqueeze(1)
+            q_seg = apply_holographic_rope(
+                self.w_q(h_new),
+                seg_len_new.clamp(1, L_max),
+                period=self.cfg.rope_period,
+                num_harmonics=self.cfg.rope_num_harmonics,
+                inverse=False,
+                max_pos=L_max,
+                inplace=True,
+            )  # [B, d_s]
+            k_buf = apply_holographic_rope(
+                self.w_k(seg_h_buf_upd),
+                pos_tbl,
+                period=self.cfg.rope_period,
+                num_harmonics=self.cfg.rope_num_harmonics,
+                inverse=False,
+                max_pos=L_max,
+                inplace=True,
+            )  # [B, L_max, d_s]
+            with fp32_island(device):
+                scores = (k_buf.float() * q_seg.float().unsqueeze(1)).sum(dim=-1) / math.sqrt(float(self.cfg.d_s))
+                scores = torch.where(valid_pos, scores, torch.full_like(scores, float("-inf")))
+                gamma = F.softmax(scores, dim=-1)  # [B, L_max]
+            v_buf = apply_holographic_rope(
+                self.w_f(seg_h_buf_upd),
+                pos_tbl,
+                period=self.cfg.rope_period,
+                num_harmonics=self.cfg.rope_num_harmonics,
+                inverse=False,
+                max_pos=L_max,
+                inplace=True,
+            )
+            agg = (gamma.unsqueeze(-1).to(v_buf.dtype) * v_buf).sum(dim=1)  # [B, d_s]
+            f_stem = self.norm_f.forward_add(h_new, agg)
+            sem_proj = self.w_sem(f_stem)
+            sem_norm = sem_proj.float().norm(dim=-1)
+            x0 = self.norm_c.forward_add(self.w_res(h_new), sem_proj)
+            mean_info = seg_info_sum_upd / seg_len_new.float().clamp_min(1.0)
 
         step_out = {
             "prior_logits": prior_logits,

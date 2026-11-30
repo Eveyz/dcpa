@@ -56,6 +56,7 @@ from utils.device import (
     detect_hardware_profile,
     get_device,
     is_bf16_enabled,
+    resolve_amp_dtype,
     restore_rng_state,
     seed_everything,
     synchronize,
@@ -381,6 +382,8 @@ def evaluate_val_bpc(
     stage: StageWindow,
     use_bf16: bool,
     device: torch.device,
+    *,
+    amp_dtype: Optional[torch.dtype] = None,
 ) -> float:
     was_training = model.training
     old_segs = model.cfg.grid_segs
@@ -389,9 +392,10 @@ def evaluate_val_bpc(
     ce_num = 0.0
     ce_den = 0.0
     ln256 = math.log(256.0)
+    eff_dtype = amp_dtype if amp_dtype is not None else (torch.bfloat16 if use_bf16 else None)
     try:
         for b in batches:
-            with amp_autocast(device, enabled=use_bf16):
+            with amp_autocast(device, dtype=eff_dtype or torch.bfloat16, enabled=(eff_dtype is not None)):
                 out = model(b, stage=stage.mode, hip_enabled=stage.hip_enabled)
             valid_byte = b.doc_id_byte >= 0
             valid_non_ovf = valid_byte & (~out.bridge.byte_overflow)
@@ -426,6 +430,12 @@ def main() -> None:
     ap.add_argument("--total-steps", type=int, default=None)
     ap.add_argument("--grad-accum-steps", type=int, default=None)
     ap.add_argument("--grad-checkpoint", choices=("auto", "on", "off"), default=None)
+    ap.add_argument(
+        "--amp",
+        choices=("auto", "bf16", "fp16", "fp32"),
+        default=None,
+        help="Mixed precision mode: auto (BF16 on SM>=8.0, FP16+GradScaler on T4/V100), bf16, fp16, or fp32",
+    )
     ap.add_argument("--compile-chunks", action="store_true", default=None)
     ap.add_argument("--no-compile-chunks", dest="compile_chunks", action="store_false")
     ap.add_argument(
@@ -517,15 +527,28 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
         device = get_device(preferred=args.device)
         hw = detect_hardware_profile(args.device)
 
-    configure_cuda_tf32(device, allow=bool(raw_yaml.get("hardware", {}).get("allow_tf32", True)))
-    use_bf16 = is_bf16_enabled(device, enabled=bool(raw_yaml.get("hardware", {}).get("bf16", True)))
+    t_cfg = raw_yaml.get("training", {})
+    hw_cfg = raw_yaml.get("hardware", {})
+    configure_cuda_tf32(device, allow=bool(hw_cfg.get("allow_tf32", True)))
+    amp_mode_req = args.amp if args.amp is not None else str(hw_cfg.get("amp", "auto")).strip().lower()
+    amp_dtype = (
+        None
+        if args.smoke
+        else resolve_amp_dtype(
+            device,
+            bf16=bool(hw_cfg.get("bf16", True)),
+            fp16_fallback=bool(hw_cfg.get("fp16_fallback", True)),
+            amp_mode=amp_mode_req,
+        )
+    )
+    use_amp = amp_dtype is not None
+    use_bf16 = amp_dtype == torch.bfloat16
+    use_fp16 = amp_dtype == torch.float16
+    amp_label = "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32")
     seed_everything(args.seed, device=device)
 
     max_wall_hours = 0.0 if args.smoke else _resolve_wall_limit_hours(bool(args.kaggle), args.max_wall_hours)
     max_wall_sec = max_wall_hours * 3600.0 if max_wall_hours > 0.0 else 0.0
-
-    t_cfg = raw_yaml.get("training", {})
-    hw_cfg = raw_yaml.get("hardware", {})
     total_steps = 4 if args.smoke else int(args.total_steps or t_cfg.get("total_steps", 100_000))
     warmup_steps = 1 if args.smoke else int(t_cfg.get("warmup_steps", 2000))
     min_lr_ratio = float(t_cfg.get("min_lr_ratio", 0.10))
@@ -579,6 +602,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
     if device.type == "cuda":
         opt_kw["fused"] = True
     optimizer = torch.optim.AdamW(model.parameter_groups(), **opt_kw)
+    scaler = torch.amp.GradScaler("cuda", init_scale=16384.0, enabled=use_fp16)
 
     start_step = 0
     best_val_bpc = float("inf")
@@ -604,6 +628,12 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 except Exception as opt_exc:
                     if dist_ctx.is_primary:
                         print(f"[Resume][WARN] Optimizer state skipped ({opt_exc}); starting fresh AdamW moments.", flush=True)
+            if use_fp16 and isinstance(ck.get("grad_scaler"), dict) and ck["grad_scaler"]:
+                try:
+                    scaler.load_state_dict(ck["grad_scaler"])
+                except Exception as sc_exc:
+                    if dist_ctx.is_primary:
+                        print(f"[Resume][WARN] GradScaler state skipped ({sc_exc}); starting fresh scale.", flush=True)
             start_step = int(ck.get("step", res.step))
             best_val_bpc = float(ck.get("best_val_bpc", float("inf")))
             resumed_wandb_id = ck.get("wandb_run_id")
@@ -685,7 +715,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             lr_desc = f" | lr_scale={eff_lr_scale:.3f}" if eff_lr_scale != 1.0 else ""
             print(
                 f"[DCPA-Flat v3.3] dist={dist_desc} | device={device} ({hw.device_name}, {hw.vram_gb:.1f}GB) | "
-                f"bf16={use_bf16} | compile={compiled_mods or 'eager'} | grad_ckpt={use_ckpt} | grad_accum={grad_accum}{lr_desc}{wall_desc} | "
+                f"amp={amp_label} | compile={compiled_mods or 'eager'} | grad_ckpt={use_ckpt} | grad_accum={grad_accum}{lr_desc}{wall_desc} | "
                 f"trainable={param_info['trainable_total']/1e6:.2f}M | active={param_info['active_avg_per_seg']/1e6:.2f}M | "
                 f"steps={start_step}..{total_steps}",
                 flush=True,
@@ -746,10 +776,13 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             for acc_i in range(grad_accum):
                 batch = stream_pool.next_batch(st, step * grad_accum + acc_i, device=device, eff_cap_mix=eff_cap_mix)
                 step_bytes += int(batch.x_bytes.numel())
-                with amp_autocast(device, enabled=use_bf16):
+                with amp_autocast(device, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
                     out = model(batch, stage=st.mode, hip_enabled=st.hip_enabled, use_checkpoint=use_ckpt)
                     loss_scaled = out.loss_total / float(grad_accum)
-                loss_scaled.backward()
+                if use_fp16:
+                    scaler.scale(loss_scaled).backward()
+                else:
+                    loss_scaled.backward()
                 last_out = out
                 if out.expert_counts:
                     if acc_expert_counts is None:
@@ -759,6 +792,8 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                             acc_expert_counts[li] = acc_expert_counts[li] + c.detach()
 
             if dist_ctx.is_distributed:
+                # Under FP16 + GradScaler, use_bf16=False forces exact FP32 all-reduce BEFORE unscale_ so
+                # any overflow Inf/NaN propagates identically across all ranks' GradScaler state!
                 all_reduce_gradients_coalesced(
                     list(model.parameters()),
                     dist_ctx,
@@ -767,6 +802,9 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 if acc_expert_counts is not None:
                     for c in acc_expert_counts:
                         dist.all_reduce(c, op=dist.ReduceOp.SUM)
+
+            if use_fp16:
+                scaler.unscale_(optimizer)
 
             grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
             completed_step = step + 1
@@ -812,16 +850,23 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 step_healthy = not sync_bool_any(not step_healthy, dist_ctx, device)
 
             if step_healthy:
-                optimizer.step()
+                if use_fp16:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
                 if last_out is not None:
                     model.post_optimizer_step(last_out, expert_counts_override=acc_expert_counts)
                 if dist_ctx.is_distributed and hasattr(model, "cortical") and hasattr(model.cortical, "tau_think"):
                     sync_tensor_avg_(model.cortical.tau_think, dist_ctx)
             else:
                 optimizer.zero_grad(set_to_none=True)
+                if use_fp16:
+                    scaler.update()
                 if dist_ctx.is_primary:
+                    scale_desc = f" | scale={scaler.get_scale():.0f}" if use_fp16 else ""
                     print(
-                        f"[Watchdog][SKIP] step={completed_step} unhealthy loss={loss_val:.4f} grad_norm={grad_norm:.2f} "
+                        f"[Watchdog][SKIP] step={completed_step} unhealthy loss={loss_val:.4f} grad_norm={grad_norm:.2f}{scale_desc} "
                         "(skipping optimizer step & Drive write)",
                         flush=True,
                     )
@@ -830,7 +875,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
             is_best = False
             if completed_step % eval_every == 0 or is_final:
                 v_batches = stream_pool.eval_batches(st.grid_lanes, st.grid_bytes, st.grid_segs, device=device, n_batches=2 if args.smoke else 4)
-                val_bpc = evaluate_val_bpc(model, v_batches, st, use_bf16=use_bf16, device=device)
+                val_bpc = evaluate_val_bpc(model, v_batches, st, use_bf16=use_bf16, device=device, amp_dtype=amp_dtype)
                 if dist_ctx.is_distributed:
                     val_bpc = all_reduce_metrics_dict({"val_bpc": val_bpc}, dist_ctx, device)["val_bpc"]
                 if math.isfinite(val_bpc) and val_bpc < best_val_bpc:
@@ -899,6 +944,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                         "cfg": cfg.to_dict(),
                         "model": get_clean_state_dict(model),
                         "optimizer": optimizer.state_dict(),
+                        "grad_scaler": scaler.state_dict() if use_fp16 else None,
                         "best_val_bpc": best_val_bpc,
                         "wandb_run_id": tracker.run_id,
                         "rng_state": capture_rng_state(),

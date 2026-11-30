@@ -1,5 +1,5 @@
 # DCPA-Flat-22M Colab Free T4 (16 GB) Configuration (~22.47M trainable, ~10.08M active)
-# Target: ~1.5 - 2.0 hours on 1x T4 (FP32 + torch.compile + grad_checkpoint=on)
+# Target: ~1.5 - 2.0 hours on 1x T4 (native FP16 Tensor Cores + GradScaler + carrier torch.compile)
 # Stream budget: 8,500 steps @ 64 KB/step = 544 MB byte stream (~3.5x over ~155 MB curated corpus)
 
 schema_version: 3
@@ -70,7 +70,9 @@ data:
     5: 0.07  # javascript
 
 hardware:
-  bf16: true                 # Automatically falls back to FP32 on T4 (sm_75)
+  amp: auto                  # SM>=8.0 -> BF16; Turing T4 (sm_75) -> native FP16 Tensor Cores + GradScaler
+  bf16: true
+  fp16_fallback: true
   allow_tf32: true
   compile_chunks: true
   compile_scope: carrier     # Compiles sgsc + carrier_g1/g2 + copy_ring + pmd without freezing 2-vCPU Colab on 4 giant MoE graphs

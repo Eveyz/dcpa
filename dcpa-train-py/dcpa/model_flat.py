@@ -264,6 +264,7 @@ class DCPAModelFlat(nn.Module):
             self.sgsc.theta_raw,
             self.sgsc.log_temp_sgsc,
             self.pmd.log_temp_pmd,
+            self.copy_ring.b_sink,
         ] + self.hippocampus.scalar_gate_parameters()
         scalar_ids = {id(p) for p in scalar_params}
 

@@ -298,8 +298,11 @@ impl DcpaFlatEngine {
             lead_rem
         };
         let can_spike = utf8_rem_new == 0;
+        let utf8_soft_cap = if l_max > 3 { l_max - 3 } else { l_max };
         let seg_len_new = self.sgsc.seg_len + 1;
-        let fire = force_end || (seg_len_new >= l_max) || (can_spike && v_tilde >= theta);
+        let fire = force_end
+            || (seg_len_new >= l_max)
+            || (can_spike && (v_tilde >= theta || seg_len_new >= utf8_soft_cap));
 
         // 4. Protocol pin/unpin & causal AST bracket depth
         let pin_hit = self.sgsc.prev2_bytes[0] == 0x1D
@@ -400,7 +403,7 @@ impl DcpaFlatEngine {
                 None,
                 &mut self.scratch.cort_x, // sem_proj
             );
-            sem_norm = l2_norm_f32(&self.scratch.cort_x);
+            sem_norm = l2_norm_f32(&self.scratch.cort_x) / sqrtf(d_c as f32);
             linear_f32(
                 &self.sgsc.h,
                 &self.weights.sgsc_w_res,

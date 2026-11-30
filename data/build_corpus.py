@@ -1759,6 +1759,7 @@ def build_corpus(
     max_chunk_bytes: int = 3800,
     offline: bool = False,
     hf_token: Optional[str] = None,
+    allowed_domains: Optional[tuple[int, ...] | list[int] | set[int]] = None,
 ) -> dict[str, Any]:
     """Stream, filter, deduplicate, and write DCPA `.bin/.idx/.meta.json` (and optional `.loss_mask.bin`) shards."""
     if v3_flat:
@@ -1796,6 +1797,14 @@ def build_corpus(
         val_scale = min(float(scale_factor), 8.0)
         train_quotas = {lid: max(64 * 1024, int(round(q * scale_factor))) for lid, q in base_train_q.items()}
         val_quotas = {lid: max(16 * 1024, int(round(q * val_scale))) for lid, q in base_val_q.items()}
+
+    if allowed_domains is not None:
+        allow_set = {int(x) for x in allowed_domains}
+        active_ids = tuple(lid for lid in active_ids if lid in allow_set)
+        if not active_ids:
+            raise ValueError(f"allowed_domains={sorted(allow_set)} left zero active domains!")
+        train_quotas = {lid: q for lid, q in train_quotas.items() if lid in allow_set}
+        val_quotas = {lid: q for lid, q in val_quotas.items() if lid in allow_set}
 
     train_bin_path = out_path / "train.bin"
     train_idx_path = out_path / "train.idx"
@@ -2184,8 +2193,19 @@ def main() -> None:
         default=None,
         help="Optional Hugging Face Hub token (overrides HF_TOKEN env / local.env / Colab Secrets).",
     )
+    ap.add_argument(
+        "--domains",
+        type=str,
+        default=None,
+        help="Optional comma-separated active lang_ids filter (e.g. '0,2,3' for EN+Formal+Python).",
+    )
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
+    dom_list = (
+        [int(x.strip()) for x in args.domains.split(",") if x.strip()]
+        if args.domains
+        else None
+    )
 
     build_corpus(
         out_dir=args.out_dir,
@@ -2200,6 +2220,7 @@ def main() -> None:
         max_chunk_bytes=args.max_chunk_bytes,
         offline=args.offline,
         hf_token=args.hf_token,
+        allowed_domains=dom_list,
     )
 
 

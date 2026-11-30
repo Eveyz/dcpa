@@ -57,6 +57,8 @@ class DataProfileSpec:
     cognitive_v2: bool = False
     cap_code_mb: float = 0.0
     v3_flat: bool = False
+    domains: Optional[str] = None
+    en_chat_sft: bool = False
 
 
 PROFILES: dict[str, DataProfileSpec] = {
@@ -276,6 +278,52 @@ PROFILES: dict[str, DataProfileSpec] = {
         cap_code_mb=4800.0,
         v3_flat=True,
     ),
+    "v3_flat_en_3g": DataProfileSpec(
+        name="v3_flat_en_3g",
+        description=(
+            "DCPA-Flat-48M ~3.2 GB fast English Chat + Hippocampus Recall corpus "
+            "(strictly EN + Formal Logic + Light Python `0,2,3`, zero ZH/SQL/JS download waste)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=9.0,
+        stem_upgrade=True,
+        corpus_workers=3,
+        cap_reasoning_mb=160.0,
+        cap_instruct_mb=100.0,
+        cap_writing_mb=160.0,
+        cap_toolcall_mb=60.0,
+        sft_train_mb=120.0,
+        sft_val_mb=6.0,
+        min_free_gb=10.0,
+        cognitive_v2=True,
+        cap_code_mb=100.0,
+        v3_flat=True,
+        domains="0,2,3",
+        en_chat_sft=True,
+    ),
+    "v3_flat_en_12g": DataProfileSpec(
+        name="v3_flat_en_12g",
+        description=(
+            "Recommended DCPA-Flat-48M ~12.5 GB concentrated English Chat + Live Hippocampus corpus "
+            "(EN + Formal Logic + Light Python `0,2,3` + 25% multi-turn passkey/novel-word/correction SFT; zero ZH/SQL/JS)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=38.0,
+        stem_upgrade=True,
+        corpus_workers=3,
+        cap_reasoning_mb=500.0,
+        cap_instruct_mb=320.0,
+        cap_writing_mb=520.0,
+        cap_toolcall_mb=180.0,
+        sft_train_mb=320.0,
+        sft_val_mb=12.0,
+        min_free_gb=30.0,
+        cognitive_v2=True,
+        cap_code_mb=320.0,
+        v3_flat=True,
+        domains="0,2,3",
+        en_chat_sft=True,
+    ),
 }
 
 
@@ -478,6 +526,8 @@ def build_job_plan(
         corpus_cmd.append("--cognitive-v2")
     if spec.v3_flat:
         corpus_cmd.extend(["--v3-flat", "--write-loss-mask"])
+    if spec.domains:
+        corpus_cmd.extend(["--domains", spec.domains])
     if offline_synthetic:
         corpus_cmd.append("--offline")
 
@@ -515,6 +565,10 @@ def build_job_plan(
         sft_cmd.append("--smoke-quota")
     if spec.cognitive_v2:
         sft_cmd.append("--cognitive-v2")
+    if spec.en_chat_sft:
+        sft_cmd.append("--en-chat")
+    if spec.domains:
+        sft_cmd.extend(["--domains", spec.domains])
     if offline_synthetic:
         sft_cmd.append("--offline")
 

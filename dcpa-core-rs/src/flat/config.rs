@@ -204,7 +204,7 @@ fn default_lif_theta_scale() -> f32 {
     12.0
 }
 fn default_target_spike_rate() -> f32 {
-    1.0 / 9.5
+    1.0 / 6.0
 }
 fn default_vocab_temp_init() -> f32 {
     8.0

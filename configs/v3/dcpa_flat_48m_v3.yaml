@@ -11,7 +11,7 @@ model:
   vocab_size: 256
   grid_lanes: 32
   grid_bytes: 4096
-  grid_segs: 640
+  grid_segs: 768
   max_seg_len: 16
   d_s: 192
   d_concept: 512
@@ -98,24 +98,24 @@ training:
     stage2_cortex_skeleton:
       fraction: 0.32
       mode: cortex
-      grid: {P: 32, T: 4096, S: 640}
+      grid: {P: 32, T: 4096, S: 768}
       hip_enabled: false
       cap_mix_prob: 0.15
     stage3_deep_reasoning:
       fraction: 0.34
       mode: cortex
-      grid: {P: 32, T: 4096, S: 640}
+      grid: {P: 32, T: 4096, S: 768}
       hip_enabled: false
       cap_mix_prob: 0.30
     stage4_hippocampus:
       fraction: 0.16
       mode: hippocampus
-      grid: {P: 32, T: 4096, S: 640}
+      grid: {P: 32, T: 4096, S: 768}
       hip_enabled: true
       cap_mix_prob: 0.35
     stage5_polish_sft:
       fraction: 0.10
       mode: full
-      grid: {P: 32, T: 4096, S: 640}
+      grid: {P: 32, T: 4096, S: 768}
       hip_enabled: true
       cap_mix_prob: 0.50

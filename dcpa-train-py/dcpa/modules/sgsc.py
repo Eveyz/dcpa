@@ -725,10 +725,12 @@ class SGSCFlat(nn.Module):
         f_stem = torch.where(valid_3d, f_stem_raw, torch.zeros_like(f_stem_raw))
 
         # 5. Slow cortical concept projection & auxiliary monitors
+        # Dimension-invariant RMS norm (O(1) ~ 0.6..0.9 across D=128..2048, matching Hippocampus theta_n=1.0)
         sem_proj = self.w_sem(f_stem)  # [P, S, D]
+        sem_rms = sem_proj.float().pow(2).mean(dim=-1).sqrt()
         sem_norm = torch.where(
             seg_map.seg_valid,
-            sem_proj.float().norm(dim=-1),
+            sem_rms,
             torch.zeros((P, S), device=device, dtype=torch.float32),
         )
         x0_raw = self.norm_c(self.w_res(h_end) + sem_proj)
@@ -860,8 +862,11 @@ class SGSCFlat(nn.Module):
             utf8_rem_new = torch.where(is_cont, (state.utf8_rem - 1).clamp_min(0), lead_rem)
             can_spike = utf8_rem_new == 0
 
+            utf8_soft_cap = max(1, L_max - 3) if L_max > 3 else L_max
             seg_len_new = state.seg_len + 1
-            fire = (seg_len_new >= L_max) | (can_spike & (v_tilde >= self.theta))
+            fire = (seg_len_new >= L_max) | (
+                can_spike & ((v_tilde >= self.theta) | (seg_len_new >= utf8_soft_cap))
+            )
             if force_end:
                 fire = torch.ones_like(fire)
 
@@ -926,7 +931,7 @@ class SGSCFlat(nn.Module):
         agg = (gamma.unsqueeze(-1).to(v_buf.dtype) * v_buf).sum(dim=1)  # [B, d_s]
         f_stem = self.norm_f(h_new + agg)
         sem_proj = self.w_sem(f_stem)
-        sem_norm = sem_proj.float().norm(dim=-1)
+        sem_norm = sem_proj.float().pow(2).mean(dim=-1).sqrt()
         x0 = self.norm_c(self.w_res(h_new) + sem_proj)
         mean_info = seg_info_sum_upd / seg_len_new.float().clamp_min(1.0)
 

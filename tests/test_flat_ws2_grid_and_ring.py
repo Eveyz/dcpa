@@ -137,8 +137,13 @@ def _sequential_lif_ref(
             drive = beta1 * float(info[p, t].item()) + beta2 * float(delta_info[p, t].item())
             v = lif_lambda * v + drive
             v_out[p, t] = v
+            utf8_soft_cap = max(1, max_seg_len - 3) if max_seg_len > 3 else max_seg_len
             seg_len += 1
-            fire = is_end or (seg_len >= max_seg_len) or (utf8_rem == 0 and v >= theta)
+            fire = (
+                is_end
+                or (seg_len >= max_seg_len)
+                or (utf8_rem == 0 and (v >= theta or seg_len >= utf8_soft_cap))
+            )
             spikes[p, t] = fire
             if fire:
                 v = 0.0

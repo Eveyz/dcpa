@@ -64,9 +64,12 @@ class HolographicCopyRing(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -> None:
-        nn.init.normal_(self.w_q.weight, std=1.0 / math.sqrt(self.d_concept))
-        nn.init.normal_(self.w_k.weight, std=1.0 / math.sqrt(self.d_s))
-        nn.init.zeros_(self.b_sink)
+        # Gain sqrt(2) gives initial Q·K/sqrt(d_k) std ~ 2.0 for sharper lexical pointer gradients,
+        # while b_sink=1.5 routes non-copy background queries cleanly to the zero-value sink instead
+        # of smearing uniform noise across W=128 unrelated past stems.
+        nn.init.normal_(self.w_q.weight, std=math.sqrt(2.0 / self.d_concept))
+        nn.init.normal_(self.w_k.weight, std=math.sqrt(2.0 / self.d_s))
+        nn.init.constant_(self.b_sink, 1.5)
 
     def forward(
         self,

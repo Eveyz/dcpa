@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import yaml
@@ -37,7 +38,7 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from data.ragged_dataloader import StaticGridByteDataset, build_static_grid_dataloader
+from data.ragged_dataloader import IDX_DTYPE, StaticGridByteDataset, build_static_grid_dataloader
 from dcpa.compile_utils import get_clean_state_dict
 from dcpa.export import export_flat_v3_and_golden
 from dcpa.interfaces import DCPAFlatConfig, StaticGridBatch
@@ -257,7 +258,7 @@ class _BatchStreamPool:
         self._iter_cache: dict[tuple[str, int, int], Iterator[StaticGridBatch]] = {}
         self._active_grid: Optional[tuple[int, int]] = None
 
-        self.cap_pairs: list[tuple[Path, Path]] = []
+        self.cap_pairs: list[tuple[Path, Path, Optional[dict[int, float]]]] = []
         if cap_data_dir and cap_data_dir.is_dir():
             for name in (
                 "cap_reasoning_train",
@@ -269,14 +270,40 @@ class _BatchStreamPool:
                 bp = cap_data_dir / f"{name}.bin"
                 ip = cap_data_dir / f"{name}.idx"
                 if bp.is_file() and ip.is_file() and bp.stat().st_size > 0 and ip.stat().st_size >= 16:
-                    self.cap_pairs.append((bp, ip))
+                    has_ov, eff_dw = self._resolve_shard_domain_weights(ip)
+                    if has_ov:
+                        self.cap_pairs.append((bp, ip, eff_dw))
 
-        self.sft_pair: Optional[tuple[Path, Path]] = None
+        self.sft_pair: Optional[tuple[Path, Path, Optional[dict[int, float]]]] = None
         if sft_data_dir and sft_data_dir.is_dir():
             bp = sft_data_dir / "sft_train.bin"
             ip = sft_data_dir / "sft_train.idx"
             if bp.is_file() and ip.is_file() and bp.stat().st_size > 0 and ip.stat().st_size >= 16:
-                self.sft_pair = (bp, ip)
+                has_ov, eff_dw = self._resolve_shard_domain_weights(ip)
+                if has_ov:
+                    self.sft_pair = (bp, ip, eff_dw)
+
+    def _resolve_shard_domain_weights(
+        self,
+        idx_p: Path,
+    ) -> tuple[bool, Optional[dict[int, float]]]:
+        """Return `(has_positive_overlap, effective_domain_weights)` for an `.idx` shard.
+
+        Guarantees zero cross-language leakage (e.g. `zh=0, sql=0, js=0` in English-only runs)
+        across `val`, `cap_*`, and `sft` shards while skipping pure zero-weight shards cleanly.
+        """
+        if self.domain_weights is None:
+            return True, None
+        idx_mm = np.memmap(idx_p, dtype=IDX_DTYPE, mode="r")
+        if len(idx_mm) == 0:
+            del idx_mm
+            return False, None
+        avail = {int(lid) for lid in np.unique(idx_mm["lang_id"]).tolist()}
+        del idx_mm
+        overlap = sum(max(0.0, float(self.domain_weights.get(lid, 0.0))) for lid in avail)
+        if overlap <= 0.0:
+            return False, None
+        return True, self.domain_weights
 
     def _evict_grid_cache(self, keep_grid: Optional[tuple[int, int]] = None) -> None:
         """Shut down persistent DataLoader workers for stale `(P, T)` grids (prevents 32-worker / RAM leaks)."""
@@ -338,24 +365,27 @@ class _BatchStreamPool:
 
         use_cuda_w = device.type == "cuda"
         cap_p = stage.cap_mix_prob if eff_cap_mix is None else float(eff_cap_mix)
-        use_sft = stage.mode == "full" and self.sft_pair is not None and self._rng.random() < cap_p * 0.5
+        # Mix multi-turn SFT dialogues in both Stage 4 (`hippocampus` @ 0.25*cap_p for live episodic
+        # recall/correction while DG whitening is trainable) and Stage 5 (`full` @ 0.55*cap_p).
+        sft_share = 0.55 if stage.mode == "full" else (0.25 if stage.mode == "hippocampus" else 0.0)
+        use_sft = sft_share > 0.0 and self.sft_pair is not None and self._rng.random() < (cap_p * sft_share)
         use_cap = (not use_sft) and bool(self.cap_pairs) and self._rng.random() < cap_p
 
         if use_sft and self.sft_pair is not None:
             key = ("sft", P, T)
             if key not in self._iter_cache:
                 self._iter_cache[key] = self._make_iter(
-                    self.sft_pair[0], self.sft_pair[1], P, T, None, 501, use_cuda_workers=use_cuda_w, is_aux=True
+                    self.sft_pair[0], self.sft_pair[1], P, T, self.sft_pair[2], 501, use_cuda_workers=use_cuda_w, is_aux=True
                 )
             batch = next(self._iter_cache[key])
             return batch.to(device=device)
         elif use_cap:
             c_idx = self._rng.randrange(len(self.cap_pairs))
-            bp, ip = self.cap_pairs[c_idx]
+            bp, ip, cap_dw = self.cap_pairs[c_idx]
             key = (f"cap_{c_idx}", P, T)
             if key not in self._iter_cache:
                 self._iter_cache[key] = self._make_iter(
-                    bp, ip, P, T, None, 100 + c_idx, use_cuda_workers=use_cuda_w, is_aux=True
+                    bp, ip, P, T, cap_dw, 100 + c_idx, use_cuda_workers=use_cuda_w, is_aux=True
                 )
             batch = next(self._iter_cache[key])
             return batch.to(device=device)
@@ -378,13 +408,24 @@ class _BatchStreamPool:
     def eval_batches(self, P: int, T: int, S: int, device: torch.device, n_batches: int = 4) -> list[StaticGridBatch]:
         if self.smoke or self.data_dir is None or not (self.data_dir / "val.bin").is_file():
             sub_cfg = DCPAFlatConfig(**{**self.cfg.to_dict(), "grid_lanes": P, "grid_bytes": T, "grid_segs": S})
-            return [_make_synthetic_grid_batch(sub_cfg, lang_id=(i % 6), seed=9000 + i, device=device) for i in range(n_batches)]
+            active_lids = (
+                [lid for lid, w in sorted(self.domain_weights.items()) if w > 0.0]
+                if self.domain_weights
+                else list(range(6))
+            ) or [0]
+            return [
+                _make_synthetic_grid_batch(sub_cfg, lang_id=active_lids[i % len(active_lids)], seed=9000 + i, device=device)
+                for i in range(n_batches)
+            ]
+        val_idx = self.data_dir / "val.idx"
+        has_ov, val_dw = self._resolve_shard_domain_weights(val_idx)
         ds = StaticGridByteDataset(
             bin_path=self.data_dir / "val.bin",
-            idx_path=self.data_dir / "val.idx",
+            idx_path=val_idx,
             grid_lanes=P,
             grid_bytes=T,
             doc_meta_cap_per_lane=self.cfg.doc_meta_cap_per_lane,
+            domain_weights=val_dw if has_ov else None,
             num_batches=n_batches,
             seed=9999 + self.rank * 37,
         )

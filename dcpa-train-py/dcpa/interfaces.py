@@ -166,7 +166,7 @@ class DCPAFlatConfig:
     lif_theta_init: float = 2.2
     lif_theta_min: float = 0.05
     lif_theta_scale: float = 12.0
-    target_spike_rate: float = 1.0 / 9.5
+    target_spike_rate: float = 1.0 / 6.0
     vocab_temp_init: float = 8.0
     rope_period: float = 33.0
     rope_num_harmonics: int = 16
@@ -281,7 +281,7 @@ class DCPAFlatConfig:
         return cls(
             grid_lanes=32,
             grid_bytes=4096,
-            grid_segs=640,
+            grid_segs=768,
             window_size=128,
             c_scan=16,
             hip_chunk_size=32,

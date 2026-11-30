@@ -438,6 +438,9 @@ def static_lif_scan(
             found = torch.zeros((P, T), device=device, dtype=torch.bool)
             end_offset = torch.zeros((P, T), device=device, dtype=torch.int64)
 
+            # Causal UTF-8 soft ceiling `L - 3` (1-indexed) -> `k >= L - 4`: closes segment at the last
+            # codepoint boundary before `L` so 2/3/4-byte UTF-8 leads starting near `L` are never split!
+            soft_k = max(0, L - 4) if L > 3 else (L - 1)
             for k in range(L):
                 d_k = drive_pad[:, k : k + T]
                 v = d_k if k == 0 else (lif_lambda * v + d_k)
@@ -446,7 +449,10 @@ def static_lif_scan(
                 else:
                     cs_k = can_pad[:, k : k + T]
                     de_k = de_pad[:, k : k + T]
-                    fire_k = de_k | (cs_k & (v >= theta_f))
+                    if k >= soft_k:
+                        fire_k = de_k | cs_k
+                    else:
+                        fire_k = de_k | (cs_k & (v >= theta_f))
                 hit_now = (~found) & fire_k
                 end_offset = torch.where(hit_now, torch.full_like(end_offset, k), end_offset)
                 found = found | fire_k

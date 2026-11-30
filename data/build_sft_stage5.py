@@ -1042,6 +1042,94 @@ def _stream_hf_v2_code_bugfix(rng: random.Random, max_items: int, max_doc_bytes:
 # Builder Entrypoint & Zero-Padding Memmap SFT Dataset
 # =============================================================================
 
+_PASSKEY_PREFIXES = ("ZEBRA", "ORION", "COBALT", "FALCON", "QUARTZ", "CEDAR", "AMBER", "KESTREL")
+_CHAT_DISTRACTORS = (
+    (
+        "Quick side question: why does binary search require a sorted array?",
+        "Binary search halves the candidate interval by comparing against the midpoint; without monotonic order, discarding half can drop the target.",
+    ),
+    (
+        "By the way, what is the difference between TCP and UDP in one sentence?",
+        "TCP guarantees ordered, retransmitted byte-stream delivery, whereas UDP sends connectionless datagrams with minimal latency overhead.",
+    ),
+    (
+        "Unrelated check: what is 18 * 15?",
+        "18 * 15 = 270.",
+    ),
+    (
+        "Wait—in Python, what does `dict.get(k, 0)` return if `k` is missing?",
+        "It returns the default value `0` without raising a `KeyError`.",
+    ),
+)
+
+
+def _sample_en_hippocampus_chat_dialogue(rng: random.Random) -> EncodedDialogue:
+    """Dedicated English multi-turn Hippocampus fast-weight recall, OOV teaching, & live correction."""
+    mode = rng.random()
+    if mode < 0.40:
+        # 1. Novel English word teaching + inflection + mid-chat attribute correction
+        stem = _sample_en_pseudo_word(rng)
+        c1, c2 = rng.sample(_COLORS_EN, 2)
+        pl = inflect_plural(stem)
+        habitat = rng.choice(("basalt tidepools", "alpine scree", "cedar hollows", "limestone caverns"))
+        kind = rng.choice(("luminescent beetle", "glass-winged moth", "crystalline lichen", "desert gecko"))
+        u1 = f"Remember this new term: a '{stem}' is a {c1} {kind} found in {habitat}. Use the plural form in one sentence."
+        a1 = _wrap_scratch(
+            f"bind_lex: {stem} (pl={pl}) -> {c1} {kind} @ {habitat}",
+            f"Several {c1} {pl} clustered along the shaded {habitat} after rainfall.",
+        )
+        u2 = f"Correction—my notes were wrong: a {stem} is {c2}, not {c1}. Update that sentence and tell me what color it is."
+        a2 = _wrap_scratch(
+            f"delta_update: {stem}.color := {c2} (overwrite {c1})",
+            f"Got it—a {stem} is {c2}. Updated sentence: Several {c2} {pl} clustered along the shaded {habitat} after rainfall.",
+        )
+        return encode_dialogue_turns([(u1, a1), (u2, a2)], lang_id=0, bucket_id=3, style_id=2, allow_assistant_controls=True)
+
+    if mode < 0.75:
+        # 2. 3-turn Passkey / Project Fact recall across an intervening distractor turn
+        code = f"{rng.choice(_PASSKEY_PREFIXES)}-{rng.randint(104, 989)}"
+        proj = rng.choice(("Aurora", "Harbor", "Meridian", "Solstice", "Vertex"))
+        port = rng.choice((7040, 8120, 8443, 9092, 9310))
+        u1 = f"Please keep this in memory for our session: Project {proj} uses staging port {port} and token `{code}`. Just acknowledge briefly."
+        a1 = f"Noted: Project {proj} is on staging port {port} with token `{code}`."
+        d_u, d_a = rng.choice(_CHAT_DISTRACTORS)
+        if rng.random() < 0.5:
+            u3 = f"Back to Project {proj}: what token and staging port did I give you earlier?"
+            a3 = _wrap_scratch(
+                f"hip_recall: Project {proj} -> port={port}, token={code}",
+                f"Project {proj} uses token `{code}` on staging port {port}.",
+            )
+            turns = [(u1, a1), (d_u, d_a), (u3, a3)]
+        else:
+            new_port = port + 10
+            u3 = f"Update for Project {proj}: move the staging port to {new_port}, keep the same token, and print the full endpoint config."
+            a3 = _wrap_scratch(
+                f"hip_recall+update: Project {proj} token={code}, port {port}->{new_port}",
+                f"Updated Project {proj}: staging port is now {new_port} and token remains `{code}` (`localhost:{new_port}`, auth=`{code}`).",
+            )
+            turns = [(u1, a1), (d_u, d_a), (u3, a3)]
+        return encode_dialogue_turns(turns, lang_id=0, bucket_id=3, style_id=1, allow_assistant_controls=True)
+
+    # 3. Conversational arithmetic / rule override in multi-turn English chat
+    base_price = rng.randint(15, 65)
+    qty = rng.randint(3, 9)
+    disc1 = rng.choice((5, 10, 12))
+    disc2 = rng.choice((15, 18, 20))
+    tot1 = base_price * qty - disc1
+    tot2 = base_price * qty - disc2
+    item = rng.choice(("notebooks", "sensor kits", "linen shirts", "brass adapters"))
+    u1 = f"Suppose I buy {qty} {item} at ${base_price} each with a flat ${disc1} coupon. What is the total?"
+    a1 = _wrap_scratch(
+        f"calc: {qty} * {base_price} - {disc1} = {base_price * qty} - {disc1} = {tot1}",
+        f"{qty} × ${base_price} is ${base_price * qty}, minus the ${disc1} coupon gives **${tot1}**.",
+    )
+    u2 = f"Actually, swap the coupon to ${disc2} off instead and keep the same cart."
+    a2 = _wrap_scratch(
+        f"update_coupon: {disc1}->{disc2} => {base_price * qty} - {disc2} = {tot2}",
+        f"With the ${disc2} coupon on the same ${base_price * qty} subtotal, the new total is **${tot2}**.",
+    )
+    return encode_dialogue_turns([(u1, a1), (u2, a2)], lang_id=0, bucket_id=3, style_id=2, allow_assistant_controls=True)
+
 
 def build_stage5_sft_corpus(
     out_dir: str | Path = "artifacts/sft_data",
@@ -1053,6 +1141,8 @@ def build_stage5_sft_corpus(
     seed: int = 202605,
     max_doc_bytes: Optional[int] = None,
     cognitive_v2: bool = False,
+    en_chat: bool = False,
+    allowed_domains: Optional[tuple[int, ...] | list[int] | set[int]] = None,
 ) -> dict:
     """Build Stage 5 SFT dataset (`sft_train.*` + `sft_val.*` + `loss_mask.bin`)."""
     out_path = Path(out_dir)
@@ -1067,10 +1157,21 @@ def build_stage5_sft_corpus(
         train_bytes_target = int(train_mb * 1024 * 1024)
         val_bytes_target = int(val_mb * 1024 * 1024)
 
+    allow_set: Optional[set[int]] = (
+        {int(x) for x in allowed_domains}
+        if allowed_domains is not None
+        else ({0, 2, 3} if en_chat else None)
+    )
+
     total_target = train_bytes_target + val_bytes_target
-    if cognitive_v2:
+    if cognitive_v2 and en_chat:
+        # 48M English Chat + Live Hippocampus mix:
+        # 30% EN/Formal Socratic Reasoning + 30% EN Conversational/Writing + 15% Clean Python + 25% Hippocampus Recall/Correction
+        bucket_ids: tuple[int, ...] = (0, 1, 2, 3)
+        bucket_ratios = {0: 0.30, 1: 0.30, 2: 0.15, 3: 0.25}
+    elif cognitive_v2:
         # Exact 35% Logic : 35% Multi-Draft Writing : 30% Engineering Bugfix/SDK (Zero Rust)
-        bucket_ids: tuple[int, ...] = (0, 1, 2)
+        bucket_ids = (0, 1, 2)
         bucket_ratios = {0: 0.35, 1: 0.35, 2: 0.30}
     else:
         bucket_ids = (0, 1, 2, 3)
@@ -1120,6 +1221,8 @@ def build_stage5_sft_corpus(
                     except StopIteration:
                         v2_exhausted[1] = True
                 return _sample_v2_writing_polish_dialogue(rng)
+            if b_id == 3:
+                return _sample_en_hippocampus_chat_dialogue(rng)
             if not v2_exhausted[2] and rng.random() < 0.45:
                 try:
                     return next(hf_v2_2)
@@ -1150,6 +1253,8 @@ def build_stage5_sft_corpus(
         stalls = 0
         while bucket_bytes[b_id] < target_b:
             dlg = _next_for_bucket(b_id)
+            if allow_set is not None and dlg.lang_id not in allow_set:
+                continue
             if len(dlg.raw_bytes) > eff_max_doc_bytes:
                 continue
             h = hashlib.blake2b(dlg.raw_bytes, digest_size=16).digest()
@@ -1424,6 +1529,17 @@ def main() -> None:
         action="store_true",
         help="Build DCPA v2 35:35:30 holistic cognitive SFT (Socratic logic + multi-draft polish + Py/SQL/JS bugfix, zero Rust)",
     )
+    ap.add_argument(
+        "--en-chat",
+        action="store_true",
+        help="48M English Chat + Live Hippocampus recall/correction mix (strictly lang_ids {0,2,3}, zero ZH/SQL/JS)",
+    )
+    ap.add_argument(
+        "--domains",
+        type=str,
+        default=None,
+        help="Optional comma-separated allowed lang_ids (e.g. '0,2,3')",
+    )
     ap.add_argument("--max-doc-bytes", type=int, default=None)
     ap.add_argument("--hf-token", type=str, default=None, help="Optional HF Hub token (overrides HF_TOKEN/local.env/Colab Secrets)")
     ap.add_argument("--seed", type=int, default=202605)
@@ -1433,6 +1549,7 @@ def main() -> None:
 
         configure_hf_auth(args.hf_token)
 
+    dom_list = [int(x.strip()) for x in args.domains.split(",") if x.strip()] if args.domains else None
     res = build_stage5_sft_corpus(
         out_dir=args.out_dir,
         train_mb=args.train_mb,
@@ -1442,6 +1559,8 @@ def main() -> None:
         seed=args.seed,
         max_doc_bytes=args.max_doc_bytes,
         cognitive_v2=args.cognitive_v2,
+        en_chat=args.en_chat,
+        allowed_domains=dom_list,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 

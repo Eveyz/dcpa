@@ -2254,12 +2254,11 @@ def _fused_cosine_ce_bwd_op(
     )
     dtemp = dtemp_part.sum().to(vocab_temp.dtype)
 
-    # Keep SMEM strictly <= 50 KB on T4 (64 KB hardware limit):
-    # FP16/BF16 Tensor Core uses 2B/elem -> BLOCK_V=32 (34 KB); FP32 IEEE uses 4B/elem -> BLOCK_V=16 (50 KB).
-    block_v = 16 if (use_ieee or block_d > 256) else 32
-    block_m_dw = 16 if (use_ieee and block_d > 256) else 32
+    # Keep SMEM strictly <= 50 KB on T4 (64 KB hardware limit, accounting for Triton layout scratchpad):
+    block_v = 16
+    block_m_dw = 16 if block_d > 256 else 32
     n_v_blocks = 256 // block_v
-    n_splits = min(64 if block_v == 32 else 32, max(1, (N + 127) // 128))
+    n_splits = min(32, max(1, (N + 127) // 128))
     rows_per_split = (N + n_splits - 1) // n_splits
     dw_splits = torch.empty((n_splits, 256, D), device=h_2d.device, dtype=torch.float32)
     _cosine_ce_bwd_dw_kernel[(n_splits, n_v_blocks)](

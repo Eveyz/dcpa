@@ -215,6 +215,9 @@ GPU_PROFILE_ALIASES: dict[str, str] = {
     "g4_256k": "g4_256k",
     "blackwell_256k": "g4_256k",
     "h200_256k": "g4_256k",
+    "dgx_spark": "g4",
+    "spark": "g4",
+    "gb10": "g4",
     "local": "local",
     "cpu": "local",
     "mps": "local",
@@ -836,6 +839,83 @@ def seed_everything(seed: int, device: Optional[torch.device] = None) -> random.
             except Exception:
                 pass
     return random.Random(s)
+
+
+def _record_stream_recursive(obj: Any, stream: Any) -> None:
+    """Register `stream` on every CUDA tensor inside `obj` (tensor, dataclass, dict, sequence)."""
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _record_stream_recursive(v, stream)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _record_stream_recursive(v, stream)
+    elif hasattr(obj, "__dataclass_fields__"):
+        for fname in obj.__dataclass_fields__:
+            _record_stream_recursive(getattr(obj, fname), stream)
+
+
+class AsyncBatchPrefetcher:
+    """Overlaps CPU batch fetch + pinned H2D copy with GPU compute via a dedicated CUDA stream.
+
+    On CPU / MPS (or when `enabled=False`), executes as a zero-overhead synchronous passthrough.
+    Keeps pinned host tensors alive (`_inflight_cpu`) until `self._stream` completes H2D DMA so
+    `CachingHostAllocator` never recycles pinned memory mid-transfer.
+    All CUDA stream ownership stays strictly inside `utils/device.py` (Iron Law #1).
+    """
+
+    def __init__(self, device: torch.device, *, enabled: bool = True) -> None:
+        self.device = device
+        self.enabled = bool(enabled and device.type == "cuda" and is_cuda_available())
+        self._stream = torch.cuda.Stream(device=device) if self.enabled else None
+        self._pending: Any = None
+        self._pending_cpu: Any = None
+        self._inflight_cpu: Any = None
+
+    def _move_to_device(self, batch: Any) -> Any:
+        if hasattr(batch, "to") and callable(batch.to):
+            try:
+                return batch.to(device=self.device, non_blocking=self.enabled)
+            except TypeError:
+                return batch.to(self.device)
+        return batch
+
+    def prefetch(self, fetch_cpu_fn: Any) -> None:
+        """Queue one CPU batch fetch + async H2D transfer on the dedicated copy stream."""
+        if not self.enabled or self._stream is None or self._pending is not None:
+            return
+        if self._inflight_cpu is not None:
+            # Ensure previous step's H2D DMA on `_stream` has physically completed before freeing host pinned pages
+            self._stream.synchronize()
+            self._inflight_cpu = None
+        cpu_batch = fetch_cpu_fn()
+        with torch.cuda.stream(self._stream):
+            self._pending = self._move_to_device(cpu_batch)
+        self._pending_cpu = cpu_batch
+
+    def pop_or_fetch(self, fetch_cpu_fn: Any) -> Any:
+        """Return the prefetched GPU batch (synchronizing compute stream onto copy stream), or fetch now."""
+        if self.enabled and self._stream is not None and self._pending is not None:
+            cur_stream = torch.cuda.current_stream(self.device)
+            cur_stream.wait_stream(self._stream)
+            batch = self._pending
+            self._pending = None
+            # Keep `cpu_batch` pinned pages alive until `_stream` is synchronized on next prefetch/reset
+            self._inflight_cpu = self._pending_cpu
+            self._pending_cpu = None
+            _record_stream_recursive(batch, cur_stream)
+            return batch
+        return self._move_to_device(fetch_cpu_fn())
+
+    def reset(self) -> None:
+        """Drop any queued prefetched batch safely (e.g., across stage grid-shape transitions)."""
+        if self.enabled and self._stream is not None and (self._pending_cpu is not None or self._inflight_cpu is not None):
+            self._stream.synchronize()
+        self._pending = None
+        self._pending_cpu = None
+        self._inflight_cpu = None
 
 
 def describe_hardware_profile(profile: HardwareProfile) -> str:

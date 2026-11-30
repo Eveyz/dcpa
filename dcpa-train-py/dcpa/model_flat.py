@@ -22,9 +22,10 @@ Global v3.3 red lines:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Iterator, Literal, Optional
 
 import torch
 import torch.nn as nn
@@ -90,6 +91,48 @@ class DCPAFlatForwardOutput:
         return {k: float(v) for k, v in zip(keys, vals)}
 
 
+class _G2CarrierStepAdapter:
+    """Callable G2 bridge enabling Hippocampus 2-slot eviction compaction & chunk-level weight hoisting."""
+
+    emits_two_slot_eviction: bool = True
+
+    def __init__(self, carrier_g2: ContractiveGraphCarrier) -> None:
+        self._carrier_g2 = carrier_g2
+        self._step_ctx: Optional[dict[str, Any]] = None
+
+    @contextlib.contextmanager
+    def chunk_context(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> Iterator[None]:
+        prev = self._step_ctx
+        self._step_ctx = self._carrier_g2.prepare_step_context(batch_size, device, dtype)
+        try:
+            yield
+        finally:
+            self._step_ctx = prev
+
+    def __call__(
+        self,
+        state: CarrierGraphState,
+        x_in: torch.Tensor,
+        reset: torch.Tensor,
+        valid: torch.Tensor,
+        pin_trig: torch.Tensor,
+        unpin_trig: torch.Tensor,
+    ) -> tuple[CarrierGraphState, CarrierGraphState, torch.Tensor, torch.Tensor, Any]:
+        next_state, prior_state, evict_weight, evict_target, _empty_write, _has_empty, slot_info = (
+            self._carrier_g2.step_single(
+                state=state,
+                x_in=x_in,
+                seg_reset=reset,
+                seg_valid=valid,
+                pin_trig=pin_trig,
+                unpin_trig=unpin_trig,
+                return_slot_info=True,
+                step_ctx=self._step_ctx,
+            )
+        )
+        return next_state, prior_state, evict_weight, evict_target, slot_info
+
+
 class DCPAModelFlat(nn.Module):
     """Top-level DCPA-Flat v3.3 architecture."""
 
@@ -131,6 +174,7 @@ class DCPAModelFlat(nn.Module):
         )
 
         self._init_top_weights()
+        self._g2_carrier_step_adapter = _G2CarrierStepAdapter(self.carrier_g2)
 
     def _init_top_weights(self) -> None:
         nn.init.normal_(self.bos_concept, std=0.02)
@@ -146,29 +190,6 @@ class DCPAModelFlat(nn.Module):
         """Parameter-free Unit-RMSNorm: norm = sqrt(D), O(1) per-dim MSE, immune to scale collapse."""
         xf = x.float()
         return xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-
-    def _g2_carrier_step_adapter(
-        self,
-        state: CarrierGraphState,
-        x_in: torch.Tensor,
-        reset: torch.Tensor,
-        valid: torch.Tensor,
-        pin_trig: torch.Tensor,
-        unpin_trig: torch.Tensor,
-    ) -> tuple[CarrierGraphState, CarrierGraphState, torch.Tensor, torch.Tensor, Any]:
-        """Bridge `ContractiveGraphCarrier.step_single(..., return_slot_info=True)` to `HippocampusFlat`."""
-        next_state, prior_state, evict_weight, evict_target, _empty_write, _has_empty, slot_info = (
-            self.carrier_g2.step_single(
-                state=state,
-                x_in=x_in,
-                seg_reset=reset,
-                seg_valid=valid,
-                pin_trig=pin_trig,
-                unpin_trig=unpin_trig,
-                return_slot_info=True,
-            )
-        )
-        return next_state, prior_state, evict_weight, evict_target, slot_info
 
     # ------------------------------------------------------------------
     # Plugin Hot-Mount & Stage Freeze Controls
@@ -384,6 +405,7 @@ class DCPAModelFlat(nn.Module):
         use_checkpoint: bool = False,
         forced_spikes: Optional[torch.Tensor] = None,
         write_threshold: Optional[float] = None,
+        return_logits: bool = True,
     ) -> DCPAFlatForwardOutput:
         """Execute full static-grid forward pass `[P, T] -> [P, S] -> [P, T, 256]`.
 
@@ -404,17 +426,22 @@ class DCPAModelFlat(nn.Module):
         use_hip = bool(stage in ("hippocampus", "full")) if hip_enabled is None else bool(hip_enabled)
 
         # 1. SGSCFlat + static S+1 overflow-protected prefix scatter bridge
-        bridge: ScatterBridgeOut = self.sgsc(batch, tau_s=tau_s, forced_spikes=forced_spikes, grid_segs=S)
+        bridge: ScatterBridgeOut = self.sgsc(
+            batch, tau_s=tau_s, forced_spikes=forced_spikes, grid_segs=S, return_logits=return_logits
+        )
 
-        # Auxiliary SGSC causal byte prior loss (strictly masked over valid non-overflow bytes)
+        # Auxiliary SGSC causal byte prior loss (reuses cached `bridge.prior_ce` to avoid duplicate 134MB log_softmax!)
         with fp32_island(device):
             valid_byte = (batch.doc_id_byte >= 0) & (~bridge.byte_overflow)
             eff_w_byte = batch.loss_weight.float() * valid_byte.float()
-            prior_ce_raw = F.cross_entropy(
-                bridge.prior_logits.float().reshape(P * T, cfg.vocab_size),
-                batch.x_bytes.to(torch.long).reshape(P * T),
-                reduction="none",
-            ).view(P, T)
+            if bridge.prior_ce is not None:
+                prior_ce_raw = bridge.prior_ce.float()
+            else:
+                prior_ce_raw = F.cross_entropy(
+                    bridge.prior_logits.float().reshape(P * T, cfg.vocab_size),
+                    batch.x_bytes.to(torch.long).reshape(P * T),
+                    reduction="none",
+                ).view(P, T)
             loss_sgsc_prior = (prior_ce_raw * eff_w_byte).sum() / eff_w_byte.sum().clamp_min(1.0)
 
             # Spike rate regularization via STE: locks zero-loss equilibrium strictly to TRUE discrete
@@ -436,7 +463,7 @@ class DCPAModelFlat(nn.Module):
             x0_causal = torch.where(bridge.seg_reset.unsqueeze(-1), bos.expand(P, S, -1), x0_prev)
             f_out_seg = self.w_sensory_bypass(x0_causal)
             delta_syn_seg = self.w_delta_syn(torch.cat([x0_causal, bridge.seg_l_reg.to(x0_causal.dtype)], dim=-1))
-            pmd_out = self.pmd(batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg)
+            pmd_out = self.pmd(batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg, return_logits=return_logits)
             loss_lang = pmd_out.ce_loss
             loss_halt = pmd_out.halt_loss
             loss_total = (
@@ -605,7 +632,9 @@ class DCPAModelFlat(nn.Module):
         )
 
         # 9. PMDFlat: zero-sync gather -> inverse RoPE demod -> 128B stack -> byte CE + L_halt
-        pmd_out: PMDFlatOutput = self.pmd(batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg)
+        pmd_out: PMDFlatOutput = self.pmd(
+            batch, bridge, f_out_seg, delta_syn_seg=delta_syn_seg, return_logits=return_logits
+        )
         loss_lang = pmd_out.ce_loss
         loss_halt = pmd_out.halt_loss
 
@@ -760,6 +789,7 @@ class DCPAModelFlat(nn.Module):
             ring_stem, ring_pos, ring_depth, ring_valid = self.copy_ring.init_ring_state(
                 1, device=device, dtype=torch.float32
             )
+            ring_write_ptr = 0
             ring_sem: Optional[torch.Tensor] = (
                 None
                 if cfg.share_stem_ring
@@ -903,8 +933,9 @@ class DCPAModelFlat(nn.Module):
                     charge_e_all[t] = charge_cur[0]
 
                 # (C) Absorb completed segment `s` into rings, L1, G1, L2-L3, and Hippocampus + G2
-                ring_stem, ring_pos, ring_depth, ring_valid = self.copy_ring.push_ring(
-                    ring_stem, ring_pos, ring_depth, ring_valid, f_s, pos_s, en_dep_s
+                ring_slot_cur = ring_write_ptr % int(W)
+                ring_write_ptr = self.copy_ring.push_ring_inplace(
+                    ring_stem, ring_pos, ring_depth, ring_valid, ring_write_ptr, f_s, pos_s, en_dep_s
                 )
                 x1_s = self.cortical.step_streaming_pre_g1(
                     x0_step=x0_s,
@@ -965,7 +996,7 @@ class DCPAModelFlat(nn.Module):
                     max_beta_list.append(torch.zeros((), device=device, dtype=torch.float32))
 
                 if ring_sem is not None and c_kv_sem_s is not None:
-                    ring_sem = torch.cat([ring_sem[:, 1:, :], c_kv_sem_s.float().unsqueeze(1)], dim=1)
+                    ring_sem[:, ring_slot_cur, :].copy_(c_kv_sem_s.float())
                 x3_prev = x3_s
 
                 x1_list.append(x1_s[0])
@@ -1004,6 +1035,9 @@ class DCPAModelFlat(nn.Module):
             }
         finally:
             self.train(was_training)
+
+    # Alias matching benchmark & doc nomenclature (`run_streaming_document` <-> `forward_streaming_sequence`)
+    run_streaming_document = forward_streaming_sequence
 
 
 __all__ = [

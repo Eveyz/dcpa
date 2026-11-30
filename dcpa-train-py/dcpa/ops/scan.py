@@ -41,10 +41,15 @@ DEFAULT_SCAN_CHUNK_SIZE: int = 256
 
 
 def _select_diag_block_d(D: int) -> int:
-    """Choose register-spill-free feature tile width for 2D Triton diagonal scan kernels."""
+    """Choose cache-line-coalesced, register-spill-free feature tile width for 2D Triton diagonal scan kernels.
+
+    Uses `BLOCK_D=32` (128B FP32 full cache-line coalescing, halving CTA count) when `D >= 128`
+    (e.g. `d_s = 192, 256` in Flat v3.3), while preserving `BLOCK_D=16` for smaller `D = 64`
+    to maintain single-pass Regime 1 SM occupancy.
+    """
     if D <= 1:
         return 1
-    return 16
+    return 32 if D >= 128 else 16
 
 
 if HAS_TRITON:

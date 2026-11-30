@@ -27,6 +27,8 @@ from dcpa.interfaces import DCPAFlatConfig
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.rope import apply_concept_rope_2d
+from dcpa.ops.triton_fused import fused_copy_ring_attn
+from dcpa.ops.triton_train_ops import flash_copy_ring_attn_autograd
 
 
 class HolographicCopyRing(nn.Module):
@@ -126,6 +128,7 @@ class HolographicCopyRing(nn.Module):
             q_depth,
             theta_base=self.cfg.rope_theta_concept,
             scope_period=self.cfg.rope_period,
+            inplace=True,
         )
         k_rot = apply_concept_rope_2d(
             k_raw,
@@ -133,7 +136,32 @@ class HolographicCopyRing(nn.Module):
             k_depth,
             theta_base=self.cfg.rope_theta_concept,
             scope_period=self.cfg.rope_period,
+            inplace=True,
         )
+
+        # Flash CopyRing fast path (CUDA + Triton): autograd custom_op in train/compile, zero-LSE kernel in eval
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
+            f_copy_fused = flash_copy_ring_attn_autograd(
+                q_rot,
+                k_rot,
+                f_stem,
+                seg_doc_id,
+                self.b_sink,
+                window_size=W,
+                scale=self.scale,
+            )
+        else:
+            f_copy_fused = fused_copy_ring_attn(
+                q_rot,
+                k_rot,
+                f_stem,
+                seg_doc_id,
+                self.b_sink,
+                window_size=W,
+                scale=self.scale,
+            )
+        if f_copy_fused is not None:
+            return f_copy_fused
 
         # Partition strictly within each lane [P, N_c, W, ...] before flattening P * N_c
         q_ch = q_rot.view(P, N_c, W, H, d_k)
@@ -165,15 +193,17 @@ class HolographicCopyRing(nn.Module):
         same_doc = (doc_q.unsqueeze(2) == doc_2w.unsqueeze(1)) & (doc_q.unsqueeze(2) >= 0)  # [P*N_c, W, 2W]
         valid_win = same_doc.unsqueeze(1) & self.band_mask                          # [P*N_c, 1, W, 2W]
 
+        # Native BF16/FP16/FP32 Tensor Core matmuls; strictly FP32 mask + sink softmax + head mean
+        scores_raw = torch.matmul(q_blk, k_2w.transpose(-2, -1))
         with fp32_island(device):
-            scores_win = torch.matmul(q_blk.float(), k_2w.float().transpose(-2, -1)) * self.scale
+            scores_win = scores_raw.float() * self.scale
             scores_win = torch.where(valid_win, scores_win, torch.full_like(scores_win, float("-inf")))
             sink_col = self.b_sink.float().view(1, H, 1, 1).expand(B_blk, H, W, 1)
             all_scores = torch.cat([scores_win, sink_col], dim=-1)                  # [P*N_c, H, W, 2W + 1]
             all_attn = F.softmax(all_scores, dim=-1)                                # guaranteed NaN-free
             attn_win = all_attn[..., : 2 * W]                                       # sink value == 0
             copy_weights = attn_win.mean(dim=1)                                     # [P*N_c, W, 2W]
-            f_copy_blk = torch.matmul(copy_weights, v_2w.float())                   # [P*N_c, W, d_s]
+        f_copy_blk = torch.matmul(copy_weights.to(orig_dtype), v_2w)                # [P*N_c, W, d_s]
 
         return f_copy_blk.view(P, S, d_s).to(orig_dtype)
 
@@ -217,6 +247,34 @@ class HolographicCopyRing(nn.Module):
         ones_b = torch.ones((B, 1), device=dev, dtype=torch.bool)
         new_ring_valid = torch.cat([ring_valid[:, 1:], ones_b], dim=1)
         return new_ring_stem, new_ring_pos, new_ring_depth, new_ring_valid
+
+    @staticmethod
+    def push_ring_inplace(
+        ring_stem: torch.Tensor,
+        ring_pos: torch.Tensor,
+        ring_depth: torch.Tensor,
+        ring_valid: torch.Tensor,
+        write_ptr: int,
+        new_stem: torch.Tensor,
+        new_pos: torch.Tensor,
+        new_depth: Optional[torch.Tensor] = None,
+    ) -> int:
+        """Zero-copy O(1) circular-buffer in-place ring write for no-grad streaming decode.
+
+        Because `step_streaming` indexes keys by `ring_pos` (permutation-invariant across the
+        `W` ring slots), overwriting `slot = write_ptr % W` matches `push_ring` bit-for-bit
+        while avoiding four `torch.cat` allocations every segment.
+        """
+        B, W = ring_pos.shape
+        slot = int(write_ptr) % int(W)
+        ring_stem[:, slot, :].copy_(new_stem.to(ring_stem.dtype))
+        ring_pos[:, slot].copy_(new_pos.to(ring_pos.dtype).view(B))
+        if new_depth is None:
+            ring_depth[:, slot].zero_()
+        else:
+            ring_depth[:, slot].copy_(new_depth.to(device=ring_depth.device, dtype=ring_depth.dtype).view(B))
+        ring_valid[:, slot].fill_(True)
+        return (slot + 1) % int(W)
 
     def step_streaming(
         self,

@@ -15,6 +15,14 @@ from typing import Optional
 import torch
 
 from dcpa.ops.fp32 import fp32_island
+from dcpa.ops.triton_fused import (
+    _can_mutate_inplace,
+    _has_unique_element_storage,
+    _tensors_share_storage,
+    fused_concept_rope_2d,
+    fused_gather_holographic_rope,
+    fused_holographic_rope,
+)
 
 _ROPE_FREQ_CACHE: dict[tuple[int, float, int, str], torch.Tensor] = {}
 _ROPE_TABLE_CACHE: dict[tuple[int, float, int, int, str], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -49,6 +57,7 @@ def apply_concept_rope_2d(
     theta_base: float = 10000.0,
     scope_period: float = 33.0,
     inverse: bool = False,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Apply dual-coordinate Concept-RoPE (`3/4` relative concept order + `1/4` AST scope depth).
 
@@ -57,11 +66,26 @@ def apply_concept_rope_2d(
       concept_pos: `[...]` float/int concept index within document (broadcastable across `H`).
       scope_depth: `[...]` float/int structural bracket/scope depth in `[0, 31]`.
       inverse:     if True, applies exact transpose `R(-pos, -depth)` (used in O(1) ring relative query).
+      inplace:     if True and running CUDA+Triton inference on an owned contiguous buffer,
+                   overwrites `x` in-place to eliminate allocation & HBM write overhead.
     """
-    orig_dtype = x.dtype
     d_head = x.shape[-1]
     if d_head % 2 != 0:
         raise ValueError(f"apply_concept_rope_2d requires even head dim, got {d_head}")
+
+    fused_out = fused_concept_rope_2d(
+        x,
+        concept_pos,
+        scope_depth,
+        theta_base=theta_base,
+        scope_period=scope_period,
+        inverse=inverse,
+        inplace=inplace,
+    )
+    if fused_out is not None:
+        return fused_out
+
+    orig_dtype = x.dtype
     half = d_head // 2
     scope_pairs = max(1, half // 4)
     pos_pairs = half - scope_pairs
@@ -95,7 +119,17 @@ def apply_concept_rope_2d(
         y_even = x_even * cos_a - x_odd * sin_a
         y_odd = x_even * sin_a + x_odd * cos_a
         out = torch.stack((y_even, y_odd), dim=-1).flatten(-2)
-    return out.to(orig_dtype)
+    out_cast = out.to(orig_dtype)
+    if (
+        inplace
+        and _can_mutate_inplace(x)
+        and _has_unique_element_storage(x)
+        and (not _tensors_share_storage(x, concept_pos))
+        and (not _tensors_share_storage(x, scope_depth))
+    ):
+        x.copy_(out_cast)
+        return x
+    return out_cast
 
 
 def compute_causal_byte_scope_depth(
@@ -273,6 +307,7 @@ def apply_holographic_rope(
     num_harmonics: int = 16,
     inverse: bool = False,
     max_pos: Optional[int] = None,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Apply R_Theta(+positions) or R_Theta(-positions) to x[..., D].
 
@@ -286,9 +321,27 @@ def apply_holographic_rope(
     """
     orig_dtype = x.dtype
     dim = x.shape[-1]
+    cos_tbl: Optional[torch.Tensor] = None
+    sin_tbl: Optional[torch.Tensor] = None
+    if max_pos is not None and not torch.is_floating_point(positions):
+        cos_tbl, sin_tbl = _get_rope_tables(dim, period, num_harmonics, int(max_pos), x.device)
+
+    fused_out = fused_holographic_rope(
+        x,
+        positions,
+        period=period,
+        num_harmonics=num_harmonics,
+        inverse=inverse,
+        max_pos=max_pos,
+        cos_tbl=cos_tbl,
+        sin_tbl=sin_tbl,
+        inplace=inplace,
+    )
+    if fused_out is not None:
+        return fused_out
+
     with fp32_island(x.device):
-        if max_pos is not None and not torch.is_floating_point(positions):
-            cos_tbl, sin_tbl = _get_rope_tables(dim, period, num_harmonics, int(max_pos), x.device)
+        if cos_tbl is not None and sin_tbl is not None and max_pos is not None:
             idx = positions.to(dtype=torch.long).clamp(0, int(max_pos))
             cos_a = cos_tbl[idx]
             sin_a = -sin_tbl[idx] if inverse else sin_tbl[idx]
@@ -307,4 +360,55 @@ def apply_holographic_rope(
         y_even = x_even * cos_a - x_odd * sin_a
         y_odd = x_even * sin_a + x_odd * cos_a
         out = torch.stack((y_even, y_odd), dim=-1).flatten(-2)
-    return out.to(orig_dtype)
+    out_cast = out.to(orig_dtype)
+    if (
+        inplace
+        and _can_mutate_inplace(x)
+        and _has_unique_element_storage(x)
+        and (not _tensors_share_storage(x, positions))
+    ):
+        x.copy_(out_cast)
+        return x
+    return out_cast
+
+
+def gather_and_apply_holographic_rope(
+    seg_vals: torch.Tensor,
+    byte_to_seg: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    period: float = 33.0,
+    num_harmonics: int = 16,
+    inverse: bool = True,
+    max_pos: int = 16,
+) -> torch.Tensor:
+    """Fused `gather_seg_to_byte(seg_vals, byte_to_seg)` + `apply_holographic_rope(..., inverse=inverse)`.
+
+    Uses a single-pass Triton kernel on CUDA inference (zero intermediate `[P, T, d_s]` HBM write
+    and zero `S+1` trash-slot concat); falls back to exact PyTorch gather + RoPE otherwise.
+    """
+    dim = int(seg_vals.shape[-1])
+    cos_tbl, sin_tbl = _get_rope_tables(dim, period, num_harmonics, int(max_pos), seg_vals.device)
+    fused_out = fused_gather_holographic_rope(
+        seg_vals,
+        byte_to_seg,
+        positions,
+        cos_tbl,
+        sin_tbl,
+        max_pos=int(max_pos),
+        inverse=inverse,
+    )
+    if fused_out is not None:
+        return fused_out
+
+    from dcpa.ops.static_grid import gather_seg_to_byte
+
+    gathered = gather_seg_to_byte(seg_vals, byte_to_seg)
+    return apply_holographic_rope(
+        gathered,
+        positions,
+        period=period,
+        num_harmonics=num_harmonics,
+        inverse=inverse,
+        max_pos=max_pos,
+    )

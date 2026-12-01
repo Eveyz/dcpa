@@ -1187,8 +1187,8 @@ if HAS_TRITON:
         occ_s1 = tl.where(offs_k == k_star, rho_boost, rho_t)
         occ_emp = tl.where(offs_k == k_cold, write_occ, rho_t)
         occ_mrg = tl.where(offs_k == u_star, rho_or, tl.where(offs_k == v_star, write_occ, rho_t))
-        occ_s2 = (1.0 - sf) * occ_emp + sf * occ_mrg
-        occ_upd = tl.minimum(tl.maximum(ga * occ_s1 + (1.0 - ga) * occ_s2, occ_min), occ_max)
+        occ_s2 = occ_emp + sf * (occ_mrg - occ_emp)
+        occ_upd = tl.minimum(tl.maximum(occ_s2 + ga * (occ_s1 - occ_s2), occ_min), occ_max)
         if PIN_ENABLED:
             pin_s0_k = pinned_pre_p & (offs_k == 0)
             occ_upd = tl.where(pin_s0_k, occ_pre, occ_upd)
@@ -1325,8 +1325,8 @@ if HAS_TRITON:
         occ_s1 = tl.where(offs_k == k_star, rho_boost, rho_t)
         occ_emp = tl.where(offs_k == k_cold, write_occ, rho_t)
         occ_mrg = tl.where(offs_k == u_star, rho_or, tl.where(offs_k == v_star, write_occ, rho_t))
-        occ_s2 = (1.0 - sf) * occ_emp + sf * occ_mrg
-        occ_upd = tl.minimum(tl.maximum(ga * occ_s1 + (1.0 - ga) * occ_s2, occ_min), occ_max)
+        occ_s2 = occ_emp + sf * (occ_mrg - occ_emp)
+        occ_upd = tl.minimum(tl.maximum(occ_s2 + ga * (occ_s1 - occ_s2), occ_min), occ_max)
         if PIN_ENABLED:
             pin_s0_k = pinned_pre_p & (offs_k == 0)
             occ_upd = tl.where(pin_s0_k, occ_pre, occ_upd)

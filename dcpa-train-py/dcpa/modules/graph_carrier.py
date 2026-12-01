@@ -757,7 +757,11 @@ class ContractiveGraphCarrier(nn.Module):
                     + w_u.unsqueeze(-1) * s_merged.unsqueeze(1)
                     + w_v.unsqueeze(-1) * u_in_f.unsqueeze(1)
                 )
-                occ_merge = w_keep * rho_tilde + w_u * rho_or.unsqueeze(1) + w_v * self.write_occ
+                occ_merge = (
+                    rho_tilde
+                    + w_u * (rho_or.unsqueeze(1) - rho_tilde)
+                    + w_v * (self.write_occ - rho_tilde)
+                )
 
                 # Edge contraction & merge for Branch 2B: average incident edges of (i*, j*) into u*,
                 # write fresh bilinear edges for freed slot v*, zero self-loops
@@ -784,14 +788,14 @@ class ContractiveGraphCarrier(nn.Module):
                 sf_o = sigma_full.view(P, 1)
                 sf_e = sigma_full.view(P, 1, 1, 1)
                 slots_s2 = (1.0 - sf_s) * slots_empty + sf_s * slots_merge
-                occ_s2 = (1.0 - sf_o) * occ_empty + sf_o * occ_merge
+                occ_s2 = occ_empty + sf_o * (occ_merge - occ_empty)
                 edges_s2 = (1.0 - sf_e) * edges_empty + sf_e * edges_merge
 
                 ga_s = g_assim.view(P, 1, 1)
                 ga_o = g_assim
                 ga_e = g_assim.view(P, 1, 1, 1)
                 slots_upd = ga_s * slots_s1 + (1.0 - ga_s) * slots_s2
-                occ_upd = (ga_o * occ_s1 + (1.0 - ga_o) * occ_s2).clamp(self.occ_min, self.occ_max)
+                occ_upd = (occ_s2 + ga_o * (occ_s1 - occ_s2)).clamp(self.occ_min, self.occ_max)
                 edges_upd = (ga_e * edges_s1 + (1.0 - ga_e) * edges_s2).clamp(-0.9999, 0.9999)
 
                 # Bit-exact preservation of Slot-0 while already pinned (lam_0 = 1.0)

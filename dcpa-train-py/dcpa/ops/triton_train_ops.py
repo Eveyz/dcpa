@@ -1589,8 +1589,8 @@ if HAS_TRITON:
         occ_s1 = tl.where(offs_k == k_star, rho_boost, rho_t)
         occ_emp = tl.where(offs_k == k_cold, write_occ, rho_t)
         occ_mrg = tl.where(offs_k == u_star, rho_or, tl.where(offs_k == v_star, write_occ, rho_t))
-        occ_s2 = (1.0 - sf) * occ_emp + sf * occ_mrg
-        occ_raw = ga * occ_s1 + (1.0 - ga) * occ_s2
+        occ_s2 = occ_emp + sf * (occ_mrg - occ_emp)
+        occ_raw = occ_s2 + ga * (occ_s1 - occ_s2)
         occ_upd1 = tl.minimum(tl.maximum(occ_raw, occ_min), occ_max)
         if PIN_ENABLED:
             occ_upd1 = tl.where(pinned_pre_p & (offs_k == 0), occ_pre, occ_upd1)

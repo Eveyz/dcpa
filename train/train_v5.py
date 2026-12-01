@@ -1,0 +1,377 @@
+"""Minimal 1-Stage End-to-End Trainer for DCPA v5 (`DCPAModelV5`).
+
+Features:
+  - Single end-to-end training stage (zero 5-stage freeze/unfreeze choreography!).
+  - Two clean losses: Next-Byte CE (`loss_lang`) + H-Net Ratio Balance (`loss_ratio`).
+  - Reuses existing `.bin` / `.idx` / `.loss_mask.bin` datasets via `StaticGridByteDataset`.
+  - WSD learning rate schedule, gradient accumulation, AMP (`utils/device.py`), optional `torch.compile`,
+    distributed DDP (`utils/distributed.py`), W&B logging, and safetensors checkpoint export.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+import torch
+import yaml
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_TRAIN_PY = _REPO_ROOT / "dcpa-train-py"
+for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from data.ragged_dataloader import StaticGridByteDataset, build_static_grid_dataloader
+from dcpa.compile_utils import get_clean_state_dict
+from dcpa.interfaces import DCPAV5Config, StaticGridBatch
+from dcpa.model_v5 import DCPAModelV5
+from utils.device import (
+    AsyncBatchPrefetcher,
+    amp_autocast,
+    configure_cuda_tf32,
+    get_device,
+    resolve_amp_dtype,
+    seed_everything,
+    synchronize,
+)
+from utils.distributed import (
+    all_reduce_gradients_coalesced,
+    all_reduce_metrics_dict,
+    broadcast_model_state,
+    cleanup_distributed_context,
+    init_distributed_context,
+    sync_tensor_avg_,
+)
+from utils.wandb_tracker import WandbTracker, resolve_wandb_settings
+
+
+def load_v5_config_from_yaml(path: str | Path, preset_override: Optional[str] = None) -> tuple[DCPAV5Config, dict[str, Any]]:
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping in {path}")
+
+    preset_name = (preset_override or str(raw.get("preset", "v5_48m"))).strip()
+    presets = {
+        "v5_micro": DCPAV5Config.v5_micro,
+        "v5_22m": DCPAV5Config.v5_22m,
+        "v5_48m": DCPAV5Config.v5_48m,
+        "v5_200m": DCPAV5Config.v5_200m,
+    }
+    if preset_name not in presets:
+        raise ValueError(f"Unknown DCPA v5 preset: {preset_name!r}")
+
+    cfg_dict = presets[preset_name]().to_dict()
+    for k, v in (raw.get("model") or {}).items():
+        if k in cfg_dict:
+            cfg_dict[k] = v
+    if isinstance(cfg_dict.get("swa_layer_indices"), list):
+        cfg_dict["swa_layer_indices"] = tuple(int(x) for x in cfg_dict["swa_layer_indices"])
+    return DCPAV5Config(**cfg_dict), raw
+
+
+def wsd_lr_multiplier(step: int, total_steps: int, warmup_steps: int, decay_frac: float, min_ratio: float) -> float:
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    decay_steps = max(1, int(round(total_steps * decay_frac)))
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return 1.0
+    progress = min(1.0, float(step - decay_start) / float(max(1, total_steps - decay_start)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(min_ratio + (1.0 - min_ratio) * cosine)
+
+
+def make_synthetic_batch(P: int, T: int, seed: int) -> StaticGridBatch:
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randint(32, 126, (P, T), generator=g, dtype=torch.uint8)
+    doc_id = torch.zeros((P, T), dtype=torch.int32)
+    doc_start = torch.zeros((P, T), dtype=torch.bool)
+    doc_end = torch.zeros((P, T), dtype=torch.bool)
+    half = T // 2
+    if half > 16:
+        doc_id[:, half:] = 1
+        doc_start[:, 0] = True
+        doc_start[:, half] = True
+        doc_end[:, half - 1] = True
+        doc_end[:, -1] = True
+    else:
+        doc_start[:, 0] = True
+        doc_end[:, -1] = True
+    lw = torch.ones((P, T), dtype=torch.float32)
+    meta = torch.zeros((P * 2, 3), dtype=torch.int32)
+    return StaticGridBatch(x, doc_id, doc_start, doc_end, lw, meta)
+
+
+def save_checkpoint(
+    out_dir: Path,
+    model: DCPAModelV5,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    cfg: DCPAV5Config,
+    tag: str = "latest",
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_dir / f"ckpt_{tag}.pt"
+    torch.save(
+        {
+            "step": step,
+            "config": cfg.to_dict(),
+            "model": get_clean_state_dict(model),
+            "optimizer": optimizer.state_dict(),
+        },
+        ckpt_path,
+    )
+    cfg.save_json(out_dir / "config.json")
+    return ckpt_path
+
+
+@torch.no_grad()
+def evaluate_bpb(
+    model: DCPAModelV5,
+    val_iter_fn,
+    device: torch.device,
+    amp_dtype: Optional[torch.dtype],
+    num_batches: int = 8,
+) -> dict[str, float]:
+    model.eval()
+    totals: dict[str, float] = {}
+    n = 0
+    for batch in val_iter_fn():
+        if n >= num_batches:
+            break
+        batch_dev = batch.to(device, non_blocking=(device.type == "cuda"))
+        with amp_autocast(device, dtype=amp_dtype):
+            out = model(batch_dev, use_checkpoint=False)
+        m = out.materialize_metrics()
+        for k, v in m.items():
+            totals[k] = totals.get(k, 0.0) + v
+        n += 1
+    model.train()
+    return {f"val_{k}": v / max(n, 1) for k, v in totals.items()}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="DCPA v5 Minimalist Parallel 1-Stage Trainer")
+    ap.add_argument("--config", type=str, default="configs/v5/dcpa_v5_48m.yaml")
+    ap.add_argument("--preset", type=str, default=None)
+    ap.add_argument("--data-dir", type=str, default="artifacts/data")
+    ap.add_argument("--out-dir", type=str, default="artifacts/v5_run")
+    ap.add_argument("--total-steps", type=int, default=None)
+    ap.add_argument("--grad-accum", type=int, default=None)
+    ap.add_argument("--compile", action="store_true", default=None)
+    ap.add_argument("--no-compile", dest="compile", action="store_false")
+    ap.add_argument("--grad-checkpoint", action="store_true", default=None)
+    ap.add_argument("--smoke", action="store_true", help="Fast synthetic 4-step end-to-end smoke test")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    dist_ctx, dist_inited = init_distributed_context()
+    device = get_device()
+    seed_everything(args.seed + dist_ctx.rank)
+
+    if args.smoke and args.preset is None:
+        cfg = DCPAV5Config.v5_micro()
+        raw = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) if Path(args.config).exists() else {}
+    else:
+        cfg, raw = load_v5_config_from_yaml(args.config, preset_override=args.preset)
+    hw_cfg = raw.get("hardware") or {}
+    tr_cfg = raw.get("training") or {}
+    data_cfg = raw.get("data") or {}
+
+    if hw_cfg.get("allow_tf32", True):
+        configure_cuda_tf32(device)
+
+    amp_dtype = resolve_amp_dtype(device, amp_mode=str(hw_cfg.get("amp", "auto")))
+    total_steps = 4 if args.smoke else int(args.total_steps or tr_cfg.get("total_steps", 10000))
+    warmup_steps = 1 if args.smoke else int(tr_cfg.get("warmup_steps", 400))
+    decay_frac = float(tr_cfg.get("wsd_decay_fraction", 0.18))
+    min_lr_ratio = float(tr_cfg.get("min_lr_ratio", 0.05))
+    grad_accum = 1 if args.smoke else int(args.grad_accum or hw_cfg.get("grad_accum_steps", 1))
+    use_ckpt = bool(hw_cfg.get("grad_checkpoint", False) if args.grad_checkpoint is None else args.grad_checkpoint)
+    use_compile = bool(hw_cfg.get("compile_model", False) if args.compile is None else args.compile) and (not args.smoke)
+    eval_every = 2 if args.smoke else int(tr_cfg.get("eval_every_steps", 500))
+    save_every = 4 if args.smoke else int(tr_cfg.get("save_every_steps", 1000))
+
+    model = DCPAModelV5(cfg).to(device)
+    if dist_ctx.world_size > 1:
+        broadcast_model_state(model, dist_ctx)
+
+    p_stats = model.count_parameters()
+    state_kb = model.init_stream_state(1, device=device).state_bytes() / 1024.0
+    if dist_ctx.is_primary:
+        print(
+            f"[DCPA v5] {raw.get('experiment_name', 'v5')} | device={device} | amp={amp_dtype or 'fp32'} | "
+            f"params={p_stats['trainable_total']:,} (active={p_stats['active_avg_per_patch']:,}) | "
+            f"O(1) state={state_kb:.1f} KB/stream"
+        )
+
+    if use_compile and device.type == "cuda" and hasattr(torch, "compile"):
+        model = torch.compile(model, dynamic=False)  # type: ignore[assignment]
+
+    optimizer = torch.optim.AdamW(model.parameter_groups(), betas=(0.9, 0.95), eps=1e-8)
+
+    # DataLoader (real .bin/.idx shards or synthetic fallback for --smoke)
+    data_dir = Path(args.data_dir)
+    use_real_data = (not args.smoke) and (data_dir / "train.bin").exists() and (data_dir / "train.idx").exists()
+    if use_real_data:
+        dom_w = {int(k): float(v) for k, v in (data_cfg.get("domain_weights") or {}).items()}
+        train_loader = build_static_grid_dataloader(
+            bin_path=data_dir / "train.bin",
+            idx_path=data_dir / "train.idx",
+            grid_lanes=cfg.grid_lanes,
+            grid_bytes=cfg.grid_bytes,
+            domain_weights=dom_w or None,
+            seed=args.seed + dist_ctx.rank * 997,
+        )
+        train_iter: Iterator[StaticGridBatch] = iter(train_loader)
+
+        def next_batch_cpu() -> StaticGridBatch:
+            nonlocal train_iter
+            try:
+                return next(train_iter)
+            except StopIteration:
+                train_iter = iter(train_loader)
+                return next(train_iter)
+
+        val_exists = (data_dir / "val.bin").exists() and (data_dir / "val.idx").exists()
+        if val_exists:
+            def val_iter_fn():
+                return iter(
+                    build_static_grid_dataloader(
+                        bin_path=data_dir / "val.bin",
+                        idx_path=data_dir / "val.idx",
+                        grid_lanes=cfg.grid_lanes,
+                        grid_bytes=cfg.grid_bytes,
+                        domain_weights=dom_w or None,
+                        seed=args.seed + 12345,
+                    )
+                )
+        else:
+            def val_iter_fn():
+                yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 999)
+    else:
+        step_counter = [0]
+
+        def next_batch_cpu() -> StaticGridBatch:
+            step_counter[0] += 1
+            return make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + step_counter[0])
+
+        def val_iter_fn():
+            for i in range(2):
+                yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 10000 + i)
+
+    prefetcher = AsyncBatchPrefetcher(device=device, enabled=(device.type == "cuda"))
+    prefetcher.prefetch(next_batch_cpu)
+
+    out_dir = Path(args.out_dir)
+    wb_settings = resolve_wandb_settings(
+        yaml_wandb_cfg=raw.get("wandb") or {},
+        cli_enabled=(False if (args.smoke or not dist_ctx.is_primary) else None),
+    )
+    tracker = WandbTracker(
+        **wb_settings,
+        is_primary=dist_ctx.is_primary,
+        logs_dir=out_dir / "logs",
+        config_payload={"model": cfg.to_dict(), "params": p_stats},
+    )
+    tracker.start()
+
+    model.train()
+    bytes_per_step = cfg.grid_lanes * cfg.grid_bytes * grad_accum * dist_ctx.world_size
+    t_log = time.perf_counter()
+
+    for step in range(total_steps):
+        lr_mult = wsd_lr_multiplier(step, total_steps, warmup_steps, decay_frac, min_lr_ratio)
+        for pg in optimizer.param_groups:
+            pg["lr"] = pg["base_lr"] * lr_mult
+
+        optimizer.zero_grad(set_to_none=True)
+        accum_counts: Optional[list[torch.Tensor]] = None
+        last_out = None
+
+        for micro in range(grad_accum):
+            batch_dev = prefetcher.pop_or_fetch(next_batch_cpu)
+            if micro + 1 < grad_accum or step + 1 < total_steps:
+                prefetcher.prefetch(next_batch_cpu)
+
+            with amp_autocast(device, dtype=amp_dtype):
+                out = model(batch_dev, use_checkpoint=use_ckpt)
+                scaled_loss = out.loss_total / float(grad_accum)
+            scaled_loss.backward()
+            last_out = out
+
+            if accum_counts is None:
+                accum_counts = [c.detach().clone() for c in out.expert_counts]
+            else:
+                for i, c in enumerate(out.expert_counts):
+                    accum_counts[i] = accum_counts[i] + c.detach()
+
+        if dist_ctx.world_size > 1:
+            all_reduce_gradients_coalesced(model, dist_ctx)
+            if accum_counts is not None:
+                for c in accum_counts:
+                    sync_tensor_avg_(c, dist_ctx)
+
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm))
+        optimizer.step()
+
+        assert last_out is not None
+        raw_model = getattr(model, "_orig_mod", model)
+        raw_model.post_optimizer_step(last_out, expert_counts_override=accum_counts)
+
+        if (step + 1) % max(1, int((raw.get("wandb") or {}).get("log_every_steps", 10))) == 0 or step == 0 or args.smoke:
+            synchronize(device)
+            dt = max(time.perf_counter() - t_log, 1e-6)
+            metrics = last_out.materialize_metrics()
+            if dist_ctx.world_size > 1:
+                metrics = all_reduce_metrics_dict(metrics, dist_ctx)
+            kb_s = (bytes_per_step / 1024.0) / dt
+            metrics["grad_norm"] = grad_norm
+            metrics["lr"] = optimizer.param_groups[0]["lr"]
+            metrics["kb_per_sec"] = kb_s
+            if dist_ctx.is_primary:
+                print(
+                    f"step {step + 1:5d}/{total_steps} | loss={metrics['loss_total']:.4f} "
+                    f"bpb={metrics['bpb']:.3f} rate={metrics['boundary_rate']:.3f} "
+                    f"ovf={metrics['overflow_byte_ratio']:.4f} gnorm={grad_norm:.2f} | {kb_s:.1f} KB/s"
+                )
+                tracker.log_train_step(
+                    step=step + 1,
+                    stage_id=1,
+                    metrics={
+                        "loss_total": metrics["loss_total"],
+                        "loss_lang": metrics["loss_lang"],
+                        "loss_rate": metrics["loss_ratio"],
+                        "spike_rate": metrics["boundary_rate"],
+                        "grad_norm": grad_norm,
+                    },
+                    applied_lrs={"v5": optimizer.param_groups[0]["lr"]},
+                    kb_per_sec=kb_s,
+                    total_steps=total_steps,
+                )
+            t_log = time.perf_counter()
+
+        if (step + 1) % eval_every == 0:
+            val_m = evaluate_bpb(raw_model, val_iter_fn, device, amp_dtype, num_batches=2 if args.smoke else 8)
+            if dist_ctx.is_primary:
+                print(f"  [eval @ {step + 1}] " + " ".join(f"{k}={v:.4f}" for k, v in val_m.items()))
+
+        if dist_ctx.is_primary and (step + 1) % save_every == 0:
+            ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest")
+            print(f"  [saved] {ckpt}")
+
+    if dist_ctx.is_primary:
+        save_checkpoint(out_dir, getattr(model, "_orig_mod", model), optimizer, total_steps, cfg, tag="final")
+        (out_dir / "summary.json").write_text(json.dumps(p_stats, indent=2), encoding="utf-8")
+    tracker.finish()
+    cleanup_distributed_context(dist_inited)
+
+
+if __name__ == "__main__":
+    main()

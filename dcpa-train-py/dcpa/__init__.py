@@ -1,28 +1,24 @@
-"""Developmental Concept-Predictive Architecture (DCPA) — Python + Triton Training Plane."""
+"""DCPA v5 Minimalist Parallel — Byte-Native Dynamic Patching + O(1) DeltaNet/SWA Hybrid MoE."""
 
-from dcpa.config import DCPAConfig
 from dcpa.interfaces import (
-    BrainSnapshotV3,
-    CarrierGraphState,
-    CarrierScanOut,
-    DCPAFlatConfig,
-    HippocampusChunkState,
+    DCPAV5Config,
+    DCPAV5StreamState,
+    DeltaNetState,
+    PatcherStreamState,
     PluginExpertPack,
-    ScatterBridgeOut,
+    SlidingWindowState,
     StaticGridBatch,
 )
-from dcpa.model_flat import DCPAFlatForwardOutput, DCPAModelFlat
+from dcpa.model_v5 import DCPAModelV5, DCPAV5ForwardOutput
 
 __all__ = [
-    "DCPAConfig",
-    "DCPAFlatConfig",
-    "StaticGridBatch",
-    "ScatterBridgeOut",
-    "CarrierGraphState",
-    "CarrierScanOut",
-    "HippocampusChunkState",
+    "DCPAV5Config",
+    "DCPAV5StreamState",
+    "DeltaNetState",
+    "PatcherStreamState",
     "PluginExpertPack",
-    "BrainSnapshotV3",
-    "DCPAModelFlat",
-    "DCPAFlatForwardOutput",
+    "SlidingWindowState",
+    "StaticGridBatch",
+    "DCPAModelV5",
+    "DCPAV5ForwardOutput",
 ]

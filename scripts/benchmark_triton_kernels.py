@@ -1365,7 +1365,6 @@ def run_kernel_benchmarks(
 
     # Train Op 7: Carrier G1 16-Step Chunk Fwd+Bwd (P=32, C=16, K=8, D=768)
     car5_tr = ContractiveGraphCarrier(cfg206, pin_enabled=False, return_prior=False).to(device=device).train()
-    st5_tr = car5_tr.init_state(P, device=device, dtype=dtype)
     x5_tr = torch.randn((P, 16, cfg206.d_concept), device=device, dtype=dtype, requires_grad=True)
     gs5_tr = torch.randn((P, 16, 8, cfg206.d_concept), device=device, dtype=dtype)
     ge5_tr = torch.randn((P, 16, 8, 8, cfg206.d_r), device=device, dtype=dtype)
@@ -1374,6 +1373,7 @@ def run_kernel_benchmarks(
         car5_tr.zero_grad(set_to_none=True)
         x5_tr.grad = None
         with torch.amp.autocast("cuda", dtype=dtype, enabled=(dtype != torch.float32)):
+            st5_tr = car5_tr.init_state(P, device=device, dtype=dtype)
             s_q, e_q, *_ = car5_tr.forward_chunk(st5_tr, x5_tr, r5, v5)
         (s_q * gs5_tr).sum().add((e_q * ge5_tr).sum()).backward()
 
@@ -1484,11 +1484,14 @@ def run_e2e_benchmarks(
 
     t_s2_cmp, m_s2_cmp = 0.0, 0.0
     if compile_e2e:
+        model.train()
+        model.set_stage_mode("cortex")
         model.enable_compiled_submodules(device, mode="default", compile_cortical=True)
         try:
             t_s2_cmp, m_s2_cmp = _run_train_step("cortex", True, False)
         finally:
             model.disable_compiled_submodules()
+            model.eval()
         _print_row("Train Fwd+Bwd (Stage 2-3 Tri+Compile)", t_s2_pyt, t_s2_cmp, m_s2_pyt, m_s2_cmp)
 
     # Also measure Stage 4 Hippocampus 2-slot vs K-slot on a 2-chunk slice
@@ -1554,6 +1557,9 @@ def run_e2e_benchmarks(
         "train_stage23_triton_ms": round(t_s2_tri, 3),
         "train_stage23_speedup": round(t_s2_pyt / max(t_s2_tri, 1e-6), 3),
         "train_stage23_vram_delta_mib": round(m_s2_tri - m_s2_pyt, 1),
+        "train_stage23_compiled_ms": round(t_s2_cmp, 3),
+        "train_stage23_compiled_speedup": round(t_s2_pyt / max(t_s2_cmp, 1e-6), 3) if t_s2_cmp > 0.0 else 0.0,
+        "train_stage23_compiled_vram_mib": round(m_s2_cmp, 1),
         "hip_kslot_ms": round(t_h_k, 3),
         "hip_2slot_ms": round(t_h_2, 3),
         "hip_speedup": round(t_h_k / max(t_h_2, 1e-6), 3),

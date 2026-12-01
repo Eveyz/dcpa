@@ -51,6 +51,7 @@ from dcpa.ops.triton_train_ops import (
     fused_masked_swiglu_autograd,
     fused_moe_unpermute_residual_autograd,
     fused_rmsnorm_autograd,
+    fused_static_byte_depths_triggers,
     fused_static_lif_discrete,
 )
 from utils.device import AsyncBatchPrefetcher
@@ -313,8 +314,8 @@ def test_triton_kernels_static_ast_audit() -> None:
     fused_map = _audit_triton_module(TRITON_FILE, min_kernels=18, min_launches=15)
     _audit_triton_module(
         TRITON_TRAIN_FILE,
-        min_kernels=17,
-        min_launches=22,
+        min_kernels=18,
+        min_launches=23,
         extra_kernel_param_map=fused_map,
     )
     # Audit every `@torch.library.custom_op` in `triton_train_ops.py` against output-input / output-output aliasing!
@@ -785,6 +786,12 @@ def test_training_ops_cpu_mps_fallbacks_and_cosine_ce_parity(device: torch.devic
         torch.tensor(4.0, device=device),
         0.85,
         16,
+    ) is None
+    assert fused_static_byte_depths_triggers(
+        torch.randint(32, 120, (2, 32), device=device, dtype=torch.uint8),
+        torch.zeros((2, 32), device=device, dtype=torch.int32),
+        torch.zeros((2, 32), device=device, dtype=torch.bool),
+        torch.ones((2, 32), device=device, dtype=torch.bool),
     ) is None
     assert fused_concept_rope_2d_autograd(
         torch.randn((2, 8, 4, 16), device=device),

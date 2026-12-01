@@ -537,73 +537,89 @@ def compute_static_seg_depths_and_triggers(
         return z_i32, z_i32.clone(), z_b, z_b.clone()
 
     byte_valid = seg_map.byte_valid
-    if T == 1:
-        eff_doc_start = byte_valid
-    else:
-        doc_change = doc_id_byte[:, 1:] != doc_id_byte[:, :-1]
-        eff_doc_start = torch.cat([byte_valid[:, 0:1], (doc_start_byte.bool()[:, 1:] | doc_change) & byte_valid[:, 1:]], dim=1)
+    fused_dt = None
+    if x_bytes.is_cuda:
+        from dcpa.ops.triton_train_ops import fused_static_byte_depths_triggers
 
-    rb = x_bytes.to(torch.int32)
-
-    # Detect \x1dE\n (strictly within same document)
-    if T >= 3:
-        z1 = torch.zeros((P, 1), device=device, dtype=torch.int32)
-        z2 = torch.zeros((P, 2), device=device, dtype=torch.int32)
-        rb_m1 = torch.cat([z1, rb[:, :-1]], dim=1)
-        rb_m2 = torch.cat([z2, rb[:, :-2]], dim=1)
-        eds_m1 = torch.cat([torch.zeros((P, 1), device=device, dtype=torch.bool), eff_doc_start[:, :-1]], dim=1)
-        pin_hit_byte = (
-            (rb_m2 == 0x1D)
-            & (rb_m1 == ord("E"))
-            & (rb == 0x0A)
-            & byte_valid
-            & (~eff_doc_start)
-            & (~eds_m1)
+        fused_dt = fused_static_byte_depths_triggers(
+            x_bytes, doc_id_byte, doc_start_byte, byte_valid, max_depth=int(max_depth)
         )
+
+    if fused_dt is not None:
+        byte_depth_before, byte_depth_after, pin_hit_byte, unpin_hit_byte = fused_dt
     else:
-        pin_hit_byte = torch.zeros((P, T), device=device, dtype=torch.bool)
+        if T == 1:
+            eff_doc_start = byte_valid
+        else:
+            doc_change = doc_id_byte[:, 1:] != doc_id_byte[:, :-1]
+            eff_doc_start = torch.cat(
+                [byte_valid[:, 0:1], (doc_start_byte.bool()[:, 1:] | doc_change) & byte_valid[:, 1:]], dim=1
+            )
 
-    unpin_hit_byte = ((rb == 0x04) | (rb == 0x1E)) & byte_valid
+        rb = x_bytes.to(torch.int32)
 
-    # Causal AST bracket depth [P, T] respecting doc_start_byte & protocol frame resets
-    post_reset = ((rb == 0x04) | (rb == 0x13) | (rb == 0x1E)) & byte_valid
-    post_reset = post_reset | pin_hit_byte
+        # Detect \x1dE\n (strictly within same document)
+        if T >= 3:
+            z1 = torch.zeros((P, 1), device=device, dtype=torch.int32)
+            z2 = torch.zeros((P, 2), device=device, dtype=torch.int32)
+            rb_m1 = torch.cat([z1, rb[:, :-1]], dim=1)
+            rb_m2 = torch.cat([z2, rb[:, :-2]], dim=1)
+            eds_m1 = torch.cat([torch.zeros((P, 1), device=device, dtype=torch.bool), eff_doc_start[:, :-1]], dim=1)
+            pin_hit_byte = (
+                (rb_m2 == 0x1D)
+                & (rb_m1 == ord("E"))
+                & (rb == 0x0A)
+                & byte_valid
+                & (~eff_doc_start)
+                & (~eds_m1)
+            )
+        else:
+            pin_hit_byte = torch.zeros((P, T), device=device, dtype=torch.bool)
 
-    is_open = (rb == 0x28) | (rb == 0x5B) | (rb == 0x7B)   # ( [ {
-    is_close = (rb == 0x29) | (rb == 0x5D) | (rb == 0x7D)  # ) ] }
-    delta = is_open.to(torch.int32) - is_close.to(torch.int32)
-    delta = torch.where(byte_valid & (~post_reset), delta, torch.zeros_like(delta))
+        unpin_hit_byte = ((rb == 0x04) | (rb == 0x1E)) & byte_valid
 
-    pre_reset = eff_doc_start | (~byte_valid)
-    reset_group = pre_reset | post_reset
-    if T > 1:
-        reset_group = torch.cat([torch.ones((P, 1), device=device, dtype=torch.bool), reset_group[:, 1:]], dim=1)
-    else:
-        reset_group = torch.ones((P, 1), device=device, dtype=torch.bool)
+        # Causal AST bracket depth [P, T] respecting doc_start_byte & protocol frame resets
+        post_reset = ((rb == 0x04) | (rb == 0x13) | (rb == 0x1E)) & byte_valid
+        post_reset = post_reset | pin_hit_byte
 
-    grp_id = torch.cumsum(reset_group.to(torch.int64), dim=1)  # [P, T]
-    cs = torch.cumsum(delta.to(torch.int64), dim=1)            # [P, T]
-    t_idx = torch.arange(T, device=device, dtype=torch.int64).unsqueeze(0).expand(P, T)
-    flat_reset_pos = torch.where(reset_group, t_idx, torch.zeros_like(t_idx))
-    frame_start_t = torch.cummax(flat_reset_pos, dim=1).values
-    cs_at_start = cs.gather(1, frame_start_t) - delta.to(torch.int64).gather(1, frame_start_t)
-    rel_cs = cs - cs_at_start
+        is_open = (rb == 0x28) | (rb == 0x5B) | (rb == 0x7B)   # ( [ {
+        is_close = (rb == 0x29) | (rb == 0x5D) | (rb == 0x7D)  # ) ] }
+        delta = is_open.to(torch.int32) - is_close.to(torch.int32)
+        delta = torch.where(byte_valid & (~post_reset), delta, torch.zeros_like(delta))
 
-    stride = max(T * 4, 1_048_576)
-    deficit = (-rel_cs).clamp_min(0)
-    packed = grp_id * stride + deficit
-    running_max_deficit = torch.cummax(packed, dim=1).values - grp_id * stride
-    byte_depth_after = (rel_cs + running_max_deficit).clamp(0, int(max_depth)).to(torch.int32)
-    byte_depth_after = torch.where(byte_valid, byte_depth_after, torch.zeros_like(byte_depth_after))
+        pre_reset = eff_doc_start | (~byte_valid)
+        reset_group = pre_reset | post_reset
+        if T > 1:
+            reset_group = torch.cat([torch.ones((P, 1), device=device, dtype=torch.bool), reset_group[:, 1:]], dim=1)
+        else:
+            reset_group = torch.ones((P, 1), device=device, dtype=torch.bool)
 
-    if T > 1:
-        byte_depth_before = torch.cat(
-            [torch.zeros((P, 1), device=device, dtype=torch.int32), byte_depth_after[:, :-1]],
-            dim=1,
+        grp_id = torch.cumsum(reset_group.to(torch.int64), dim=1)  # [P, T]
+        cs = torch.cumsum(delta.to(torch.int64), dim=1)            # [P, T]
+        t_idx = torch.arange(T, device=device, dtype=torch.int64).unsqueeze(0).expand(P, T)
+        flat_reset_pos = torch.where(reset_group, t_idx, torch.zeros_like(t_idx))
+        frame_start_t = torch.cummax(flat_reset_pos, dim=1).values
+        idx_m1 = (frame_start_t - 1).clamp_min(0)
+        cs_at_start = torch.where(frame_start_t > 0, cs.gather(1, idx_m1), torch.zeros_like(cs))
+        rel_cs = cs - cs_at_start
+
+        stride = max(T * 4, 1_048_576)
+        deficit = (-rel_cs).clamp_min(0)
+        packed = grp_id * stride + deficit
+        running_max_deficit = torch.cummax(packed, dim=1).values - grp_id * stride
+        byte_depth_after = (rel_cs + running_max_deficit).clamp(0, int(max_depth)).to(torch.int32)
+        byte_depth_after = torch.where(byte_valid, byte_depth_after, torch.zeros_like(byte_depth_after))
+
+        if T > 1:
+            byte_depth_before = torch.cat(
+                [torch.zeros((P, 1), device=device, dtype=torch.int32), byte_depth_after[:, :-1]],
+                dim=1,
+            )
+        else:
+            byte_depth_before = torch.zeros((P, 1), device=device, dtype=torch.int32)
+        byte_depth_before = torch.where(
+            eff_doc_start | (~byte_valid), torch.zeros_like(byte_depth_before), byte_depth_before
         )
-    else:
-        byte_depth_before = torch.zeros((P, 1), device=device, dtype=torch.int32)
-    byte_depth_before = torch.where(eff_doc_start | (~byte_valid), torch.zeros_like(byte_depth_before), byte_depth_before)
 
     seg_start_depth = static_segment_scatter_at_mask(byte_depth_before, seg_map.is_seg_start, seg_map.byte_to_seg, S)
     seg_end_depth = static_segment_scatter_at_mask(byte_depth_after, seg_map.is_seg_end, seg_map.byte_to_seg, S)

@@ -1921,6 +1921,88 @@ if HAS_TRITON:
         tl.store(scal_base + 1, d_sf_pr)
         tl.store(scal_base + 2, d_eta_pr)
 
+    # -----------------------------------------------------------------------
+    # Op 5B: Single-Pass Triton Byte AST Depths & Pin/Unpin Triggers
+    # (Eliminates 15 integer kernels & PyTorch 2.14 Inductor indirect-gather crash at T=1024)
+    # -----------------------------------------------------------------------
+
+    @triton.jit
+    def _static_byte_depths_triggers_kernel(
+        raw_bytes_ptr,
+        doc_id_ptr,
+        doc_start_ptr,
+        valid_ptr,
+        depth_before_out_ptr,
+        depth_after_out_ptr,
+        pin_hit_out_ptr,
+        unpin_hit_out_ptr,
+        stride_rb_p,
+        stride_doc_p,
+        stride_ds_p,
+        stride_val_p,
+        stride_db_p,
+        stride_da_p,
+        stride_pin_p,
+        stride_unpin_p,
+        T,
+        max_depth,
+    ):
+        """1 CTA per lane `p`: exact causal bracket depth & protocol pin/unpin scan in 1 kernel."""
+        p = tl.program_id(0).to(tl.int64)
+        rb_base = raw_bytes_ptr + p * stride_rb_p
+        doc_base = doc_id_ptr + p * stride_doc_p
+        ds_base = doc_start_ptr + p * stride_ds_p
+        val_base = valid_ptr + p * stride_val_p
+        db_base = depth_before_out_ptr + p * stride_db_p
+        da_base = depth_after_out_ptr + p * stride_da_p
+        pin_base = pin_hit_out_ptr + p * stride_pin_p
+        unpin_base = unpin_hit_out_ptr + p * stride_unpin_p
+
+        offs0 = tl.arange(0, 1)
+        d_raw = tl.full([1], 0, dtype=tl.int32)
+        prev_b1 = tl.full([1], -1, dtype=tl.int32)
+        prev_b2 = tl.full([1], -1, dtype=tl.int32)
+        prev_doc = tl.full([1], -2, dtype=tl.int32)
+        is_first = tl.full([1], 1, dtype=tl.int32)
+        zero_1 = tl.full([1], 0, dtype=tl.int32)
+
+        for t in range(0, T):
+            rb_i = tl.load(rb_base + t + offs0).to(tl.int32)
+            doc_i = tl.load(doc_base + t + offs0).to(tl.int32)
+            ds_i = (tl.load(ds_base + t + offs0) != 0).to(tl.int32)
+            val_i = (tl.load(val_base + t + offs0) != 0).to(tl.int32)
+
+            is_val = val_i != 0
+            eff_ds = is_val & ((is_first != 0) | (ds_i != 0) | (doc_i != prev_doc))
+            reset_pre = eff_ds | (val_i == 0)
+
+            b1_cur = tl.where(reset_pre, -1, prev_b1)
+            b2_cur = tl.where(reset_pre, -1, prev_b2)
+            d_raw_in = tl.where(reset_pre, 0, d_raw)
+            d_before = tl.where(reset_pre, 0, tl.minimum(d_raw, max_depth))
+
+            pin_hit = is_val & (b2_cur == 0x1D) & (b1_cur == 69) & (rb_i == 0x0A)
+            unpin_hit = is_val & ((rb_i == 0x04) | (rb_i == 0x1E))
+            post_reset = (is_val & ((rb_i == 0x04) | (rb_i == 0x13) | (rb_i == 0x1E))) | pin_hit
+
+            is_open = (rb_i == 0x28) | (rb_i == 0x5B) | (rb_i == 0x7B)
+            is_close = (rb_i == 0x29) | (rb_i == 0x5D) | (rb_i == 0x7D)
+            delta = is_open.to(tl.int32) - is_close.to(tl.int32)
+
+            d_cand = tl.maximum(d_raw_in + delta, 0)
+            d_raw = tl.where(is_val, tl.where(post_reset, 0, d_cand), 0)
+            d_after = tl.minimum(d_raw, max_depth)
+
+            tl.store(db_base + t + offs0, d_before)
+            tl.store(da_base + t + offs0, d_after)
+            tl.store(pin_base + t + offs0, tl.where(pin_hit, 1, 0).to(pin_hit_out_ptr.dtype.element_ty))
+            tl.store(unpin_base + t + offs0, tl.where(unpin_hit, 1, 0).to(unpin_hit_out_ptr.dtype.element_ty))
+
+            prev_b2 = tl.where(is_val, b1_cur, -1)
+            prev_b1 = tl.where(is_val, rb_i, -1)
+            prev_doc = doc_i
+            is_first = zero_1
+
 
 # ===========================================================================
 # PyTorch `torch.library.custom_op` Registrations (compile-safe + exact bwd)
@@ -3176,6 +3258,77 @@ def _static_lif_discrete_fake(
     max_seg_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return drive_det.new_empty(drive_det.shape, dtype=torch.bool), drive_det.new_empty(drive_det.shape, dtype=torch.bool)
+
+
+@torch.library.custom_op("dcpa::static_byte_depths_triggers", mutates_args=())
+def _static_byte_depths_triggers_op(
+    raw_bytes: torch.Tensor,
+    doc_id_byte: torch.Tensor,
+    doc_start_byte: torch.Tensor,
+    byte_valid: torch.Tensor,
+    max_depth: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    P, T = raw_bytes.shape
+    dev = raw_bytes.device
+    depth_before = torch.empty((P, T), device=dev, dtype=torch.int32)
+    depth_after = torch.empty((P, T), device=dev, dtype=torch.int32)
+    pin_hit_b = torch.empty((P, T), device=dev, dtype=torch.bool)
+    unpin_hit_b = torch.empty((P, T), device=dev, dtype=torch.bool)
+    if P == 0 or T == 0:
+        return depth_before, depth_after, pin_hit_b, unpin_hit_b
+
+    rb_c = raw_bytes if raw_bytes.stride(-1) == 1 else raw_bytes.contiguous()
+    doc_c = (
+        doc_id_byte
+        if (doc_id_byte.dtype == torch.int32 and doc_id_byte.stride(-1) == 1)
+        else doc_id_byte.to(torch.int32).contiguous()
+    )
+    ds_u8 = _as_u8_mask(doc_start_byte)
+    ds_c = ds_u8 if ds_u8.stride(-1) == 1 else ds_u8.contiguous()
+    val_u8 = _as_u8_mask(byte_valid)
+    val_c = val_u8 if val_u8.stride(-1) == 1 else val_u8.contiguous()
+    pin_u8 = pin_hit_b.view(torch.uint8)
+    unpin_u8 = unpin_hit_b.view(torch.uint8)
+
+    _static_byte_depths_triggers_kernel[(P,)](
+        rb_c,
+        doc_c,
+        ds_c,
+        val_c,
+        depth_before,
+        depth_after,
+        pin_u8,
+        unpin_u8,
+        rb_c.stride(0),
+        doc_c.stride(0),
+        ds_c.stride(0),
+        val_c.stride(0),
+        depth_before.stride(0),
+        depth_after.stride(0),
+        pin_u8.stride(0),
+        unpin_u8.stride(0),
+        T,
+        int(max_depth),
+        num_warps=1,
+        num_stages=1,
+    )
+    return depth_before, depth_after, pin_hit_b, unpin_hit_b
+
+
+@_static_byte_depths_triggers_op.register_fake
+def _static_byte_depths_triggers_fake(
+    raw_bytes: torch.Tensor,
+    doc_id_byte: torch.Tensor,
+    doc_start_byte: torch.Tensor,
+    byte_valid: torch.Tensor,
+    max_depth: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        raw_bytes.new_empty(raw_bytes.shape, dtype=torch.int32),
+        raw_bytes.new_empty(raw_bytes.shape, dtype=torch.int32),
+        raw_bytes.new_empty(raw_bytes.shape, dtype=torch.bool),
+        raw_bytes.new_empty(raw_bytes.shape, dtype=torch.bool),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4756,6 +4909,33 @@ def fused_carrier_state_update_autograd(
     )
 
 
+def fused_static_byte_depths_triggers(
+    raw_bytes: torch.Tensor,
+    doc_id_byte: torch.Tensor,
+    doc_start_byte: torch.Tensor,
+    byte_valid: torch.Tensor,
+    *,
+    max_depth: int = 31,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Single-pass Triton causal AST bracket depths & pin/unpin triggers; returns `None` for PyTorch fallback."""
+    if not (
+        _use_triton_train_cuda(raw_bytes)
+        and doc_id_byte.is_cuda
+        and doc_start_byte.is_cuda
+        and byte_valid.is_cuda
+        and raw_bytes.ndim == 2
+        and doc_id_byte.shape == raw_bytes.shape
+        and doc_start_byte.shape == raw_bytes.shape
+        and byte_valid.shape == raw_bytes.shape
+        and raw_bytes.shape[0] > 0
+        and raw_bytes.shape[1] > 0
+    ):
+        return None
+    return _static_byte_depths_triggers_op(
+        raw_bytes, doc_id_byte, doc_start_byte, byte_valid, int(max_depth)
+    )
+
+
 __all__ = [
     "flash_window_graph_attn_autograd",
     "flash_copy_ring_attn_autograd",
@@ -4764,6 +4944,7 @@ __all__ = [
     "fused_masked_swiglu_autograd",
     "fused_moe_unpermute_residual_autograd",
     "fused_static_lif_discrete",
+    "fused_static_byte_depths_triggers",
     "fused_concept_rope_2d_autograd",
     "fused_holographic_rope_autograd",
     "fused_gather_holographic_rope_autograd",

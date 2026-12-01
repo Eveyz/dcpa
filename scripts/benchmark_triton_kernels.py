@@ -47,7 +47,7 @@ from dcpa.ops.rope import (
     apply_holographic_rope,
     gather_and_apply_holographic_rope,
 )
-from dcpa.ops.static_grid import gather_seg_to_byte, static_lif_scan
+from dcpa.ops.static_grid import build_static_segment_map, compute_static_seg_depths_and_triggers, gather_seg_to_byte, static_lif_scan
 from dcpa.ops.triton_fused import (
     HAS_TRITON,
     fused_add_rmsnorm,
@@ -1041,6 +1041,43 @@ def run_training_grad_parity_suite(device: torch.device, dtypes: list[torch.dtyp
         v_tri, sp_tri = static_lif_scan(info_l, dinfo_l, rb_l, doc_l, ds_l, de_l, 0.85, 1.0, 0.5, th_l, max_seg_len=16)
     assert torch.equal(sp_ref, sp_tri), f"static_lif_scan spike mismatch: {(sp_ref != sp_tri).sum().item()} diffs!"
     _check("Train.Op5.static_lif_scan.v_tilde(bit-exact)", torch.float32, v_ref, v_tri)
+
+    # --- Op 5B: Single-Pass `static_byte_depths_triggers` (bit-exact vs PyTorch fallback at T=1024!) ---
+    P_d, T_d, S_d = 16, 1024, 256
+    rb_d = torch.randint(32, 126, (P_d, T_d), device=device, dtype=torch.uint8)
+    # Inject brackets, protocol resets (0x04/0x13/0x1E), and \x1dE\n both inside docs and across doc starts
+    rb_d[:, 10:50] = ord("(")
+    rb_d[:, 50:60] = ord(")")
+    rb_d[:, 100] = 0x1D
+    rb_d[:, 101] = ord("E")
+    rb_d[:, 102] = 0x0A
+    rb_d[:, 200] = 0x04
+    rb_d[:, 511] = 0x1D
+    rb_d[:, 512] = ord("E")
+    rb_d[:, 513] = 0x0A
+    doc_d = torch.zeros((P_d, T_d), device=device, dtype=torch.int32)
+    doc_d[:, 512:950] = 1
+    doc_d[:, 950:] = -1
+    ds_d = torch.zeros((P_d, T_d), device=device, dtype=torch.bool)
+    ds_d[:, 0] = True
+    ds_d[:, 512] = True
+    de_d = torch.zeros((P_d, T_d), device=device, dtype=torch.bool)
+    de_d[:, 511] = True
+    de_d[:, 949] = True
+    sp_d = torch.zeros((P_d, T_d), device=device, dtype=torch.bool)
+    sp_d[:, 7::8] = True
+    sp_d[:, 511] = True
+    sp_d[:, 949] = True
+    seg_map_d = build_static_segment_map(sp_d & (doc_d >= 0), doc_d, ds_d, de_d, grid_segs=S_d)
+    with triton_fused_override(False):
+        sd_r, ed_r, pt_r, ut_r = compute_static_seg_depths_and_triggers(rb_d, doc_d, ds_d, seg_map_d, S_d)
+    with triton_fused_override(True):
+        sd_t, ed_t, pt_t, ut_t = compute_static_seg_depths_and_triggers(rb_d, doc_d, ds_d, seg_map_d, S_d)
+    assert torch.equal(sd_r, sd_t), "Op5B seg_start_depth mismatch!"
+    assert torch.equal(ed_r, ed_t), "Op5B seg_end_depth mismatch!"
+    assert torch.equal(pt_r, pt_t), "Op5B seg_pin_trig mismatch!"
+    assert torch.equal(ut_r, ut_t), "Op5B seg_unpin_trig mismatch!"
+    _check("Train.Op5B.byte_depths_triggers(bit-exact)", torch.float32, ed_r.float(), ed_t.float())
     return results
 
 

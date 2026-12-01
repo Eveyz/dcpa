@@ -68,7 +68,11 @@ from dcpa.ops.triton_fused import (
 from dcpa.ops.triton_train_ops import (
     flash_copy_ring_attn_autograd,
     flash_window_graph_attn_autograd,
+    fused_carrier_state_update_autograd,
+    fused_concept_rope_2d_autograd,
     fused_cosine_linear_ce,
+    fused_gather_holographic_rope_autograd,
+    fused_holographic_rope_autograd,
     fused_masked_swiglu_autograd,
     fused_moe_unpermute_residual_autograd,
     fused_rmsnorm_autograd,
@@ -904,6 +908,116 @@ def run_training_grad_parity_suite(device: torch.device, dtypes: list[torch.dtyp
         _check("Train.Op4.MoEUnperm(k=2).dY_raw", dt, yrmr.grad, yrmt.grad)
         _check("Train.Op4.MoEUnperm(k=2).dG_base", dt, gbmr.grad, gbmt.grad, relax=True)
 
+        # --- Op 6: K2 Orthogonal RoPE Training Autograd (ConceptRoPE2D, HoloRoPE, Gather+HoloRoPE) ---
+        xr2_0 = torch.randn((4, 65, 8, 24), device=device, dtype=dt)
+        gr2_0 = torch.randn_like(xr2_0)
+        pos2_0 = torch.arange(65, device=device, dtype=torch.int32).unsqueeze(0).expand(4, 65)
+        dep2_0 = torch.randint(0, 16, (4, 65), device=device, dtype=torch.int32)
+        xr2_r = xr2_0.clone().requires_grad_(True)
+        with triton_fused_override(False):
+            apply_concept_rope_2d(xr2_r, pos2_0, dep2_0, inverse=False).backward(gr2_0)
+        xr2_t = xr2_0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            yr2_t = fused_concept_rope_2d_autograd(xr2_t, pos2_0, dep2_0, inverse=False)
+            assert yr2_t is not None
+            yr2_t.backward(gr2_0)
+        _check("Train.Op6.ConceptRoPE2D(4x65x8x24).dX", dt, xr2_r.grad, xr2_t.grad)
+
+        xh_0 = torch.randn((4, 65, 192), device=device, dtype=dt)
+        gh_0 = torch.randn_like(xh_0)
+        ph_0 = torch.randint(1, 17, (4, 65), device=device, dtype=torch.int32)
+        xh_r = xh_0.clone().requires_grad_(True)
+        with triton_fused_override(False):
+            apply_holographic_rope(xh_r, ph_0, max_pos=16, inverse=False).backward(gh_0)
+        xh_t = xh_0.clone().requires_grad_(True)
+        cos_h, sin_h = _get_rope_tables(192, 33.0, 16, 16, device)
+        with triton_fused_override(True):
+            yh_t = fused_holographic_rope_autograd(xh_t, ph_0, max_pos=16, cos_tbl=cos_h, sin_tbl=sin_h, inverse=False)
+            assert yh_t is not None
+            yh_t.backward(gh_0)
+        _check("Train.Op6.HoloRoPE_Tbl(4x65x192).dX", dt, xh_r.grad, xh_t.grad)
+
+        sv_0 = torch.randn((4, 48, 192), device=device, dtype=dt)
+        b2s_0 = torch.randint(0, 49, (4, 513), device=device, dtype=torch.int32)  # 48 == trash slot!
+        ip_0 = torch.randint(1, 17, (4, 513), device=device, dtype=torch.int32)
+        ggh_0 = torch.randn((4, 513, 192), device=device, dtype=dt)
+        sv_r = sv_0.clone().requires_grad_(True)
+        with triton_fused_override(False):
+            gather_and_apply_holographic_rope(sv_r, b2s_0, ip_0, inverse=True, max_pos=16).backward(ggh_0)
+        sv_t = sv_0.clone().requires_grad_(True)
+        with triton_fused_override(True):
+            ygh_t = fused_gather_holographic_rope_autograd(sv_t, b2s_0, ip_0, cos_h, sin_h, max_pos=16, inverse=True)
+            assert ygh_t is not None
+            ygh_t.backward(ggh_0)
+        _check("Train.Op6.GatherHoloRoPE(4x513x192).dSeg", dt, sv_r.grad, sv_t.grad, relax=True)
+
+        # --- Op 7: K5 ContractiveGraphCarrier 4-Step Full-Grad Training Parity (non-pow2 K=10, D=768) ---
+        cfg_k5 = DCPAFlatConfig.flat_206m()
+        cfg_k5.k_slots = 10
+        cfg_k5.c_scan = 4
+        cfg_k5.carrier_grad_guard = "none"  # un-detach 100% of carry, STE, occupancy & merge scorer paths!
+        P_k5, C_k5 = 6, 4
+        x_k5_0 = torch.randn((P_k5, C_k5, cfg_k5.d_concept), device=device, dtype=dt) * 0.3
+        rst_k5 = torch.zeros((P_k5, C_k5), device=device, dtype=torch.bool)
+        rst_k5[0, 2] = True
+        val_k5 = torch.ones((P_k5, C_k5), device=device, dtype=torch.bool)
+        val_k5[-1, -1] = False
+        pin_k5 = torch.zeros((P_k5, C_k5), device=device, dtype=torch.bool)
+        pin_k5[1, 1] = True
+        pin_k5[2, 2] = True
+        unpin_k5 = torch.zeros((P_k5, C_k5), device=device, dtype=torch.bool)
+        unpin_k5[1, 3] = True
+        gs_k5 = torch.randn((P_k5, C_k5, 10, cfg_k5.d_concept), device=device, dtype=torch.float32) * 0.2
+        ge_k5 = torch.randn((P_k5, C_k5, 10, 10, cfg_k5.d_r), device=device, dtype=torch.float32) * 0.2
+        go_k5 = torch.randn((P_k5, C_k5, 10), device=device, dtype=torch.float32) * 0.2
+
+        for pin_flag, tag in ((False, "G1"), (True, "G2_Pin")):
+            car_r = ContractiveGraphCarrier(cfg_k5, pin_enabled=pin_flag, return_prior=False).to(device=device)
+            car_t = ContractiveGraphCarrier(cfg_k5, pin_enabled=pin_flag, return_prior=False).to(device=device)
+            car_t.load_state_dict(car_r.state_dict())
+
+            st0_base = car_r.init_state(P_k5, device=device, dtype=dt)
+            if pin_flag:
+                st0_base.slot0_pinned[0] = True
+                st0_base.slot0_pinned[3] = True
+
+            def _run_car(car_m: ContractiveGraphCarrier, tri_flag: bool):
+                x_i = x_k5_0.clone().requires_grad_(True)
+                s0 = st0_base.slots.detach().clone().requires_grad_(True)
+                e0 = st0_base.edges.detach().clone().requires_grad_(True)
+                o0 = st0_base.occ.detach().clone().requires_grad_(True)
+                st_in = type(st0_base)(slots=s0, edges=e0, occ=o0, slot0_pinned=st0_base.slot0_pinned.clone())
+                with triton_fused_override(tri_flag), torch.amp.autocast("cuda", dtype=dt, enabled=(dt != torch.float32)):
+                    s_seq, e_seq, o_seq, *_ = car_m.forward_chunk(
+                        st_in, x_i, rst_k5, val_k5,
+                        pin_chunk=pin_k5 if pin_flag else None,
+                        unpin_chunk=unpin_k5 if pin_flag else None,
+                    )
+                loss = (s_seq.float() * gs_k5).sum() + (e_seq.float() * ge_k5).sum() + (o_seq.float() * go_k5).sum()
+                loss.backward()
+                return x_i.grad, s0.grad, e0.grad, o0.grad
+
+            dx_r, ds_r, de_r, do_r = _run_car(car_r, False)
+            dx_t, ds_t, de_t, do_t = _run_car(car_t, True)
+            _check(f"Train.Op7.Carrier{tag}(K=10,D=768).dX_in", dt, dx_r, dx_t, relax=True)
+            _check(f"Train.Op7.Carrier{tag}(K=10,D=768).dSlots0", dt, ds_r, ds_t, relax=True)
+            _check(f"Train.Op7.Carrier{tag}(K=10,D=768).dEdges0", dt, de_r, de_t, relax=True)
+            _check(f"Train.Op7.Carrier{tag}(K=10,D=768).dOcc0", dt, do_r, do_t, relax=True)
+            _check(
+                f"Train.Op7.Carrier{tag}(K=10,D=768).dW_pair",
+                dt,
+                car_r.w_pair_score.weight.grad,
+                car_t.w_pair_score.weight.grad,
+                relax=True,
+            )
+            _check(
+                f"Train.Op7.Carrier{tag}(K=10,D=768).dW_mrg",
+                dt,
+                car_r.w_merge_delta.weight.grad,
+                car_t.w_merge_delta.weight.grad,
+                relax=True,
+            )
+
     # --- Op 5: Single-Pass `static_lif_scan` Discrete Kernel (UTF-8 multi-byte + doc reset + pad) ---
     P_l, T_l = 16, 2048
     info_l = torch.rand((P_l, T_l), device=device, dtype=torch.float32) * 3.0
@@ -1232,6 +1346,45 @@ def run_kernel_benchmarks(
         fn_tri=lambda: static_lif_scan(info_b, dinfo_b, rb_b, doc_b, ds_b, de_b, 0.85, 1.0, 0.5, th_b, 16),
     )
 
+    # Train Op 6: Gather+HoloRoPE Fwd+Bwd (32 x 4096 x 192 — eliminates [P, T, d_s] saved trig/gather tensors!)
+    sv_tr = torch.randn((P, S, d_s), device=device, dtype=dtype, requires_grad=True)
+    g_gh_tr = torch.randn((P, T, d_s), device=device, dtype=dtype)
+
+    def _train_gather_holo() -> None:
+        sv_tr.grad = None
+        out = gather_and_apply_holographic_rope(sv_tr, b2s2, ipos2, inverse=True, max_pos=16)
+        out.backward(g_gh_tr)
+
+    _bench(
+        "T.GatherHoloRoPE_FwdBwd(32x4Kx192)",
+        bytes_eff=2.0 * (P * T * d_s * elem_b + P * S * d_s * elem_b + P * T * 8),
+        fn_pyt=_train_gather_holo,
+        fn_tri=_train_gather_holo,
+        inference_mode=False,
+    )
+
+    # Train Op 7: Carrier G1 16-Step Chunk Fwd+Bwd (P=32, C=16, K=8, D=768)
+    car5_tr = ContractiveGraphCarrier(cfg206, pin_enabled=False, return_prior=False).to(device=device).train()
+    st5_tr = car5_tr.init_state(P, device=device, dtype=dtype)
+    x5_tr = torch.randn((P, 16, cfg206.d_concept), device=device, dtype=dtype, requires_grad=True)
+    gs5_tr = torch.randn((P, 16, 8, cfg206.d_concept), device=device, dtype=dtype)
+    ge5_tr = torch.randn((P, 16, 8, 8, cfg206.d_r), device=device, dtype=dtype)
+
+    def _train_car_chunk() -> None:
+        car5_tr.zero_grad(set_to_none=True)
+        x5_tr.grad = None
+        with torch.amp.autocast("cuda", dtype=dtype, enabled=(dtype != torch.float32)):
+            s_q, e_q, *_ = car5_tr.forward_chunk(st5_tr, x5_tr, r5, v5)
+        (s_q * gs5_tr).sum().add((e_q * ge5_tr).sum()).backward()
+
+    _bench(
+        "T.CarrierG1_FwdBwd(32x16,D=768)",
+        bytes_eff=32.0 * (3.0 * P * 8 * 768 + 3.0 * P * 8 * 8 * 32) * elem_b,
+        fn_pyt=_train_car_chunk,
+        fn_tri=_train_car_chunk,
+        inference_mode=False,
+    )
+
     return rows
 
 
@@ -1241,6 +1394,7 @@ def run_e2e_benchmarks(
     dtype: torch.dtype,
     warmup: int,
     iters: int,
+    compile_e2e: bool = False,
 ) -> dict[str, Any]:
     cfg_map = {
         "micro": DCPAFlatConfig.flat_micro,
@@ -1328,6 +1482,15 @@ def run_e2e_benchmarks(
     t_s2_tri, m_s2_tri = _run_train_step("cortex", True, False)
     _print_row("Train Fwd+Bwd (Stage 2-3 cortex)", t_s2_pyt, t_s2_tri, m_s2_pyt, m_s2_tri)
 
+    t_s2_cmp, m_s2_cmp = 0.0, 0.0
+    if compile_e2e:
+        model.enable_compiled_submodules(device, mode="default", compile_cortical=True)
+        try:
+            t_s2_cmp, m_s2_cmp = _run_train_step("cortex", True, False)
+        finally:
+            model.disable_compiled_submodules()
+        _print_row("Train Fwd+Bwd (Stage 2-3 Tri+Compile)", t_s2_pyt, t_s2_cmp, m_s2_pyt, m_s2_cmp)
+
     # Also measure Stage 4 Hippocampus 2-slot vs K-slot on a 2-chunk slice
     P_h = min(cfg.grid_lanes, 16)
     S_h = cfg.hip_chunk_size * 2
@@ -1407,6 +1570,7 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=15)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--skip-e2e", action="store_true")
+    parser.add_argument("--compile-e2e", action="store_true", help="Also benchmark Stage 2-3 with torch.compile enabled")
     parser.add_argument("--json-out", type=str, default="")
     args = parser.parse_args()
 
@@ -1433,7 +1597,13 @@ def main() -> int:
     correctness = run_correctness_suite(device, test_dtypes)
     train_grad_parity = run_training_grad_parity_suite(device, test_dtypes)
     kernels = run_kernel_benchmarks(device, bench_dtype, warmup=args.warmup, iters=args.iters)
-    e2e = {} if args.skip_e2e else run_e2e_benchmarks(args.preset, device, bench_dtype, warmup=args.warmup, iters=args.iters)
+    e2e = (
+        {}
+        if args.skip_e2e
+        else run_e2e_benchmarks(
+            args.preset, device, bench_dtype, warmup=args.warmup, iters=args.iters, compile_e2e=args.compile_e2e
+        )
+    )
 
     report = {
         "hardware": hw,

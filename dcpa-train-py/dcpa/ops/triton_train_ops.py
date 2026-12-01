@@ -1480,6 +1480,447 @@ if HAS_TRITON:
             tl.store(sp_base + t + offs0, tl.where(fire, 1, 0).to(spikes_out_ptr.dtype.element_ty))
             prev_fired = tl.where(fire, 1, 0)
 
+    # -----------------------------------------------------------------------
+    # Op 6: ContractiveGraphCarrier (K5) Analytical Backward Kernels
+    # -----------------------------------------------------------------------
+
+    _CARRIER_BWD_CONFIGS = [
+        triton.Config({}, num_warps=4, num_stages=1),
+        triton.Config({}, num_warps=8, num_stages=1),
+    ]
+
+    _EDGE_BWD_CONFIGS = [
+        triton.Config({}, num_warps=2, num_stages=1),
+        triton.Config({}, num_warps=4, num_stages=1),
+    ]
+
+    @triton.autotune(configs=_CARRIER_BWD_CONFIGS, key=["K", "D"])
+    @triton.jit
+    def _carrier_slots_occ_bwd_kernel(
+        d_slots_next_ptr,
+        d_occ_next_ptr,
+        slots_pre_ptr,
+        occ_pre_ptr,
+        rho_tilde_ptr,
+        u_in_ptr,
+        s_merged_ptr,
+        lam_ptr,
+        k_star_ptr,
+        k_cold_ptr,
+        u_star_ptr,
+        v_star_ptr,
+        g_assim_ptr,
+        sigma_full_ptr,
+        rho_or_ptr,
+        valid_ptr,
+        pinned_pre_ptr,
+        pin_trig_ptr,
+        d_slots_pre_ptr,
+        d_occ_pre_ptr,
+        d_rho_tilde_ptr,
+        d_u_in_ptr,
+        d_s_merged_ptr,
+        d_lam_ptr,
+        d_ste_so_ptr,
+        d_scal_so_ptr,
+        stride_dsn_p,
+        stride_dsn_k,
+        stride_don_p,
+        stride_sp_p,
+        stride_sp_k,
+        stride_dsp_p,
+        stride_dsp_k,
+        stride_op_p,
+        stride_dop_p,
+        stride_rt_p,
+        stride_drt_p,
+        stride_u_p,
+        stride_du_p,
+        stride_sm_p,
+        stride_dsm_p,
+        stride_lam_p,
+        stride_dlam_p,
+        occ_min,
+        occ_max,
+        write_occ,
+        eps,
+        K: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        PIN_ENABLED: tl.constexpr,
+        HAS_PIN_TRIG: tl.constexpr,
+    ):
+        """1 CTA per lane `p`: exact analytical backward for Carrier slots, occupancy, Slot-0 pin & STE."""
+        p = tl.program_id(0).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_k = offs_k < K
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+
+        valid_p = tl.load(valid_ptr + p) != 0
+        if PIN_ENABLED:
+            pin_pre_raw = tl.load(pinned_pre_ptr + p)
+            pinned_pre_p = pin_pre_raw != 0
+            if HAS_PIN_TRIG:
+                pin_trig_p = tl.load(pin_trig_ptr + p) != 0
+                do_pin = valid_p & pin_trig_p & (pin_pre_raw == 0)
+            else:
+                do_pin = valid_p != valid_p
+        else:
+            pinned_pre_p = valid_p != valid_p
+            do_pin = valid_p != valid_p
+
+        k_star = tl.load(k_star_ptr + p).to(tl.int32)
+        k_cold = tl.load(k_cold_ptr + p).to(tl.int32)
+        u_star = tl.load(u_star_ptr + p).to(tl.int32)
+        v_star = tl.load(v_star_ptr + p).to(tl.int32)
+        ga = tl.load(g_assim_ptr + p).to(tl.float32)
+        sf = tl.load(sigma_full_ptr + p).to(tl.float32)
+        rho_or = tl.load(rho_or_ptr + p).to(tl.float32)
+
+        occ_pre = tl.load(occ_pre_ptr + p * stride_op_p + offs_k, mask=mask_k, other=occ_min).to(tl.float32)
+        rho_t = tl.load(rho_tilde_ptr + p * stride_rt_p + offs_k, mask=mask_k, other=occ_min).to(tl.float32)
+        lam_v = tl.load(lam_ptr + p * stride_lam_p + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+        d_on = tl.load(d_occ_next_ptr + p * stride_don_p + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+
+        rb_raw = rho_t + 0.35 * (occ_max - rho_t)
+        rho_boost = tl.minimum(tl.maximum(rb_raw, occ_min), occ_max)
+        occ_s1 = tl.where(offs_k == k_star, rho_boost, rho_t)
+        occ_emp = tl.where(offs_k == k_cold, write_occ, rho_t)
+        occ_mrg = tl.where(offs_k == u_star, rho_or, tl.where(offs_k == v_star, write_occ, rho_t))
+        occ_s2 = (1.0 - sf) * occ_emp + sf * occ_mrg
+        occ_raw = ga * occ_s1 + (1.0 - ga) * occ_s2
+        occ_upd1 = tl.minimum(tl.maximum(occ_raw, occ_min), occ_max)
+        if PIN_ENABLED:
+            occ_upd1 = tl.where(pinned_pre_p & (offs_k == 0), occ_pre, occ_upd1)
+
+        occ_sum_raw = tl.sum(tl.where(mask_k, occ_upd1, 0.0), axis=0)
+        occ_sum = tl.maximum(occ_sum_raw, eps)
+        occ_w = tl.where(mask_k, occ_upd1 / occ_sum, 0.0)
+
+        u_in = tl.load(u_in_ptr + p * stride_u_p + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        s_mrg = tl.load(s_merged_ptr + p * stride_sm_p + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+
+        g_sum = tl.zeros([BLOCK_D], dtype=tl.float32)
+        if PIN_ENABLED and HAS_PIN_TRIG:
+            for kp in range(0, K):
+                kp_i32 = kp + (k_star * 0)
+                sp_p = tl.load(
+                    slots_pre_ptr + p * stride_sp_p + kp * stride_sp_k + offs_d, mask=mask_d, other=0.0
+                ).to(tl.float32)
+                lk_p = tl.sum(tl.where(offs_k == kp_i32, lam_v, 0.0), axis=0)
+                ow_p = tl.sum(tl.where(offs_k == kp_i32, occ_w, 0.0), axis=0)
+                ss1_p = tl.where(kp_i32 == k_star, lk_p * sp_p + (1.0 - lk_p) * u_in, sp_p)
+                semp_p = tl.where(kp_i32 == k_cold, u_in, sp_p)
+                sm_p = tl.where(kp_i32 == u_star, s_mrg, tl.where(kp_i32 == v_star, u_in, sp_p))
+                ss2_p = (1.0 - sf) * semp_p + sf * sm_p
+                supd_p = ga * ss1_p + (1.0 - ga) * ss2_p
+                supd_p = tl.where(pinned_pre_p & (kp_i32 == 0), sp_p, supd_p)
+                g_sum = g_sum + ow_p * supd_p
+            r_gs = 1.0 / tl.sqrt(tl.sum(g_sum * g_sum, axis=0) + 0.01)
+            d_gp = tl.load(d_slots_next_ptr + p * stride_dsn_p + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+            dot_gp_gs = tl.sum(d_gp * g_sum, axis=0)
+            d_gsum = 0.92 * r_gs * (d_gp - (r_gs * r_gs) * dot_gp_gs * g_sum)
+        else:
+            d_gsum = g_sum
+
+        d_u_in = tl.zeros([BLOCK_D], dtype=tl.float32)
+        d_s_mrg = tl.zeros([BLOCK_D], dtype=tl.float32)
+        d_lam_vec = tl.zeros([BLOCK_K], dtype=tl.float32)
+        d_wa_vec = tl.zeros([BLOCK_K], dtype=tl.float32)
+        d_wu_vec = tl.zeros([BLOCK_K], dtype=tl.float32)
+        d_wv_vec = tl.zeros([BLOCK_K], dtype=tl.float32)
+        d_ow_vec = tl.zeros([BLOCK_K], dtype=tl.float32)
+        d_ga_acc = tl.sum(d_u_in, axis=0)
+        d_sf_acc = tl.sum(d_u_in, axis=0)
+
+        for k in range(0, K):
+            k_i32 = k + (k_star * 0)
+            s_pre = tl.load(
+                slots_pre_ptr + p * stride_sp_p + k * stride_sp_k + offs_d, mask=mask_d, other=0.0
+            ).to(tl.float32)
+            d_sn_k = tl.load(
+                d_slots_next_ptr + p * stride_dsn_p + k * stride_dsn_k + offs_d, mask=mask_d, other=0.0
+            ).to(tl.float32)
+            lam_k = tl.sum(tl.where(offs_k == k_i32, lam_v, 0.0), axis=0)
+
+            s_assim_k = lam_k * s_pre + (1.0 - lam_k) * u_in
+            s_s1 = tl.where(k_i32 == k_star, s_assim_k, s_pre)
+            s_emp = tl.where(k_i32 == k_cold, u_in, s_pre)
+            s_m = tl.where(k_i32 == u_star, s_mrg, tl.where(k_i32 == v_star, u_in, s_pre))
+            s_s2 = (1.0 - sf) * s_emp + sf * s_m
+            s_upd1_k = ga * s_s1 + (1.0 - ga) * s_s2
+            if PIN_ENABLED:
+                is_pin_s0_k = pinned_pre_p & (k_i32 == 0)
+                s_upd1_k = tl.where(is_pin_s0_k, s_pre, s_upd1_k)
+            else:
+                is_pin_s0_k = valid_p != valid_p
+
+            if PIN_ENABLED and HAS_PIN_TRIG:
+                ow_k = tl.sum(tl.where(offs_k == k_i32, occ_w, 0.0), axis=0)
+                d_ow_k = tl.sum(s_upd1_k * d_gsum, axis=0)
+                d_ow_vec = tl.where(offs_k == k_i32, d_ow_k, d_ow_vec)
+                d_s_upd1_k = tl.where(do_pin, tl.where(k_i32 == 0, ow_k * d_gsum, d_sn_k + ow_k * d_gsum), d_sn_k)
+            else:
+                d_s_upd1_k = d_sn_k
+
+            gk = tl.where(valid_p, tl.where(is_pin_s0_k, 0.0, d_s_upd1_k), 0.0)
+
+            d_ga_acc = d_ga_acc + tl.sum(gk * (s_s1 - s_s2), axis=0)
+            gs1 = ga * gk
+            gs2 = (1.0 - ga) * gk
+            d_sf_acc = d_sf_acc + tl.sum(gs2 * (s_m - s_emp), axis=0)
+            gemp = (1.0 - sf) * gs2
+            gmrg = sf * gs2
+
+            wa_dot = tl.sum(gs1 * (s_assim_k - s_pre), axis=0)
+            wu_dot = tl.sum(gmrg * (s_mrg - s_pre), axis=0)
+            wv_dot = tl.sum(gmrg * (u_in - s_pre), axis=0)
+            d_wa_vec = tl.where(offs_k == k_i32, wa_dot, d_wa_vec)
+            d_wu_vec = tl.where(offs_k == k_i32, wu_dot, d_wu_vec)
+            d_wv_vec = tl.where(offs_k == k_i32, wv_dot, d_wv_vec)
+
+            lam_dot = tl.where(k_i32 == k_star, tl.sum(gs1 * (s_pre - u_in), axis=0), 0.0)
+            d_lam_vec = tl.where(offs_k == k_i32, lam_dot, d_lam_vec)
+
+            d_u_in = d_u_in + tl.where(k_i32 == k_star, (1.0 - lam_k) * gs1, 0.0)
+            d_u_in = d_u_in + tl.where(k_i32 == k_cold, gemp, 0.0)
+            d_u_in = d_u_in + tl.where(k_i32 == v_star, gmrg, 0.0)
+            d_s_mrg = d_s_mrg + tl.where(k_i32 == u_star, gmrg, 0.0)
+
+            dsp_s1 = tl.where(k_i32 == k_star, lam_k * gs1, gs1)
+            dsp_emp = tl.where(k_i32 == k_cold, 0.0, gemp)
+            dsp_mrg = tl.where((k_i32 == u_star) | (k_i32 == v_star), 0.0, gmrg)
+            dsp_upd = dsp_s1 + dsp_emp + dsp_mrg
+            dsp_final = tl.where(valid_p, tl.where(is_pin_s0_k, d_s_upd1_k, dsp_upd), d_sn_k)
+            tl.store(
+                d_slots_pre_ptr + p * stride_dsp_p + k * stride_dsp_k + offs_d,
+                dsp_final.to(d_slots_pre_ptr.dtype.element_ty),
+                mask=mask_d,
+            )
+
+        # Occupancy backward (after accumulating d_ow_vec across K slots)
+        d_occ_upd1 = d_on
+        if PIN_ENABLED and HAS_PIN_TRIG:
+            d_occ0_pin = tl.where(occ_upd1 > 0.85, d_on, 0.0)
+            d_occ_upd1 = tl.where(do_pin & (offs_k == 0), d_occ0_pin, d_occ_upd1)
+            c_ow = tl.sum(tl.where(mask_k, d_ow_vec * occ_w, 0.0), axis=0)
+            d_occ_from_ow = tl.where(occ_sum_raw > eps, (d_ow_vec - c_ow) / occ_sum, d_ow_vec / occ_sum)
+            d_occ_upd1 = tl.where(do_pin & mask_k, d_occ_upd1 + d_occ_from_ow, d_occ_upd1)
+
+        if PIN_ENABLED:
+            is_pin_s0_vec = pinned_pre_p & (offs_k == 0)
+        else:
+            is_pin_s0_vec = offs_k < 0
+
+        d_occ_pre_out = tl.where(valid_p, tl.where(is_pin_s0_vec, d_occ_upd1, 0.0), d_on)
+        d_occ_upd0 = tl.where(valid_p & mask_k, tl.where(is_pin_s0_vec, 0.0, d_occ_upd1), 0.0)
+
+        in_occ = (occ_raw > occ_min) & (occ_raw < occ_max) & mask_k
+        d_occ_raw = tl.where(in_occ, d_occ_upd0, 0.0)
+        d_ga_acc = d_ga_acc + tl.sum(d_occ_raw * (occ_s1 - occ_s2), axis=0)
+        d_occ_s1 = d_occ_raw * ga
+        d_occ_s2 = d_occ_raw * (1.0 - ga)
+        d_sf_acc = d_sf_acc + tl.sum(d_occ_s2 * (occ_mrg - occ_emp), axis=0)
+        d_occ_emp = d_occ_s2 * (1.0 - sf)
+        d_occ_mrg = d_occ_s2 * sf
+
+        d_wa_vec = d_wa_vec + tl.where(mask_k, d_occ_s1 * (rho_boost - rho_t), 0.0)
+        d_wu_vec = d_wu_vec + tl.where(mask_k, d_occ_mrg * (rho_or - rho_t), 0.0)
+        d_wv_vec = d_wv_vec + tl.where(mask_k, d_occ_mrg * (write_occ - rho_t), 0.0)
+        d_rho_or = tl.sum(tl.where(offs_k == u_star, d_occ_mrg, 0.0), axis=0)
+
+        in_rb = (rb_raw > occ_min) & (rb_raw < occ_max)
+        d_rt_s1 = tl.where(offs_k == k_star, tl.where(in_rb, d_occ_s1 * 0.65, 0.0), d_occ_s1)
+        d_rt_emp = tl.where(offs_k == k_cold, 0.0, d_occ_emp)
+        d_rt_mrg = tl.where((offs_k == u_star) | (offs_k == v_star), 0.0, d_occ_mrg)
+        d_rho_t = d_rt_s1 + d_rt_emp + d_rt_mrg
+
+        tl.store(d_occ_pre_ptr + p * stride_dop_p + offs_k, d_occ_pre_out, mask=mask_k)
+        tl.store(d_rho_tilde_ptr + p * stride_drt_p + offs_k, d_rho_t, mask=mask_k)
+        tl.store(d_u_in_ptr + p * stride_du_p + offs_d, d_u_in, mask=mask_d)
+        tl.store(d_s_merged_ptr + p * stride_dsm_p + offs_d, d_s_mrg, mask=mask_d)
+        tl.store(d_lam_ptr + p * stride_dlam_p + offs_k, d_lam_vec, mask=mask_k)
+
+        ste_base = d_ste_so_ptr + p * (3 * K)
+        tl.store(ste_base + offs_k, d_wa_vec, mask=mask_k)
+        tl.store(ste_base + K + offs_k, d_wu_vec, mask=mask_k)
+        tl.store(ste_base + 2 * K + offs_k, d_wv_vec, mask=mask_k)
+
+        scal_base = d_scal_so_ptr + p * 3
+        tl.store(scal_base + 0, d_ga_acc)
+        tl.store(scal_base + 1, d_sf_acc)
+        tl.store(scal_base + 2, d_rho_or)
+
+    @triton.autotune(configs=_EDGE_BWD_CONFIGS, key=["K"])
+    @triton.jit
+    def _carrier_edges_bwd_kernel(
+        d_edges_next_ptr,
+        edges_pre_ptr,
+        e_out_cand_ptr,
+        e_in_cand_ptr,
+        k_star_ptr,
+        k_cold_ptr,
+        u_star_ptr,
+        v_star_ptr,
+        g_assim_ptr,
+        sigma_full_ptr,
+        eta_e_ptr,
+        valid_ptr,
+        d_edges_pre_ptr,
+        d_e_out_ptr,
+        d_e_in_ptr,
+        part_ste_e_ptr,
+        part_scal_e_ptr,
+        stride_den_p,
+        stride_den_i,
+        stride_den_j,
+        stride_ep_p,
+        stride_ep_i,
+        stride_ep_j,
+        stride_dep_p,
+        stride_dep_i,
+        stride_dep_j,
+        stride_ec_p,
+        stride_ec_k,
+        stride_dec_p,
+        stride_dec_k,
+        d_r,
+        edge_decay,
+        K: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """1 CTA per `(p, r)`: atomic-free register-resident `K x K` analytical backward for Carrier edges."""
+        p = tl.program_id(0).to(tl.int64)
+        r = tl.program_id(1).to(tl.int64)
+
+        offs_i = tl.arange(0, BLOCK_K)[:, None]
+        offs_j = tl.arange(0, BLOCK_K)[None, :]
+        mask_2d = (offs_i < K) & (offs_j < K)
+        offs_1d = tl.arange(0, BLOCK_K)
+        mask_1d = offs_1d < K
+        off_diag = (offs_i != offs_j) & mask_2d
+
+        valid_p = tl.load(valid_ptr + p) != 0
+        k_star = tl.load(k_star_ptr + p).to(tl.int32)
+        k_cold = tl.load(k_cold_ptr + p).to(tl.int32)
+        u_star = tl.load(u_star_ptr + p).to(tl.int32)
+        v_star = tl.load(v_star_ptr + p).to(tl.int32)
+        ga = tl.load(g_assim_ptr + p).to(tl.float32)
+        sf = tl.load(sigma_full_ptr + p).to(tl.float32)
+        eta_e = tl.load(eta_e_ptr).to(tl.float32)
+
+        ep_ptrs = (
+            edges_pre_ptr + p * stride_ep_p + offs_i.to(tl.int64) * stride_ep_i + offs_j.to(tl.int64) * stride_ep_j + r
+        )
+        den_ptrs = (
+            d_edges_next_ptr
+            + p * stride_den_p
+            + offs_i.to(tl.int64) * stride_den_i
+            + offs_j.to(tl.int64) * stride_den_j
+            + r
+        )
+        e_pre = tl.load(ep_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
+        d_en = tl.load(den_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
+        e_dec = e_pre * edge_decay
+
+        e_out_j = tl.load(
+            e_out_cand_ptr + p * stride_ec_p + offs_1d.to(tl.int64) * stride_ec_k + r, mask=mask_1d, other=0.0
+        ).to(tl.float32)
+        e_in_i = tl.load(
+            e_in_cand_ptr + p * stride_ec_p + offs_1d.to(tl.int64) * stride_ec_k + r, mask=mask_1d, other=0.0
+        ).to(tl.float32)
+
+        # Recompute forward KxK intermediates in registers
+        e_s1_row = tl.where(offs_i == k_star, (1.0 - eta_e) * e_dec + eta_e * e_out_j[None, :], e_dec)
+        e_s1 = tl.where(offs_j == k_star, (1.0 - eta_e) * e_s1_row + eta_e * e_in_i[:, None], e_s1_row)
+        e_s1 = tl.where(off_diag, e_s1, 0.0)
+
+        e_emp_row = tl.where(offs_i == k_cold, e_out_j[None, :], e_dec)
+        e_emp = tl.where(offs_j == k_cold, e_in_i[:, None], e_emp_row)
+        e_emp = tl.where(off_diag, e_emp, 0.0)
+
+        row_u = tl.sum(tl.where(offs_i == u_star, e_dec, 0.0), axis=0)
+        row_v = tl.sum(tl.where(offs_i == v_star, e_dec, 0.0), axis=0)
+        row_avg = 0.5 * (row_u + row_v)
+        e_row = tl.where(offs_i == u_star, row_avg[None, :], tl.where(offs_i == v_star, e_out_j[None, :], e_dec))
+
+        col_u = tl.sum(tl.where(offs_j == u_star, e_row, 0.0), axis=1)
+        col_v = tl.sum(tl.where(offs_j == v_star, e_row, 0.0), axis=1)
+        col_avg = 0.5 * (col_u + col_v)
+        e_mrg = tl.where(offs_j == u_star, col_avg[:, None], tl.where(offs_j == v_star, e_in_i[:, None], e_row))
+        e_mrg = tl.where(off_diag, e_mrg, 0.0)
+
+        e_s2 = (1.0 - sf) * e_emp + sf * e_mrg
+        e_raw = ga * e_s1 + (1.0 - ga) * e_s2
+        in_ec = (e_raw > -0.9999) & (e_raw < 0.9999) & mask_2d
+        g_raw = tl.where(valid_p & in_ec, d_en, 0.0)
+
+        d_ga_pr = tl.sum(g_raw * (e_s1 - e_s2))
+        gs1 = tl.where(off_diag, ga * g_raw, 0.0)
+        gs2_pre = (1.0 - ga) * g_raw
+        d_sf_pr = tl.sum(gs2_pre * (e_mrg - e_emp))
+        gemp = tl.where(off_diag, (1.0 - sf) * gs2_pre, 0.0)
+        gmrg = tl.where(off_diag, sf * gs2_pre, 0.0)
+
+        # Branch 1 (assimilation) adjoint
+        da_col = tl.sum(gs1 * (e_in_i[:, None] - e_s1_row), axis=0)
+        de_in = eta_e * tl.sum(tl.where(offs_j == k_star, gs1, 0.0), axis=1)
+        gs1_row = tl.where(offs_j == k_star, (1.0 - eta_e) * gs1, gs1)
+        da_row = tl.sum(gs1_row * (e_out_j[None, :] - e_dec), axis=1)
+        de_out = eta_e * tl.sum(tl.where(offs_i == k_star, gs1_row, 0.0), axis=0)
+        g_dec = tl.where(offs_i == k_star, (1.0 - eta_e) * gs1_row, gs1_row)
+        da = da_row + da_col
+        d_wa_pr = eta_e * da
+        d_eta_pr = tl.sum(tl.where(offs_1d == k_star, da, 0.0), axis=0)
+
+        # Branch 2A (empty-slot write) adjoint
+        de_in = de_in + tl.sum(tl.where(offs_j == k_cold, gemp, 0.0), axis=1)
+        gemp_row = tl.where(offs_j == k_cold, 0.0, gemp)
+        de_out = de_out + tl.sum(tl.where(offs_i == k_cold, gemp_row, 0.0), axis=0)
+        g_dec = g_dec + tl.where(offs_i == k_cold, 0.0, gemp_row)
+
+        # Branch 2B (56-pair merge) adjoint
+        d_wu_col = tl.sum(gmrg * (col_avg[:, None] - e_row), axis=0)
+        d_wv_col = tl.sum(gmrg * (e_in_i[:, None] - e_row), axis=0)
+        de_in = de_in + tl.sum(tl.where(offs_j == v_star, gmrg, 0.0), axis=1)
+        d_col_avg = tl.sum(tl.where(offs_j == u_star, gmrg, 0.0), axis=1)
+        g_row = tl.where((offs_j == u_star) | (offs_j == v_star), 0.5 * d_col_avg[:, None], gmrg)
+
+        d_wu_row = tl.sum(g_row * (row_avg[None, :] - e_dec), axis=1)
+        d_wv_row = tl.sum(g_row * (e_out_j[None, :] - e_dec), axis=1)
+        de_out = de_out + tl.sum(tl.where(offs_i == v_star, g_row, 0.0), axis=0)
+        d_row_avg = tl.sum(tl.where(offs_i == u_star, g_row, 0.0), axis=0)
+        g_dec = g_dec + tl.where((offs_i == u_star) | (offs_i == v_star), 0.5 * d_row_avg[None, :], g_row)
+
+        d_wu_pr = d_wu_col + d_wu_row
+        d_wv_pr = d_wv_col + d_wv_row
+
+        tl.store(d_e_out_ptr + p * stride_dec_p + offs_1d.to(tl.int64) * stride_dec_k + r, de_out, mask=mask_1d)
+        tl.store(d_e_in_ptr + p * stride_dec_p + offs_1d.to(tl.int64) * stride_dec_k + r, de_in, mask=mask_1d)
+
+        dep_out = tl.where(valid_p, edge_decay * g_dec, d_en)
+        dep_ptrs = (
+            d_edges_pre_ptr
+            + p * stride_dep_p
+            + offs_i.to(tl.int64) * stride_dep_i
+            + offs_j.to(tl.int64) * stride_dep_j
+            + r
+        )
+        tl.store(dep_ptrs, dep_out.to(d_edges_pre_ptr.dtype.element_ty), mask=mask_2d)
+
+        pr_idx = p * d_r + r
+        ste_base = part_ste_e_ptr + pr_idx * (3 * K)
+        tl.store(ste_base + offs_1d, d_wa_pr, mask=mask_1d)
+        tl.store(ste_base + K + offs_1d, d_wu_pr, mask=mask_1d)
+        tl.store(ste_base + 2 * K + offs_1d, d_wv_pr, mask=mask_1d)
+
+        scal_base = part_scal_e_ptr + pr_idx * 3
+        tl.store(scal_base + 0, d_ga_pr)
+        tl.store(scal_base + 1, d_sf_pr)
+        tl.store(scal_base + 2, d_eta_pr)
+
 
 # ===========================================================================
 # PyTorch `torch.library.custom_op` Registrations (compile-safe + exact bwd)
@@ -2737,6 +3178,1006 @@ def _static_lif_discrete_fake(
     return drive_det.new_empty(drive_det.shape, dtype=torch.bool), drive_det.new_empty(drive_det.shape, dtype=torch.bool)
 
 
+# ---------------------------------------------------------------------------
+# Op 6 Registration: K2 Orthogonal RoPE Training Autograd (Zero New Kernels!)
+# ---------------------------------------------------------------------------
+
+
+@torch.library.custom_op("dcpa::fused_concept_rope_2d", mutates_args=())
+def _fused_concept_rope_2d_op(
+    x4: torch.Tensor,
+    pos2: torch.Tensor,
+    dep2: torch.Tensor,
+    theta_base: float,
+    scope_period: float,
+    inverse: bool,
+) -> torch.Tensor:
+    from dcpa.ops.triton_fused import _concept_rope_2d_oop_kernel
+
+    P, S, H, Dh = x4.shape
+    out4 = torch.empty((P, S, H, Dh), device=x4.device, dtype=x4.dtype)
+    if x4.numel() == 0:
+        return out4
+    x_c = x4 if x4.stride(-1) == 1 else x4.contiguous()
+    half = Dh // 2
+    scope_pairs = max(1, half // 4)
+    pos_pairs = half - scope_pairs
+    pos_dim = max(pos_pairs * 2, 2)
+    pos_log_scale = -2.0 * math.log(float(theta_base)) / float(pos_dim)
+    scope_step = 2.0 * math.pi / float(scope_period)
+    block_half = triton.next_power_of_2(half)
+    block_h = min(16, triton.next_power_of_2(H))
+    _concept_rope_2d_oop_kernel[(P * S,)](
+        x_c,
+        pos2,
+        dep2,
+        out4,
+        x_c.stride(0),
+        x_c.stride(1),
+        x_c.stride(2),
+        pos2.stride(0),
+        pos2.stride(1),
+        dep2.stride(0),
+        dep2.stride(1),
+        out4.stride(0),
+        out4.stride(1),
+        out4.stride(2),
+        S,
+        H,
+        HALF=half,
+        POS_PAIRS=pos_pairs,
+        POS_LOG_SCALE=pos_log_scale,
+        SCOPE_STEP=scope_step,
+        INVERSE=bool(inverse),
+        BLOCK_H=block_h,
+        BLOCK_HALF=block_half,
+    )
+    return out4
+
+
+@_fused_concept_rope_2d_op.register_fake
+def _fused_concept_rope_2d_fake(
+    x4: torch.Tensor,
+    pos2: torch.Tensor,
+    dep2: torch.Tensor,
+    theta_base: float,
+    scope_period: float,
+    inverse: bool,
+) -> torch.Tensor:
+    return x4.new_empty(x4.shape)
+
+
+def _fused_concept_rope_setup_ctx(ctx, inputs, output) -> None:
+    _x4, pos2, dep2, theta_base, scope_period, inverse = inputs
+    ctx.save_for_backward(pos2, dep2)
+    ctx.theta_base = float(theta_base)
+    ctx.scope_period = float(scope_period)
+    ctx.inverse = bool(inverse)
+
+
+def _fused_concept_rope_autograd_bwd(ctx, grad_out: torch.Tensor):
+    pos2, dep2 = ctx.saved_tensors
+    dx = _fused_concept_rope_2d_op(
+        grad_out, pos2, dep2, ctx.theta_base, ctx.scope_period, not ctx.inverse
+    )
+    return dx, None, None, None, None, None
+
+
+_fused_concept_rope_2d_op.register_autograd(
+    _fused_concept_rope_autograd_bwd, setup_context=_fused_concept_rope_setup_ctx
+)
+
+
+@torch.library.custom_op("dcpa::fused_holo_rope", mutates_args=())
+def _fused_holo_rope_op(
+    x_2d: torch.Tensor,
+    pos_1d: torch.Tensor,
+    cos_tbl: torch.Tensor,
+    sin_tbl: torch.Tensor,
+    period: float,
+    num_harmonics: int,
+    max_pos: int,
+    use_table: bool,
+    inverse: bool,
+) -> torch.Tensor:
+    from dcpa.ops.triton_fused import _holo_rope_oop_kernel
+
+    M, D = x_2d.shape
+    out = torch.empty((M, D), device=x_2d.device, dtype=x_2d.dtype)
+    if M == 0:
+        return out
+    x_c = x_2d if x_2d.stride(1) == 1 else x_2d.contiguous()
+    pos_c = pos_1d if pos_1d.is_contiguous() else pos_1d.contiguous()
+    half = D // 2
+    block_half = triton.next_power_of_2(half)
+    holo_step = 2.0 * math.pi / float(period)
+    stride_tbl = int(cos_tbl.stride(0)) if use_table else 1
+    _holo_rope_oop_kernel[(M,)](
+        x_c,
+        pos_c,
+        cos_tbl if use_table else x_c,
+        sin_tbl if use_table else x_c,
+        out,
+        x_c.stride(0),
+        out.stride(0),
+        stride_tbl,
+        HALF=half,
+        MAX_POS=int(max_pos) if use_table else 0,
+        NUM_HARMONICS=int(num_harmonics),
+        HOLO_STEP=holo_step,
+        USE_TABLE=bool(use_table),
+        INVERSE=bool(inverse),
+        BLOCK_HALF=block_half,
+    )
+    return out
+
+
+@_fused_holo_rope_op.register_fake
+def _fused_holo_rope_fake(
+    x_2d: torch.Tensor,
+    pos_1d: torch.Tensor,
+    cos_tbl: torch.Tensor,
+    sin_tbl: torch.Tensor,
+    period: float,
+    num_harmonics: int,
+    max_pos: int,
+    use_table: bool,
+    inverse: bool,
+) -> torch.Tensor:
+    return x_2d.new_empty(x_2d.shape)
+
+
+def _fused_holo_rope_setup_ctx(ctx, inputs, output) -> None:
+    _x_2d, pos_1d, cos_tbl, sin_tbl, period, num_harmonics, max_pos, use_table, inverse = inputs
+    ctx.save_for_backward(pos_1d, cos_tbl, sin_tbl)
+    ctx.period = float(period)
+    ctx.num_harmonics = int(num_harmonics)
+    ctx.max_pos = int(max_pos)
+    ctx.use_table = bool(use_table)
+    ctx.inverse = bool(inverse)
+
+
+def _fused_holo_rope_autograd_bwd(ctx, grad_out: torch.Tensor):
+    pos_1d, cos_tbl, sin_tbl = ctx.saved_tensors
+    dx = _fused_holo_rope_op(
+        grad_out,
+        pos_1d,
+        cos_tbl,
+        sin_tbl,
+        ctx.period,
+        ctx.num_harmonics,
+        ctx.max_pos,
+        ctx.use_table,
+        not ctx.inverse,
+    )
+    return dx, None, None, None, None, None, None, None, None
+
+
+_fused_holo_rope_op.register_autograd(
+    _fused_holo_rope_autograd_bwd, setup_context=_fused_holo_rope_setup_ctx
+)
+
+
+@torch.library.custom_op("dcpa::fused_gather_holo_rope_fwd", mutates_args=())
+def _fused_gather_holo_rope_fwd_op(
+    seg_vals: torch.Tensor,
+    byte_to_seg: torch.Tensor,
+    positions: torch.Tensor,
+    cos_tbl: torch.Tensor,
+    sin_tbl: torch.Tensor,
+    max_pos: int,
+    inverse: bool,
+) -> torch.Tensor:
+    from dcpa.ops.triton_fused import _gather_holo_rope_kernel
+
+    P, S, D = seg_vals.shape
+    _, T = byte_to_seg.shape
+    out = torch.empty((P, T, D), device=seg_vals.device, dtype=seg_vals.dtype)
+    if out.numel() == 0:
+        return out
+    sv_c = seg_vals if seg_vals.stride(-1) == 1 else seg_vals.contiguous()
+    half = D // 2
+    block_half = triton.next_power_of_2(half)
+    _gather_holo_rope_kernel[(P * T,)](
+        sv_c,
+        byte_to_seg,
+        positions,
+        cos_tbl,
+        sin_tbl,
+        out,
+        sv_c.stride(0),
+        sv_c.stride(1),
+        byte_to_seg.stride(0),
+        byte_to_seg.stride(1),
+        positions.stride(0),
+        positions.stride(1),
+        out.stride(0),
+        out.stride(1),
+        cos_tbl.stride(0),
+        T,
+        S,
+        HALF=half,
+        MAX_POS=int(max_pos),
+        INVERSE=bool(inverse),
+        BLOCK_HALF=block_half,
+    )
+    return out
+
+
+@_fused_gather_holo_rope_fwd_op.register_fake
+def _fused_gather_holo_rope_fwd_fake(
+    seg_vals: torch.Tensor,
+    byte_to_seg: torch.Tensor,
+    positions: torch.Tensor,
+    cos_tbl: torch.Tensor,
+    sin_tbl: torch.Tensor,
+    max_pos: int,
+    inverse: bool,
+) -> torch.Tensor:
+    return seg_vals.new_empty((byte_to_seg.shape[0], byte_to_seg.shape[1], seg_vals.shape[2]))
+
+
+@torch.library.custom_op("dcpa::fused_gather_holo_rope_bwd", mutates_args=())
+def _fused_gather_holo_rope_bwd_op(
+    grad_out: torch.Tensor,
+    byte_to_seg: torch.Tensor,
+    positions: torch.Tensor,
+    cos_tbl: torch.Tensor,
+    sin_tbl: torch.Tensor,
+    dtype_ref: torch.Tensor,
+    num_segs: int,
+    max_pos: int,
+    inverse: bool,
+) -> torch.Tensor:
+    from dcpa.ops.triton_fused import _holo_rope_oop_kernel
+
+    P, T, D = grad_out.shape
+    S = int(num_segs)
+    if S == 0 or P == 0 or T == 0:
+        return dtype_ref.new_zeros((P, S, D))
+    go_c = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
+    go_2d = go_c.reshape(P * T, D)
+    pos_1d = positions.reshape(P * T) if positions.is_contiguous() else positions.contiguous().view(P * T)
+    g_unrot_2d = torch.empty((P * T, D), device=grad_out.device, dtype=grad_out.dtype)
+    half = D // 2
+    block_half = triton.next_power_of_2(half)
+    _holo_rope_oop_kernel[(P * T,)](
+        go_2d,
+        pos_1d,
+        cos_tbl,
+        sin_tbl,
+        g_unrot_2d,
+        go_2d.stride(0),
+        g_unrot_2d.stride(0),
+        cos_tbl.stride(0),
+        HALF=half,
+        MAX_POS=int(max_pos),
+        NUM_HARMONICS=16,
+        HOLO_STEP=1.0,
+        USE_TABLE=True,
+        INVERSE=not bool(inverse),
+        BLOCK_HALF=block_half,
+    )
+    g_unrot = g_unrot_2d.view(P, T, D).float()
+    valid_s = (byte_to_seg >= 0) & (byte_to_seg < S)
+    idx_s = torch.where(valid_s, byte_to_seg, S).to(torch.int64).unsqueeze(-1).expand(P, T, D)
+    d_seg_f = torch.zeros((P, S + 1, D), device=grad_out.device, dtype=torch.float32)
+    d_seg_f.scatter_add_(1, idx_s, g_unrot)
+    return d_seg_f[:, :S, :].to(dtype_ref.dtype)
+
+
+@_fused_gather_holo_rope_bwd_op.register_fake
+def _fused_gather_holo_rope_bwd_fake(
+    grad_out: torch.Tensor,
+    byte_to_seg: torch.Tensor,
+    positions: torch.Tensor,
+    cos_tbl: torch.Tensor,
+    sin_tbl: torch.Tensor,
+    dtype_ref: torch.Tensor,
+    num_segs: int,
+    max_pos: int,
+    inverse: bool,
+) -> torch.Tensor:
+    return dtype_ref.new_empty((grad_out.shape[0], int(num_segs), grad_out.shape[2]))
+
+
+def _fused_gather_holo_rope_setup_ctx(ctx, inputs, output) -> None:
+    seg_vals, byte_to_seg, positions, cos_tbl, sin_tbl, max_pos, inverse = inputs
+    dtype_ref = seg_vals.new_empty((0,))
+    ctx.save_for_backward(byte_to_seg, positions, cos_tbl, sin_tbl, dtype_ref)
+    ctx.num_segs = int(seg_vals.shape[1])
+    ctx.max_pos = int(max_pos)
+    ctx.inverse = bool(inverse)
+
+
+def _fused_gather_holo_rope_autograd_bwd(ctx, grad_out: torch.Tensor):
+    byte_to_seg, positions, cos_tbl, sin_tbl, dtype_ref = ctx.saved_tensors
+    d_seg = _fused_gather_holo_rope_bwd_op(
+        grad_out,
+        byte_to_seg,
+        positions,
+        cos_tbl,
+        sin_tbl,
+        dtype_ref,
+        ctx.num_segs,
+        ctx.max_pos,
+        ctx.inverse,
+    )
+    return d_seg, None, None, None, None, None, None
+
+
+_fused_gather_holo_rope_fwd_op.register_autograd(
+    _fused_gather_holo_rope_autograd_bwd, setup_context=_fused_gather_holo_rope_setup_ctx
+)
+
+
+# ---------------------------------------------------------------------------
+# Op 7 Registration: K5 ContractiveGraphCarrier Training Forward & Backward
+# ---------------------------------------------------------------------------
+
+
+@torch.library.custom_op("dcpa::fused_carrier_train_fwd", mutates_args=())
+def _fused_carrier_train_fwd_op(
+    slots_pre: torch.Tensor,
+    edges_pre: torch.Tensor,
+    occ_pre: torch.Tensor,
+    pinned_pre: torch.Tensor,
+    rho_tilde: torch.Tensor,
+    u_in_f: torch.Tensor,
+    s_merged: torch.Tensor,
+    lam: torch.Tensor,
+    e_out_cand: torch.Tensor,
+    e_in_cand: torch.Tensor,
+    w_assim: torch.Tensor,
+    w_u: torch.Tensor,
+    w_v: torch.Tensor,
+    k_star: torch.Tensor,
+    k_cold: torch.Tensor,
+    u_star: torch.Tensor,
+    v_star: torch.Tensor,
+    g_assim: torch.Tensor,
+    sigma_full: torch.Tensor,
+    rho_or: torch.Tensor,
+    eta_e: torch.Tensor,
+    valid_b: torch.Tensor,
+    pin_trig: torch.Tensor,
+    pin_enabled: bool,
+    has_pin_trig: bool,
+    occ_min: float,
+    occ_max: float,
+    write_occ: float,
+    edge_decay: float,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from dcpa.ops.triton_fused import _carrier_edges_oop_kernel, _carrier_slots_occ_oop_kernel
+
+    P, K, D = slots_pre.shape
+    d_r = int(edges_pre.shape[-1])
+    slots_out = torch.empty((P, K, D), device=slots_pre.device, dtype=slots_pre.dtype)
+    edges_out = torch.empty((P, K, K, d_r), device=edges_pre.device, dtype=edges_pre.dtype)
+    occ_out = torch.empty((P, K), device=occ_pre.device, dtype=torch.float32)
+    pinned_out_b = torch.empty((P,), device=pinned_pre.device, dtype=torch.bool)
+    if P == 0:
+        return slots_out, edges_out, occ_out, pinned_out_b
+
+    block_k = _next_pow2_min(K, 4)
+    block_d = triton.next_power_of_2(D)
+
+    sp_c = slots_pre if slots_pre.stride(-1) == 1 else slots_pre.contiguous()
+    ep_c = edges_pre if edges_pre.stride(-1) == 1 else edges_pre.contiguous()
+    op_c = occ_pre if occ_pre.stride(-1) == 1 else occ_pre.contiguous()
+    rt_c = rho_tilde if rho_tilde.stride(-1) == 1 else rho_tilde.contiguous()
+    uin_c = u_in_f if u_in_f.stride(-1) == 1 else u_in_f.contiguous()
+    sm_c = s_merged if s_merged.stride(-1) == 1 else s_merged.contiguous()
+    lam_c = lam if lam.stride(-1) == 1 else lam.contiguous()
+    eo_c = e_out_cand if e_out_cand.is_contiguous() else e_out_cand.contiguous()
+    ei_c = e_in_cand if e_in_cand.is_contiguous() else e_in_cand.contiguous()
+    ks_c = k_star.view(P) if k_star.is_contiguous() else k_star.reshape(P).contiguous()
+    kc_c = k_cold.view(P) if k_cold.is_contiguous() else k_cold.reshape(P).contiguous()
+    us_c = u_star.view(P) if u_star.is_contiguous() else u_star.reshape(P).contiguous()
+    vs_c = v_star.view(P) if v_star.is_contiguous() else v_star.reshape(P).contiguous()
+    ga_c = g_assim.view(P) if g_assim.is_contiguous() else g_assim.reshape(P).contiguous()
+    sf_c = sigma_full.view(P) if sigma_full.is_contiguous() else sigma_full.reshape(P).contiguous()
+    ro_c = rho_or.view(P) if rho_or.is_contiguous() else rho_or.reshape(P).contiguous()
+    eta_c = eta_e.view(()) if eta_e.is_contiguous() else eta_e.reshape(()).contiguous()
+
+    val_raw = _as_u8_mask(valid_b)
+    val_u8 = val_raw.view(P) if val_raw.is_contiguous() else val_raw.reshape(P).contiguous()
+    pin_pre_raw = _as_u8_mask(pinned_pre)
+    pin_pre_u8 = pin_pre_raw.view(P) if pin_pre_raw.is_contiguous() else pin_pre_raw.reshape(P).contiguous()
+    if has_pin_trig:
+        pt_raw = _as_u8_mask(pin_trig)
+        pt_u8 = pt_raw.view(P) if pt_raw.is_contiguous() else pt_raw.reshape(P).contiguous()
+    else:
+        pt_u8 = val_u8
+    pinned_out_u8 = pinned_out_b.view(torch.uint8)
+
+    _carrier_slots_occ_oop_kernel[(P,)](
+        sp_c,
+        op_c,
+        rt_c,
+        uin_c,
+        sm_c,
+        lam_c,
+        ks_c,
+        kc_c,
+        us_c,
+        vs_c,
+        ga_c,
+        sf_c,
+        ro_c,
+        val_u8,
+        pin_pre_u8,
+        pt_u8,
+        slots_out,
+        occ_out,
+        pinned_out_u8,
+        sp_c.stride(0),
+        sp_c.stride(1),
+        slots_out.stride(0),
+        slots_out.stride(1),
+        op_c.stride(0),
+        occ_out.stride(0),
+        rt_c.stride(0),
+        uin_c.stride(0),
+        sm_c.stride(0),
+        lam_c.stride(0),
+        float(occ_min),
+        float(occ_max),
+        float(write_occ),
+        float(eps),
+        K=K,
+        D=D,
+        BLOCK_K=block_k,
+        BLOCK_D=block_d,
+        PIN_ENABLED=bool(pin_enabled),
+        HAS_PIN_TRIG=bool(has_pin_trig),
+    )
+    _carrier_edges_oop_kernel[(P, d_r)](
+        ep_c,
+        eo_c,
+        ei_c,
+        ks_c,
+        kc_c,
+        us_c,
+        vs_c,
+        ga_c,
+        sf_c,
+        eta_c,
+        val_u8,
+        edges_out,
+        ep_c.stride(0),
+        ep_c.stride(1),
+        ep_c.stride(2),
+        edges_out.stride(0),
+        edges_out.stride(1),
+        edges_out.stride(2),
+        eo_c.stride(0),
+        eo_c.stride(1),
+        float(edge_decay),
+        K=K,
+        BLOCK_K=block_k,
+    )
+    return slots_out, edges_out, occ_out, pinned_out_b
+
+
+@_fused_carrier_train_fwd_op.register_fake
+def _fused_carrier_train_fwd_fake(
+    slots_pre: torch.Tensor,
+    edges_pre: torch.Tensor,
+    occ_pre: torch.Tensor,
+    pinned_pre: torch.Tensor,
+    rho_tilde: torch.Tensor,
+    u_in_f: torch.Tensor,
+    s_merged: torch.Tensor,
+    lam: torch.Tensor,
+    e_out_cand: torch.Tensor,
+    e_in_cand: torch.Tensor,
+    w_assim: torch.Tensor,
+    w_u: torch.Tensor,
+    w_v: torch.Tensor,
+    k_star: torch.Tensor,
+    k_cold: torch.Tensor,
+    u_star: torch.Tensor,
+    v_star: torch.Tensor,
+    g_assim: torch.Tensor,
+    sigma_full: torch.Tensor,
+    rho_or: torch.Tensor,
+    eta_e: torch.Tensor,
+    valid_b: torch.Tensor,
+    pin_trig: torch.Tensor,
+    pin_enabled: bool,
+    has_pin_trig: bool,
+    occ_min: float,
+    occ_max: float,
+    write_occ: float,
+    edge_decay: float,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        slots_pre.new_empty(slots_pre.shape),
+        edges_pre.new_empty(edges_pre.shape),
+        occ_pre.new_empty(occ_pre.shape, dtype=torch.float32),
+        pinned_pre.new_empty(pinned_pre.shape, dtype=torch.bool),
+    )
+
+
+@torch.library.custom_op("dcpa::fused_carrier_train_bwd", mutates_args=())
+def _fused_carrier_train_bwd_op(
+    d_slots_next: torch.Tensor,
+    d_edges_next: torch.Tensor,
+    d_occ_next: torch.Tensor,
+    slots_pre: torch.Tensor,
+    edges_pre: torch.Tensor,
+    occ_pre: torch.Tensor,
+    pinned_pre: torch.Tensor,
+    rho_tilde: torch.Tensor,
+    u_in_f: torch.Tensor,
+    s_merged: torch.Tensor,
+    lam: torch.Tensor,
+    e_out_cand: torch.Tensor,
+    e_in_cand: torch.Tensor,
+    k_star: torch.Tensor,
+    k_cold: torch.Tensor,
+    u_star: torch.Tensor,
+    v_star: torch.Tensor,
+    g_assim: torch.Tensor,
+    sigma_full: torch.Tensor,
+    rho_or: torch.Tensor,
+    eta_e: torch.Tensor,
+    valid_b: torch.Tensor,
+    pin_trig: torch.Tensor,
+    pin_enabled: bool,
+    has_pin_trig: bool,
+    occ_min: float,
+    occ_max: float,
+    write_occ: float,
+    edge_decay: float,
+    eps: float,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    P, K, D = slots_pre.shape
+    d_r = int(edges_pre.shape[-1])
+    dev = slots_pre.device
+
+    d_slots_pre = torch.empty((P, K, D), device=dev, dtype=slots_pre.dtype)
+    d_edges_pre = torch.empty((P, K, K, d_r), device=dev, dtype=edges_pre.dtype)
+    d_occ_pre = torch.empty((P, K), device=dev, dtype=torch.float32)
+    d_rho_tilde = torch.empty((P, K), device=dev, dtype=torch.float32)
+    d_u_in = torch.empty((P, D), device=dev, dtype=torch.float32)
+    d_s_merged = torch.empty((P, D), device=dev, dtype=torch.float32)
+    d_lam = torch.empty((P, K), device=dev, dtype=torch.float32)
+    d_e_out = torch.empty((P, K, d_r), device=dev, dtype=torch.float32)
+    d_e_in = torch.empty((P, K, d_r), device=dev, dtype=torch.float32)
+    if P == 0:
+        z_pk = torch.zeros((P, K), device=dev, dtype=torch.float32)
+        return (
+            d_slots_pre,
+            d_edges_pre,
+            d_occ_pre,
+            d_rho_tilde,
+            d_u_in,
+            d_s_merged,
+            d_lam,
+            d_e_out,
+            d_e_in,
+            z_pk,
+            z_pk,
+            z_pk,
+            torch.zeros_like(g_assim),
+            torch.zeros_like(sigma_full),
+            torch.zeros_like(rho_or),
+            torch.zeros_like(eta_e),
+        )
+
+    block_k = _next_pow2_min(K, 4)
+    block_d = triton.next_power_of_2(D)
+
+    dsn_c = d_slots_next if d_slots_next.stride(-1) == 1 else d_slots_next.contiguous()
+    den_c = d_edges_next if d_edges_next.stride(-1) == 1 else d_edges_next.contiguous()
+    don_c = d_occ_next if d_occ_next.stride(-1) == 1 else d_occ_next.contiguous()
+    sp_c = slots_pre if slots_pre.stride(-1) == 1 else slots_pre.contiguous()
+    ep_c = edges_pre if edges_pre.stride(-1) == 1 else edges_pre.contiguous()
+    op_c = occ_pre if occ_pre.stride(-1) == 1 else occ_pre.contiguous()
+    rt_c = rho_tilde if rho_tilde.stride(-1) == 1 else rho_tilde.contiguous()
+    uin_c = u_in_f if u_in_f.stride(-1) == 1 else u_in_f.contiguous()
+    sm_c = s_merged if s_merged.stride(-1) == 1 else s_merged.contiguous()
+    lam_c = lam if lam.stride(-1) == 1 else lam.contiguous()
+    eo_c = e_out_cand if e_out_cand.is_contiguous() else e_out_cand.contiguous()
+    ei_c = e_in_cand if e_in_cand.is_contiguous() else e_in_cand.contiguous()
+    ks_c = k_star.view(P) if k_star.is_contiguous() else k_star.reshape(P).contiguous()
+    kc_c = k_cold.view(P) if k_cold.is_contiguous() else k_cold.reshape(P).contiguous()
+    us_c = u_star.view(P) if u_star.is_contiguous() else u_star.reshape(P).contiguous()
+    vs_c = v_star.view(P) if v_star.is_contiguous() else v_star.reshape(P).contiguous()
+    ga_c = g_assim.view(P) if g_assim.is_contiguous() else g_assim.reshape(P).contiguous()
+    sf_c = sigma_full.view(P) if sigma_full.is_contiguous() else sigma_full.reshape(P).contiguous()
+    ro_c = rho_or.view(P) if rho_or.is_contiguous() else rho_or.reshape(P).contiguous()
+    eta_c = eta_e.view(()) if eta_e.is_contiguous() else eta_e.reshape(()).contiguous()
+
+    val_raw = _as_u8_mask(valid_b)
+    val_u8 = val_raw.view(P) if val_raw.is_contiguous() else val_raw.reshape(P).contiguous()
+    pin_pre_raw = _as_u8_mask(pinned_pre)
+    pin_pre_u8 = pin_pre_raw.view(P) if pin_pre_raw.is_contiguous() else pin_pre_raw.reshape(P).contiguous()
+    if has_pin_trig:
+        pt_raw = _as_u8_mask(pin_trig)
+        pt_u8 = pt_raw.view(P) if pt_raw.is_contiguous() else pt_raw.reshape(P).contiguous()
+    else:
+        pt_u8 = val_u8
+
+    d_ste_so = torch.empty((P, 3, K), device=dev, dtype=torch.float32)
+    d_scal_so = torch.empty((P, 3), device=dev, dtype=torch.float32)
+    part_ste_e = torch.empty((P, d_r, 3, K), device=dev, dtype=torch.float32)
+    part_scal_e = torch.empty((P, d_r, 3), device=dev, dtype=torch.float32)
+
+    _carrier_slots_occ_bwd_kernel[(P,)](
+        dsn_c,
+        don_c,
+        sp_c,
+        op_c,
+        rt_c,
+        uin_c,
+        sm_c,
+        lam_c,
+        ks_c,
+        kc_c,
+        us_c,
+        vs_c,
+        ga_c,
+        sf_c,
+        ro_c,
+        val_u8,
+        pin_pre_u8,
+        pt_u8,
+        d_slots_pre,
+        d_occ_pre,
+        d_rho_tilde,
+        d_u_in,
+        d_s_merged,
+        d_lam,
+        d_ste_so,
+        d_scal_so,
+        dsn_c.stride(0),
+        dsn_c.stride(1),
+        don_c.stride(0),
+        sp_c.stride(0),
+        sp_c.stride(1),
+        d_slots_pre.stride(0),
+        d_slots_pre.stride(1),
+        op_c.stride(0),
+        d_occ_pre.stride(0),
+        rt_c.stride(0),
+        d_rho_tilde.stride(0),
+        uin_c.stride(0),
+        d_u_in.stride(0),
+        sm_c.stride(0),
+        d_s_merged.stride(0),
+        lam_c.stride(0),
+        d_lam.stride(0),
+        float(occ_min),
+        float(occ_max),
+        float(write_occ),
+        float(eps),
+        K=K,
+        D=D,
+        BLOCK_K=block_k,
+        BLOCK_D=block_d,
+        PIN_ENABLED=bool(pin_enabled),
+        HAS_PIN_TRIG=bool(has_pin_trig),
+    )
+    _carrier_edges_bwd_kernel[(P, d_r)](
+        den_c,
+        ep_c,
+        eo_c,
+        ei_c,
+        ks_c,
+        kc_c,
+        us_c,
+        vs_c,
+        ga_c,
+        sf_c,
+        eta_c,
+        val_u8,
+        d_edges_pre,
+        d_e_out,
+        d_e_in,
+        part_ste_e,
+        part_scal_e,
+        den_c.stride(0),
+        den_c.stride(1),
+        den_c.stride(2),
+        ep_c.stride(0),
+        ep_c.stride(1),
+        ep_c.stride(2),
+        d_edges_pre.stride(0),
+        d_edges_pre.stride(1),
+        d_edges_pre.stride(2),
+        eo_c.stride(0),
+        eo_c.stride(1),
+        d_e_out.stride(0),
+        d_e_out.stride(1),
+        d_r,
+        float(edge_decay),
+        K=K,
+        BLOCK_K=block_k,
+    )
+
+    d_ste = d_ste_so + part_ste_e.sum(dim=1)  # [P, 3, K]
+    scal_e = part_scal_e.sum(dim=1)           # [P, 3]
+    d_ga = (d_scal_so[:, 0] + scal_e[:, 0]).reshape(g_assim.shape).to(g_assim.dtype)
+    d_sf = (d_scal_so[:, 1] + scal_e[:, 1]).reshape(sigma_full.shape).to(sigma_full.dtype)
+    d_rho_or = d_scal_so[:, 2].reshape(rho_or.shape).to(rho_or.dtype)
+    d_eta = scal_e[:, 2].sum().reshape(eta_e.shape).to(eta_e.dtype)
+    return (
+        d_slots_pre,
+        d_edges_pre,
+        d_occ_pre.to(occ_pre.dtype),
+        d_rho_tilde.to(rho_tilde.dtype),
+        d_u_in.to(u_in_f.dtype),
+        d_s_merged.to(s_merged.dtype),
+        d_lam.to(lam.dtype),
+        d_e_out.to(e_out_cand.dtype),
+        d_e_in.to(e_in_cand.dtype),
+        d_ste[:, 0].to(torch.float32),
+        d_ste[:, 1].to(torch.float32),
+        d_ste[:, 2].to(torch.float32),
+        d_ga,
+        d_sf,
+        d_rho_or,
+        d_eta,
+    )
+
+
+@_fused_carrier_train_bwd_op.register_fake
+def _fused_carrier_train_bwd_fake(
+    d_slots_next: torch.Tensor,
+    d_edges_next: torch.Tensor,
+    d_occ_next: torch.Tensor,
+    slots_pre: torch.Tensor,
+    edges_pre: torch.Tensor,
+    occ_pre: torch.Tensor,
+    pinned_pre: torch.Tensor,
+    rho_tilde: torch.Tensor,
+    u_in_f: torch.Tensor,
+    s_merged: torch.Tensor,
+    lam: torch.Tensor,
+    e_out_cand: torch.Tensor,
+    e_in_cand: torch.Tensor,
+    k_star: torch.Tensor,
+    k_cold: torch.Tensor,
+    u_star: torch.Tensor,
+    v_star: torch.Tensor,
+    g_assim: torch.Tensor,
+    sigma_full: torch.Tensor,
+    rho_or: torch.Tensor,
+    eta_e: torch.Tensor,
+    valid_b: torch.Tensor,
+    pin_trig: torch.Tensor,
+    pin_enabled: bool,
+    has_pin_trig: bool,
+    occ_min: float,
+    occ_max: float,
+    write_occ: float,
+    edge_decay: float,
+    eps: float,
+):
+    P, K, _ = slots_pre.shape
+    return (
+        slots_pre.new_empty(slots_pre.shape),
+        edges_pre.new_empty(edges_pre.shape),
+        occ_pre.new_empty(occ_pre.shape),
+        rho_tilde.new_empty(rho_tilde.shape),
+        u_in_f.new_empty(u_in_f.shape),
+        s_merged.new_empty(s_merged.shape),
+        lam.new_empty(lam.shape),
+        e_out_cand.new_empty(e_out_cand.shape),
+        e_in_cand.new_empty(e_in_cand.shape),
+        slots_pre.new_empty((P, K), dtype=torch.float32),
+        slots_pre.new_empty((P, K), dtype=torch.float32),
+        slots_pre.new_empty((P, K), dtype=torch.float32),
+        g_assim.new_empty(g_assim.shape),
+        sigma_full.new_empty(sigma_full.shape),
+        rho_or.new_empty(rho_or.shape),
+        eta_e.new_empty(eta_e.shape),
+    )
+
+
+def _fused_carrier_train_setup_ctx(ctx, inputs, output) -> None:
+    (
+        slots_pre,
+        edges_pre,
+        occ_pre,
+        pinned_pre,
+        rho_tilde,
+        u_in_f,
+        s_merged,
+        lam,
+        e_out_cand,
+        e_in_cand,
+        _w_assim,
+        _w_u,
+        _w_v,
+        k_star,
+        k_cold,
+        u_star,
+        v_star,
+        g_assim,
+        sigma_full,
+        rho_or,
+        eta_e,
+        valid_b,
+        pin_trig,
+        pin_enabled,
+        has_pin_trig,
+        occ_min,
+        occ_max,
+        write_occ,
+        edge_decay,
+        eps,
+    ) = inputs
+    ctx.save_for_backward(
+        slots_pre,
+        edges_pre,
+        occ_pre,
+        pinned_pre,
+        rho_tilde,
+        u_in_f,
+        s_merged,
+        lam,
+        e_out_cand,
+        e_in_cand,
+        k_star,
+        k_cold,
+        u_star,
+        v_star,
+        g_assim,
+        sigma_full,
+        rho_or,
+        eta_e,
+        valid_b,
+        pin_trig,
+    )
+    ctx.pin_enabled = bool(pin_enabled)
+    ctx.has_pin_trig = bool(has_pin_trig)
+    ctx.occ_min = float(occ_min)
+    ctx.occ_max = float(occ_max)
+    ctx.write_occ = float(write_occ)
+    ctx.edge_decay = float(edge_decay)
+    ctx.eps = float(eps)
+
+
+def _fused_carrier_train_autograd_bwd(
+    ctx,
+    d_slots_next: torch.Tensor,
+    d_edges_next: torch.Tensor,
+    d_occ_next: torch.Tensor,
+    _d_pinned_next: torch.Tensor,
+):
+    (
+        slots_pre,
+        edges_pre,
+        occ_pre,
+        pinned_pre,
+        rho_tilde,
+        u_in_f,
+        s_merged,
+        lam,
+        e_out_cand,
+        e_in_cand,
+        k_star,
+        k_cold,
+        u_star,
+        v_star,
+        g_assim,
+        sigma_full,
+        rho_or,
+        eta_e,
+        valid_b,
+        pin_trig,
+    ) = ctx.saved_tensors
+    (
+        d_sp,
+        d_ep,
+        d_op,
+        d_rt,
+        d_uin,
+        d_sm,
+        d_lam,
+        d_eo,
+        d_ei,
+        d_wa,
+        d_wu,
+        d_wv,
+        d_ga,
+        d_sf,
+        d_ro,
+        d_eta,
+    ) = _fused_carrier_train_bwd_op(
+        torch.zeros_like(slots_pre) if d_slots_next is None else d_slots_next,
+        torch.zeros_like(edges_pre) if d_edges_next is None else d_edges_next,
+        torch.zeros_like(occ_pre) if d_occ_next is None else d_occ_next,
+        slots_pre,
+        edges_pre,
+        occ_pre,
+        pinned_pre,
+        rho_tilde,
+        u_in_f,
+        s_merged,
+        lam,
+        e_out_cand,
+        e_in_cand,
+        k_star,
+        k_cold,
+        u_star,
+        v_star,
+        g_assim,
+        sigma_full,
+        rho_or,
+        eta_e,
+        valid_b,
+        pin_trig,
+        ctx.pin_enabled,
+        ctx.has_pin_trig,
+        ctx.occ_min,
+        ctx.occ_max,
+        ctx.write_occ,
+        ctx.edge_decay,
+        ctx.eps,
+    )
+    return (
+        d_sp,
+        d_ep,
+        d_op,
+        None,  # pinned_pre (bool)
+        d_rt,
+        d_uin,
+        d_sm,
+        d_lam,
+        d_eo,
+        d_ei,
+        d_wa,
+        d_wu,
+        d_wv,
+        None,  # k_star (int)
+        None,  # k_cold (int)
+        None,  # u_star (int)
+        None,  # v_star (int)
+        d_ga,
+        d_sf,
+        d_ro,
+        d_eta,
+        None,  # valid_b (bool)
+        None,  # pin_trig (bool)
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_fused_carrier_train_fwd_op.register_autograd(
+    _fused_carrier_train_autograd_bwd, setup_context=_fused_carrier_train_setup_ctx
+)
+
+
 # ===========================================================================
 # Dual-Backend Public Wrappers (CUDA Training + Eval <-> CPU/MPS Fallback)
 # ===========================================================================
@@ -3019,6 +4460,300 @@ def fused_static_lif_discrete(
     )
 
 
+def fused_concept_rope_2d_autograd(
+    x: torch.Tensor,
+    concept_pos: torch.Tensor,
+    scope_depth: torch.Tensor,
+    *,
+    theta_base: float = 10000.0,
+    scope_period: float = 33.0,
+    inverse: bool = False,
+) -> Optional[torch.Tensor]:
+    """Training + compile-safe 2D Concept-RoPE via orthogonal inverse backward (0 saved FP tensors!)."""
+    if not (
+        _use_triton_train_cuda(x)
+        and concept_pos.is_cuda
+        and scope_depth.is_cuda
+        and (not concept_pos.requires_grad)
+        and (not scope_depth.requires_grad)
+        and x.ndim in (2, 3, 4)
+        and x.stride(-1) == 1
+        and x.numel() > 0
+    ):
+        return None
+    Dh = int(x.shape[-1])
+    if Dh % 2 != 0 or Dh > 512:
+        return None
+
+    if x.ndim == 4 and concept_pos.ndim == 2 and scope_depth.ndim == 2:
+        P, S, H, _ = x.shape
+        x4 = x
+        pos2 = concept_pos.expand(P, S)
+        dep2 = scope_depth.expand(P, S)
+    elif x.ndim == 3 and concept_pos.ndim == 2 and scope_depth.ndim == 2:
+        P, S, _ = x.shape
+        x4 = x.unsqueeze(2)
+        pos2 = concept_pos.expand(P, S)
+        dep2 = scope_depth.expand(P, S)
+    elif x.ndim == 3 and concept_pos.ndim == 1 and scope_depth.ndim == 1:
+        S, H, _ = x.shape
+        x4 = x.unsqueeze(0)
+        pos2 = concept_pos.unsqueeze(0).expand(1, S)
+        dep2 = scope_depth.unsqueeze(0).expand(1, S)
+    elif x.ndim == 2 and concept_pos.ndim == 1 and scope_depth.ndim == 1:
+        S = int(x.shape[0])
+        x4 = x.view(1, S, 1, Dh)
+        pos2 = concept_pos.unsqueeze(0)
+        dep2 = scope_depth.unsqueeze(0)
+    else:
+        return None
+
+    out4 = _fused_concept_rope_2d_op(
+        x4, pos2, dep2, float(theta_base), float(scope_period), bool(inverse)
+    )
+    return out4.view(x.shape)
+
+
+def fused_holographic_rope_autograd(
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    period: float = 33.0,
+    num_harmonics: int = 16,
+    inverse: bool = False,
+    max_pos: Optional[int] = None,
+    cos_tbl: Optional[torch.Tensor] = None,
+    sin_tbl: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Training + compile-safe Holographic RoPE via orthogonal inverse backward (0 saved FP tensors!)."""
+    D = int(x.shape[-1])
+    if not (
+        _use_triton_train_cuda(x)
+        and positions.is_cuda
+        and (not positions.requires_grad)
+        and D % 2 == 0
+        and D <= 4096
+        and x.numel() > 0
+        and positions.shape == x.shape[:-1]
+    ):
+        return None
+    half = D // 2
+    use_table = bool(max_pos is not None and cos_tbl is not None and sin_tbl is not None and not torch.is_floating_point(positions))
+    if use_table:
+        assert cos_tbl is not None and sin_tbl is not None and max_pos is not None
+        if not (
+            cos_tbl.is_cuda
+            and sin_tbl.is_cuda
+            and cos_tbl.ndim == 2
+            and sin_tbl.shape == cos_tbl.shape
+            and cos_tbl.stride(1) == 1
+            and sin_tbl.stride(1) == 1
+            and cos_tbl.stride(0) == sin_tbl.stride(0)
+            and cos_tbl.shape[0] > int(max_pos)
+            and cos_tbl.shape[1] >= half
+        ):
+            return None
+
+    x_in = x if (x.is_contiguous() or (x.ndim == 2 and x.stride(1) == 1)) else x.contiguous()
+    M = int(positions.numel())
+    x_2d = x_in if x_in.ndim == 2 else x_in.view(M, D)
+    pos_1d = positions.view(M) if positions.is_contiguous() else positions.reshape(M).contiguous()
+    dummy = x_2d.new_empty((1, 1))
+    out_2d = _fused_holo_rope_op(
+        x_2d,
+        pos_1d,
+        cos_tbl if (use_table and cos_tbl is not None) else dummy,
+        sin_tbl if (use_table and sin_tbl is not None) else dummy,
+        float(period),
+        int(num_harmonics),
+        int(max_pos) if (use_table and max_pos is not None) else 0,
+        use_table,
+        bool(inverse),
+    )
+    return out_2d.view(x.shape)
+
+
+def fused_gather_holographic_rope_autograd(
+    seg_vals: torch.Tensor,
+    byte_to_seg: torch.Tensor,
+    positions: torch.Tensor,
+    cos_tbl: torch.Tensor,
+    sin_tbl: torch.Tensor,
+    *,
+    max_pos: int,
+    inverse: bool = True,
+) -> Optional[torch.Tensor]:
+    """Training + compile-safe Gather+HoloRoPE (eliminates `[P, T, d_s]` intermediate & saved FP32 trig!)."""
+    if not (
+        _use_triton_train_cuda(seg_vals)
+        and byte_to_seg.is_cuda
+        and positions.is_cuda
+        and cos_tbl.is_cuda
+        and sin_tbl.is_cuda
+        and (not byte_to_seg.requires_grad)
+        and (not positions.requires_grad)
+        and seg_vals.ndim == 3
+        and byte_to_seg.ndim == 2
+        and positions.ndim == 2
+        and cos_tbl.ndim == 2
+        and sin_tbl.shape == cos_tbl.shape
+        and seg_vals.stride(-1) == 1
+        and cos_tbl.stride(1) == 1
+        and sin_tbl.stride(1) == 1
+        and cos_tbl.stride(0) == sin_tbl.stride(0)
+        and seg_vals.numel() > 0
+        and byte_to_seg.numel() > 0
+    ):
+        return None
+    P, _S, D = seg_vals.shape
+    P_b, T = byte_to_seg.shape
+    half = D // 2
+    if (
+        P_b != P
+        or positions.shape != (P, T)
+        or D % 2 != 0
+        or D > 4096
+        or int(max_pos) < 0
+        or cos_tbl.shape[0] <= int(max_pos)
+        or cos_tbl.shape[1] < half
+    ):
+        return None
+    return _fused_gather_holo_rope_fwd_op(
+        seg_vals, byte_to_seg, positions, cos_tbl, sin_tbl, int(max_pos), bool(inverse)
+    )
+
+
+def fused_carrier_state_update_autograd(
+    slots_pre: torch.Tensor,
+    edges_pre: torch.Tensor,
+    occ_pre: torch.Tensor,
+    pinned_pre: torch.Tensor,
+    rho_tilde: torch.Tensor,
+    u_in_f: torch.Tensor,
+    s_merged: torch.Tensor,
+    lam: torch.Tensor,
+    e_out_cand: torch.Tensor,
+    e_in_cand: torch.Tensor,
+    w_assim: torch.Tensor,
+    w_u: torch.Tensor,
+    w_v: torch.Tensor,
+    k_star: torch.Tensor,
+    k_cold: torch.Tensor,
+    u_star: torch.Tensor,
+    v_star: torch.Tensor,
+    g_assim: torch.Tensor,
+    sigma_full: torch.Tensor,
+    rho_or: torch.Tensor,
+    eta_e: torch.Tensor,
+    valid_b: torch.Tensor,
+    pin_trig: Optional[torch.Tensor],
+    *,
+    pin_enabled: bool,
+    occ_min: float,
+    occ_max: float,
+    write_occ: float,
+    edge_decay: float,
+    eps: float,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Training + compile-safe Triton K5 Carrier state update with exact 16-input analytical backward."""
+    if not (
+        _use_triton_train_cuda(slots_pre)
+        and edges_pre.is_cuda
+        and occ_pre.is_cuda
+        and pinned_pre.is_cuda
+        and rho_tilde.is_cuda
+        and u_in_f.is_cuda
+        and s_merged.is_cuda
+        and lam.is_cuda
+        and e_out_cand.is_cuda
+        and e_in_cand.is_cuda
+        and w_assim.is_cuda
+        and w_u.is_cuda
+        and w_v.is_cuda
+        and k_star.is_cuda
+        and k_cold.is_cuda
+        and u_star.is_cuda
+        and v_star.is_cuda
+        and g_assim.is_cuda
+        and sigma_full.is_cuda
+        and rho_or.is_cuda
+        and eta_e.is_cuda
+        and valid_b.is_cuda
+        and slots_pre.ndim == 3
+        and edges_pre.ndim == 4
+        and occ_pre.ndim == 2
+        and slots_pre.stride(-1) == 1
+        and edges_pre.stride(-1) == 1
+        and occ_pre.stride(-1) == 1
+    ):
+        return None
+
+    P, K, D = slots_pre.shape
+    d_r = int(edges_pre.shape[-1])
+    if (
+        K > 16
+        or D > 2048
+        or P == 0
+        or edges_pre.shape != (P, K, K, d_r)
+        or occ_pre.shape != (P, K)
+        or pinned_pre.shape != (P,)
+        or rho_tilde.shape != (P, K)
+        or u_in_f.shape != (P, D)
+        or s_merged.shape != (P, D)
+        or lam.shape != (P, K)
+        or e_out_cand.shape != (P, K, d_r)
+        or e_in_cand.shape != (P, K, d_r)
+        or w_assim.shape != (P, K)
+        or w_u.shape != (P, K)
+        or w_v.shape != (P, K)
+        or k_star.numel() != P
+        or k_cold.numel() != P
+        or u_star.numel() != P
+        or v_star.numel() != P
+        or g_assim.numel() != P
+        or sigma_full.numel() != P
+        or rho_or.numel() != P
+        or valid_b.numel() != P
+    ):
+        return None
+    has_pin_trig = bool(pin_enabled and pin_trig is not None)
+    if has_pin_trig and (pin_trig is None or (not pin_trig.is_cuda) or pin_trig.numel() != P):
+        return None
+    pt_arg = pin_trig if (has_pin_trig and pin_trig is not None) else valid_b
+    return _fused_carrier_train_fwd_op(
+        slots_pre,
+        edges_pre,
+        occ_pre,
+        pinned_pre,
+        rho_tilde,
+        u_in_f,
+        s_merged,
+        lam,
+        e_out_cand,
+        e_in_cand,
+        w_assim,
+        w_u,
+        w_v,
+        k_star,
+        k_cold,
+        u_star,
+        v_star,
+        g_assim,
+        sigma_full,
+        rho_or,
+        eta_e,
+        valid_b,
+        pt_arg,
+        bool(pin_enabled),
+        has_pin_trig,
+        float(occ_min),
+        float(occ_max),
+        float(write_occ),
+        float(edge_decay),
+        float(eps),
+    )
+
+
 __all__ = [
     "flash_window_graph_attn_autograd",
     "flash_copy_ring_attn_autograd",
@@ -3027,4 +4762,8 @@ __all__ = [
     "fused_masked_swiglu_autograd",
     "fused_moe_unpermute_residual_autograd",
     "fused_static_lif_discrete",
+    "fused_concept_rope_2d_autograd",
+    "fused_holographic_rope_autograd",
+    "fused_gather_holographic_rope_autograd",
+    "fused_carrier_state_update_autograd",
 ]

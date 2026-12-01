@@ -37,6 +37,7 @@ from dcpa.interfaces import (
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 from dcpa.ops.triton_fused import fused_carrier_state_update
+from dcpa.ops.triton_train_ops import fused_carrier_state_update_autograd
 
 
 def _project_closed_unit_ball(v: torch.Tensor, max_norm: float = 0.995, eps: float = 1e-6) -> torch.Tensor:
@@ -200,6 +201,8 @@ class ContractiveGraphCarrier(nn.Module):
         self.register_buffer("pair_j", pair_j, persistent=False)
         self.register_buffer("pair_u", pair_u, persistent=False)
         self.register_buffer("pair_v", pair_v, persistent=False)
+        self.register_buffer("pair_flat_idx", pair_i * K + pair_j, persistent=False)
+        self.register_buffer("pair_ijuv", torch.stack([pair_i, pair_j, pair_u, pair_v], dim=-1), persistent=False)
         self.register_buffer("pair_uses_slot0", pair_uses_slot0, persistent=False)
         self.register_buffer("u_oh", u_oh, persistent=False)
         self.register_buffer("v_oh", v_oh, persistent=False)
@@ -343,10 +346,15 @@ class ContractiveGraphCarrier(nn.Module):
         return w
 
     def _build_fp32_scorer_params(self, device: torch.device) -> tuple[torch.Tensor, ...]:
-        """Hoist all 13 FP32 scorer/merge parameter casts once per chunk instead of per step `t`."""
+        """Hoist all FP32 scorer/merge parameter casts & fuse merge-beta/delta once per chunk."""
         with fp32_island(device):
             u_oh_f = self.u_oh.float()
             v_oh_f = self.v_oh.float()
+            w_mb_w = self.w_merge_beta.weight.float()
+            w_mb_b = self.w_merge_beta.bias.float()
+            w_md_w = self.w_merge_delta.weight.float()
+            w_mb_md_w = torch.cat([w_mb_w, w_md_w], dim=0)
+            w_mb_md_b = torch.cat([w_mb_b, torch.zeros((self.d_concept,), device=device, dtype=torch.float32)], dim=0)
             return (
                 0.25 * torch.sigmoid(self.edge_write_logit.float()),
                 self.assim_scale.float().clamp(0.5, 6.0),
@@ -359,9 +367,8 @@ class ContractiveGraphCarrier(nn.Module):
                 self.w_pair_edge.weight.float() * self.edge_decay,
                 self.w_pair_score.weight.float(),
                 self.w_pair_score.bias.float(),
-                self.w_merge_beta.weight.float(),
-                self.w_merge_beta.bias.float(),
-                self.w_merge_delta.weight.float(),
+                w_mb_md_w,
+                w_mb_md_b,
                 u_oh_f,
                 v_oh_f,
                 u_oh_f + v_oh_f,
@@ -493,9 +500,8 @@ class ContractiveGraphCarrier(nn.Module):
                 w_pe_dec_f,
                 w_ps_w_f,
                 w_ps_b_f,
-                w_mb_w_f,
-                w_mb_b_f,
-                w_md_w_f,
+                w_mb_md_w_f,
+                w_mb_md_b_f,
                 u_oh_f,
                 v_oh_f,
                 uv_oh_f,
@@ -556,18 +562,22 @@ class ContractiveGraphCarrier(nn.Module):
             has_empty_slot = (min_free_rho < self.full_gate_center).float()
 
             # Branch 2B: Full-load 56-pair (K*(K-1)) Probabilistic-OR Merge scorer
-            # Slice 56 off-diagonal pairs first & fold `edge_decay` into hoisted `w_pe_dec_f` (zero [P,K,K,d_r] alloc!)
+            # Slice 56 off-diagonal pairs via 1D `index_select` & fold `edge_decay` into `w_pe_dec_f`
             rho_r_u = rho_tilde_r.unsqueeze(-1)
             h_si_full = h_si.float() + rho_r_u * rho_i_f + pair_b_f  # [P, K, d_m]
             h_sj_full = h_sj.float() + rho_r_u * rho_j_f             # [P, K, d_m]
-            edges_pairs_r = edges_r[:, self.pair_i, self.pair_j, :].float()  # [P, M_pairs, d_r]
+            edges_pairs_r = edges_r.flatten(1, 2).index_select(1, self.pair_flat_idx).float()  # [P, M_pairs, d_r]
             h_edge = F.linear(edges_pairs_r, w_pe_dec_f)  # [P, M_pairs, d_m]
-            h_pair = h_si_full[:, self.pair_i, :] + h_sj_full[:, self.pair_j, :] + h_edge  # [P, M_pairs, d_m]
+            h_pair = (
+                h_si_full.index_select(1, self.pair_i)
+                + h_sj_full.index_select(1, self.pair_j)
+                + h_edge
+            )  # [P, M_pairs, d_m]
             h_pair_act = F.silu(h_pair)
 
             # Direct slot-pair dot similarity via compact [P, K, K] Gram matrix
             slot_gram = torch.bmm(slots_r_f, slots_r_f.transpose(1, 2))  # [P, K, K]
-            pair_cos = slot_gram[:, self.pair_i, self.pair_j]            # [P, M_pairs]
+            pair_cos = slot_gram.flatten(1, 2).index_select(1, self.pair_flat_idx)  # [P, M_pairs]
             raw_pair_logits = (
                 F.linear(h_pair_act, w_ps_w_f, w_ps_b_f).squeeze(-1)
                 + pair_cos_gain_c * pair_cos
@@ -588,26 +598,28 @@ class ContractiveGraphCarrier(nn.Module):
                 w_pair = None
                 oh_uv = uv_oh_f.index_select(0, win_p)  # [P, K] in 1 table gather!
 
-            # Gather winning pair (i*, j*) and target slots u* = min(i*, j*), v* = max(i*, j*)
-            win_i = self.pair_i[win_p]  # [P]
-            win_j = self.pair_j[win_p]  # [P]
-            u_star = torch.minimum(win_i, win_j)
-            v_star = torch.maximum(win_i, win_j)
+            # Gather winning pair (i*, j*) and ordered target slots u* = min(i*, j*), v* = max(i*, j*) in 1 op!
+            ijuv = self.pair_ijuv.index_select(0, win_p)  # [P, 4]
+            win_ij = ijuv[:, :2]  # [P, 2]
+            win_i = ijuv[:, 0]
+            win_j = ijuv[:, 1]
+            u_star = ijuv[:, 2]
+            v_star = ijuv[:, 3]
 
-            idx_i_d = win_i.view(P, 1, 1).expand(P, 1, D)
-            idx_j_d = win_j.view(P, 1, 1).expand(P, 1, D)
-            s_i_star = slots_pre_f.gather(1, idx_i_d).squeeze(1)  # [P, D]
-            s_j_star = slots_pre_f.gather(1, idx_j_d).squeeze(1)  # [P, D]
-            rho_i_star = rho_tilde.gather(1, win_i.unsqueeze(1)).squeeze(1)  # [P]
-            rho_j_star = rho_tilde.gather(1, win_j.unsqueeze(1)).squeeze(1)  # [P]
+            s_ij_star = slots_pre_f.gather(1, win_ij.unsqueeze(-1).expand(P, 2, D))  # [P, 2, D]
+            s_i_star = s_ij_star[:, 0, :]
+            s_j_star = s_ij_star[:, 1, :]
+            rho_ij_star = rho_tilde.gather(1, win_ij)  # [P, 2]
+            rho_i_star = rho_ij_star[:, 0]
+            rho_j_star = rho_ij_star[:, 1]
 
             h_star_act = h_pair_act.gather(
                 1, win_p.view(P, 1, 1).expand(P, 1, self.d_merge)
             ).squeeze(1)  # [P, d_m]
 
-            beta_logit = F.linear(h_star_act, w_mb_w_f, w_mb_b_f)  # [P, 1]
-            beta_m = 0.55 + 0.30 * torch.sigmoid(beta_logit)       # [P, 1] in [0.55, 0.85]
-            delta_m = 0.12 * torch.tanh(F.linear(h_star_act, w_md_w_f))  # [P, D]
+            mb_md = F.linear(h_star_act, w_mb_md_w_f, w_mb_md_b_f)  # [P, 1 + D] fused GEMM!
+            beta_m = 0.55 + 0.30 * torch.sigmoid(mb_md[:, :1])      # [P, 1] in [0.55, 0.85]
+            delta_m = 0.12 * torch.tanh(mb_md[:, 1:])               # [P, D]
             s_comb = (
                 self.slot_keep_max * (torch.sqrt(beta_m) * s_i_star + torch.sqrt(1.0 - beta_m) * s_j_star)
                 + delta_m
@@ -630,39 +642,80 @@ class ContractiveGraphCarrier(nn.Module):
             )
             has_empty_valid = valid_b.float() * has_empty_slot
 
-            # Kernel 5 fast path (CUDA + Triton inference): collapses 25+ Stage 1/2A/2B/Pin/Freeze ops into 2 kernels
-            fused_state = fused_carrier_state_update(
-                slots_pre=slots_pre,
-                edges_pre=edges_pre,
-                occ_pre=occ_pre,
-                pinned_pre=pinned_pre,
-                rho_tilde=rho_tilde,
-                u_in_f=u_in_f,
-                s_merged=s_merged,
-                lam=lam,
-                e_out_cand=e_out_cand,
-                e_in_cand=e_in_cand,
-                k_star=k_star,
-                k_cold=k_cold,
-                u_star=u_star,
-                v_star=v_star,
-                g_assim=g_assim,
-                sigma_full=sigma_full,
-                rho_or=rho_or,
-                eta_e=eta_e,
-                valid_b=valid_b,
-                pin_trig=pin_trig,
-                pin_enabled=self.pin_enabled,
-                occ_min=self.occ_min,
-                occ_max=self.occ_max,
-                write_occ=self.write_occ,
-                edge_decay=self.edge_decay,
-                eps=self.eps,
-                inplace=bool(allow_inplace and (not self.return_prior)),
-            )
+            w_u_pre: Optional[torch.Tensor] = None
+            w_v_pre: Optional[torch.Tensor] = None
+            if need_grad or torch.compiler.is_compiling():
+                if w_assim is None:
+                    w_assim = F.one_hot(k_star, num_classes=K).float()
+                if w_pair is None:
+                    w_pair = F.one_hot(win_p, num_classes=self.num_pairs).float()
+                w_u_pre = torch.matmul(w_pair, u_oh_f)
+                w_v_pre = torch.matmul(w_pair, v_oh_f)
+                fused_state = fused_carrier_state_update_autograd(
+                    slots_pre=slots_pre,
+                    edges_pre=edges_pre,
+                    occ_pre=occ_pre,
+                    pinned_pre=pinned_pre,
+                    rho_tilde=rho_tilde,
+                    u_in_f=u_in_f,
+                    s_merged=s_merged,
+                    lam=lam,
+                    e_out_cand=e_out_cand,
+                    e_in_cand=e_in_cand,
+                    w_assim=w_assim,
+                    w_u=w_u_pre,
+                    w_v=w_v_pre,
+                    k_star=k_star,
+                    k_cold=k_cold,
+                    u_star=u_star,
+                    v_star=v_star,
+                    g_assim=g_assim,
+                    sigma_full=sigma_full,
+                    rho_or=rho_or,
+                    eta_e=eta_e,
+                    valid_b=valid_b,
+                    pin_trig=pin_trig,
+                    pin_enabled=self.pin_enabled,
+                    occ_min=self.occ_min,
+                    occ_max=self.occ_max,
+                    write_occ=self.write_occ,
+                    edge_decay=self.edge_decay,
+                    eps=self.eps,
+                )
+            else:
+                # Kernel 5 fast path (CUDA + Triton inference): collapses 25+ Stage 1/2A/2B/Pin/Freeze ops into 2 kernels
+                fused_state = fused_carrier_state_update(
+                    slots_pre=slots_pre,
+                    edges_pre=edges_pre,
+                    occ_pre=occ_pre,
+                    pinned_pre=pinned_pre,
+                    rho_tilde=rho_tilde,
+                    u_in_f=u_in_f,
+                    s_merged=s_merged,
+                    lam=lam,
+                    e_out_cand=e_out_cand,
+                    e_in_cand=e_in_cand,
+                    k_star=k_star,
+                    k_cold=k_cold,
+                    u_star=u_star,
+                    v_star=v_star,
+                    g_assim=g_assim,
+                    sigma_full=sigma_full,
+                    rho_or=rho_or,
+                    eta_e=eta_e,
+                    valid_b=valid_b,
+                    pin_trig=pin_trig,
+                    pin_enabled=self.pin_enabled,
+                    occ_min=self.occ_min,
+                    occ_max=self.occ_max,
+                    write_occ=self.write_occ,
+                    edge_decay=self.edge_decay,
+                    eps=self.eps,
+                    inplace=bool(allow_inplace and (not self.return_prior)),
+                )
 
             if fused_state is None:
-                # Pure PyTorch fallback (training / autograd / CPU / MPS / torch.compile)
+                # Pure PyTorch fallback (CPU / MPS / Triton disabled)
                 edges_dec_f = edges_pre.float() * self.edge_decay
                 if w_assim is None:
                     w_assim = F.one_hot(k_star, num_classes=K).float()
@@ -695,9 +748,9 @@ class ContractiveGraphCarrier(nn.Module):
                 edges_empty = edges_empty * off_diag_f
 
                 # Differentiable STE scatter onto (u*, v*)
-                w_u = torch.matmul(w_pair, u_oh_f)  # [P, K] (exact one-hot at u* in forward)
-                w_v = torch.matmul(w_pair, v_oh_f)  # [P, K] (exact one-hot at v* in forward)
-                w_keep = 1.0 - w_u - w_v            # [P, K]
+                w_u = torch.matmul(w_pair, u_oh_f) if w_u_pre is None else w_u_pre  # [P, K]
+                w_v = torch.matmul(w_pair, v_oh_f) if w_v_pre is None else w_v_pre  # [P, K]
+                w_keep = 1.0 - w_u - w_v                                            # [P, K]
 
                 slots_merge = (
                     w_keep.unsqueeze(-1) * slots_pre_f

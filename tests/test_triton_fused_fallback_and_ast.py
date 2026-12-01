@@ -43,7 +43,11 @@ from dcpa.ops.triton_fused import (
 from dcpa.ops.triton_train_ops import (
     flash_copy_ring_attn_autograd,
     flash_window_graph_attn_autograd,
+    fused_carrier_state_update_autograd,
+    fused_concept_rope_2d_autograd,
     fused_cosine_linear_ce,
+    fused_gather_holographic_rope_autograd,
+    fused_holographic_rope_autograd,
     fused_masked_swiglu_autograd,
     fused_moe_unpermute_residual_autograd,
     fused_rmsnorm_autograd,
@@ -309,8 +313,8 @@ def test_triton_kernels_static_ast_audit() -> None:
     fused_map = _audit_triton_module(TRITON_FILE, min_kernels=18, min_launches=15)
     _audit_triton_module(
         TRITON_TRAIN_FILE,
-        min_kernels=11,
-        min_launches=12,
+        min_kernels=17,
+        min_launches=22,
         extra_kernel_param_map=fused_map,
     )
     # Iron Law #1 check: zero bare `torch.cuda.*` code references in `train/train_flat.py`
@@ -733,6 +737,54 @@ def test_training_ops_cpu_mps_fallbacks_and_cosine_ce_parity(device: torch.devic
         torch.tensor(4.0, device=device),
         0.85,
         16,
+    ) is None
+    assert fused_concept_rope_2d_autograd(
+        torch.randn((2, 8, 4, 16), device=device),
+        torch.zeros((2, 8), device=device, dtype=torch.int32),
+        torch.zeros((2, 8), device=device, dtype=torch.int32),
+    ) is None
+    assert fused_holographic_rope_autograd(
+        torch.randn((2, 8, 32), device=device),
+        torch.ones((2, 8), device=device, dtype=torch.int32),
+    ) is None
+    assert fused_gather_holographic_rope_autograd(
+        torch.randn((2, 8, 32), device=device),
+        torch.zeros((2, 16), device=device, dtype=torch.int32),
+        torch.ones((2, 16), device=device, dtype=torch.int32),
+        torch.ones((17, 16), device=device),
+        torch.zeros((17, 16), device=device),
+        max_pos=16,
+    ) is None
+    assert fused_carrier_state_update_autograd(
+        torch.randn((2, 8, 64), device=device),
+        torch.randn((2, 8, 8, 16), device=device),
+        torch.full((2, 8), 0.2, device=device),
+        torch.zeros((2,), device=device, dtype=torch.bool),
+        torch.full((2, 8), 0.2, device=device),
+        torch.randn((2, 64), device=device),
+        torch.randn((2, 64), device=device),
+        torch.full((2, 8), 0.5, device=device),
+        torch.randn((2, 8, 16), device=device),
+        torch.randn((2, 8, 16), device=device),
+        torch.zeros((2, 8), device=device),
+        torch.zeros((2, 8), device=device),
+        torch.zeros((2, 8), device=device),
+        torch.zeros((2,), device=device, dtype=torch.int64),
+        torch.zeros((2,), device=device, dtype=torch.int64),
+        torch.zeros((2,), device=device, dtype=torch.int64),
+        torch.ones((2,), device=device, dtype=torch.int64),
+        torch.full((2, 1), 0.5, device=device),
+        torch.full((2,), 0.5, device=device),
+        torch.full((2,), 0.5, device=device),
+        torch.tensor(0.1, device=device),
+        torch.ones((2,), device=device, dtype=torch.bool),
+        None,
+        pin_enabled=False,
+        occ_min=0.05,
+        occ_max=0.95,
+        write_occ=0.77,
+        edge_decay=0.97,
+        eps=1e-6,
     ) is None
 
 

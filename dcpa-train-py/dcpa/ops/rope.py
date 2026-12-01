@@ -23,6 +23,11 @@ from dcpa.ops.triton_fused import (
     fused_gather_holographic_rope,
     fused_holographic_rope,
 )
+from dcpa.ops.triton_train_ops import (
+    fused_concept_rope_2d_autograd,
+    fused_gather_holographic_rope_autograd,
+    fused_holographic_rope_autograd,
+)
 
 _ROPE_FREQ_CACHE: dict[tuple[int, float, int, str], torch.Tensor] = {}
 _ROPE_TABLE_CACHE: dict[tuple[int, float, int, int, str], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -72,6 +77,18 @@ def apply_concept_rope_2d(
     d_head = x.shape[-1]
     if d_head % 2 != 0:
         raise ValueError(f"apply_concept_rope_2d requires even head dim, got {d_head}")
+
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
+        tr_out = fused_concept_rope_2d_autograd(
+            x,
+            concept_pos,
+            scope_depth,
+            theta_base=theta_base,
+            scope_period=scope_period,
+            inverse=inverse,
+        )
+        if tr_out is not None:
+            return tr_out
 
     fused_out = fused_concept_rope_2d(
         x,
@@ -326,6 +343,20 @@ def apply_holographic_rope(
     if max_pos is not None and not torch.is_floating_point(positions):
         cos_tbl, sin_tbl = _get_rope_tables(dim, period, num_harmonics, int(max_pos), x.device)
 
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
+        tr_out = fused_holographic_rope_autograd(
+            x,
+            positions,
+            period=period,
+            num_harmonics=num_harmonics,
+            inverse=inverse,
+            max_pos=max_pos,
+            cos_tbl=cos_tbl,
+            sin_tbl=sin_tbl,
+        )
+        if tr_out is not None:
+            return tr_out
+
     fused_out = fused_holographic_rope(
         x,
         positions,
@@ -389,6 +420,19 @@ def gather_and_apply_holographic_rope(
     """
     dim = int(seg_vals.shape[-1])
     cos_tbl, sin_tbl = _get_rope_tables(dim, period, num_harmonics, int(max_pos), seg_vals.device)
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
+        tr_out = fused_gather_holographic_rope_autograd(
+            seg_vals,
+            byte_to_seg,
+            positions,
+            cos_tbl,
+            sin_tbl,
+            max_pos=int(max_pos),
+            inverse=inverse,
+        )
+        if tr_out is not None:
+            return tr_out
+
     fused_out = fused_gather_holographic_rope(
         seg_vals,
         byte_to_seg,

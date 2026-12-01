@@ -351,6 +351,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
         optimizer.zero_grad(set_to_none=True)
         accum_counts: Optional[list[torch.Tensor]] = None
+        accum_rate: Optional[torch.Tensor] = None
         last_out = None
 
         for micro in range(grad_accum):
@@ -373,6 +374,11 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 for i, c in enumerate(out.expert_counts):
                     accum_counts[i] = accum_counts[i] + c.detach()
 
+            br = out.metrics_tensors.get("boundary_rate")
+            if br is not None:
+                br_val = br.detach().float() / float(grad_accum)
+                accum_rate = br_val.clone() if accum_rate is None else (accum_rate + br_val)
+
         if dist_ctx.world_size > 1:
             all_reduce_gradients_coalesced(
                 list(model.parameters()),
@@ -382,6 +388,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             if accum_counts is not None:
                 for c in accum_counts:
                     sync_tensor_avg_(c, dist_ctx)
+            if accum_rate is not None:
+                sync_tensor_avg_(accum_rate, dist_ctx)
 
         if use_fp16:
             scaler.unscale_(optimizer)
@@ -399,7 +407,11 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         assert last_out is not None
         raw_model = getattr(model, "_orig_mod", model)
         if opt_stepped:
-            raw_model.post_optimizer_step(last_out, expert_counts_override=accum_counts)
+            raw_model.post_optimizer_step(
+                last_out,
+                expert_counts_override=accum_counts,
+                boundary_rate_override=accum_rate,
+            )
 
         steps_since_log += 1
         last_completed_step = step + 1

@@ -89,6 +89,7 @@ class LocalByteEncoder(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed = shared_embed
+        self.embed_scale = math.sqrt(float(cfg.d_byte))
         self.layers = nn.ModuleList(
             [
                 LocalTransformerBlock(
@@ -115,7 +116,7 @@ class LocalByteEncoder(nn.Module):
         doc_id: torch.Tensor,    # [P, T] int32
         valid: torch.Tensor,     # [P, T] bool
     ) -> torch.Tensor:
-        h = self.embed(x_bytes.to(torch.long))
+        h = self.embed(x_bytes.to(torch.long)) * self.embed_scale
         for layer in self.layers:
             h = layer(h, doc_id, valid)
         return torch.where(valid.unsqueeze(-1), self.norm(h), torch.zeros_like(h))
@@ -127,7 +128,7 @@ class LocalByteEncoder(nn.Module):
         doc_reset: torch.Tensor,  # [B] bool
         states: list[SlidingWindowState],
     ) -> tuple[torch.Tensor, list[SlidingWindowState]]:
-        h = self.embed(byte_t.to(torch.long))
+        h = self.embed(byte_t.to(torch.long)) * self.embed_scale
         next_states: list[SlidingWindowState] = []
         for layer, st in zip(self.layers, states):
             h, nst = layer.step_streaming(h, doc_reset, st)
@@ -149,11 +150,11 @@ class DynamicBytePatcher(nn.Module):
         self.max_patch_len = int(cfg.max_patch_len)
         self.target_rate = float(cfg.target_patch_rate)
 
-        # Causal boundary predictor: cosine dissimilarity between h_t and h_{t-1} + linear gate
+        # Pure H-Net causal cosine boundary predictor (zero scalar bias resonator!)
         self.w_q_b = nn.Linear(d_b, d_b, bias=False)
         self.w_k_b = nn.Linear(d_b, d_b, bias=False)
-        self.w_logit = nn.Linear(d_b, 1, bias=True)
-        self.alpha_cos = nn.Parameter(torch.tensor(2.0, dtype=torch.float32))
+        # Non-grad overdamped proportional threshold buffer (DeepSeek b_bal style; zero Adam momentum!)
+        self.register_buffer("b_rate", torch.tensor(-0.3, dtype=torch.float32))
 
         # Patch upscaling: combine patch-end state + patch-mean state -> D
         self.w_end = nn.Linear(d_b, D, bias=False)
@@ -163,25 +164,31 @@ class DynamicBytePatcher(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -> None:
-        # Initialize boundary bias so baseline p_t starts near target_patch_rate
-        r = max(min(self.target_rate, 0.9), 0.02)
-        nn.init.normal_(self.w_logit.weight, std=0.02)
-        nn.init.constant_(self.w_logit.bias, math.log(r / (1.0 - r)) - 1.0)
+        # Align W_q and W_k at init so adjacent bytes start positively correlated (zero step-1 overflow)
+        nn.init.orthogonal_(self.w_q_b.weight)
+        self.w_k_b.weight.data.copy_(self.w_q_b.weight.data)
         nn.init.xavier_uniform_(self.w_end.weight)
         nn.init.xavier_uniform_(self.w_mean.weight)
 
+    @torch.no_grad()
+    def update_rate_bias(self, empirical_rate: torch.Tensor, lr: float = 0.40) -> None:
+        """Zero-momentum overdamped proportional controller for `b_rate` (prevents bang-bang oscillation)."""
+        r_emp = empirical_rate.detach().to(device=self.b_rate.device, dtype=torch.float32).reshape(())
+        err = (float(self.target_rate) - r_emp).clamp(-0.15, 0.15)
+        self.b_rate.add_(float(lr) * err).clamp_(-6.0, 6.0)
+
     def _boundary_prob_from_pair(
         self,
-        h_cur: torch.Tensor,   # [..., d_b]
-        h_prev: torch.Tensor,  # [..., d_b]
+        h_cur: torch.Tensor,     # [..., d_b]
+        h_prev: torch.Tensor,    # [..., d_b]
         has_prev: torch.Tensor,  # [...] bool
     ) -> torch.Tensor:
         with fp32_island(h_cur.device):
             q = F.normalize(F.linear(h_cur.float(), self.w_q_b.weight.float()), dim=-1, eps=1e-6)
             k = F.normalize(F.linear(h_prev.float(), self.w_k_b.weight.float()), dim=-1, eps=1e-6)
-            cos_dissim = torch.where(has_prev, 1.0 - (q * k).sum(dim=-1), torch.zeros_like(q[..., 0]))
-            lin = F.linear(h_cur.float(), self.w_logit.weight.float(), self.w_logit.bias.float()).squeeze(-1)
-            return torch.sigmoid(lin + self.alpha_cos.float() * cos_dissim)
+            neg_cos = -(q * k).sum(dim=-1)
+            prob = torch.sigmoid(4.0 * neg_cos + self.b_rate.float())
+            return torch.where(has_prev, prob, torch.zeros_like(prob))
 
     def forward(
         self,
@@ -247,17 +254,18 @@ class DynamicBytePatcher(nn.Module):
         patch_raw = self.norm_patch(self.w_end(h_end) + self.w_mean(h_mean)) * ste_scale
         patch_h = torch.where(seg_map.seg_valid.unsqueeze(-1), patch_raw, torch.zeros_like(patch_raw))
 
-        # H-Net exact ratio load-balancing loss (zero gradient at F == target_rate!)
+        # Gentle H-Net ratio loss (strictly >= 0, zero gradient at F == target_rate,
+        # 100% sign-aligned with the zero-momentum overdamped `b_rate` controller!)
         with fp32_island(dev):
             valid_f = (byte_valid & (~seg_map.byte_overflow)).float()
             denom = valid_f.sum().clamp_min(1.0)
             f_hard = (boundaries.float() * valid_f).sum() / denom
             g_soft = (p_t * valid_f).sum() / denom
             r = self.target_rate
-            # Exact H-Net ratio loss (strictly >= 0, equals 1.0 at F=G=r, exact dL/dG = (F - r) / (r*(1-r)))
-            loss_ratio = ((1.0 - f_hard.detach()) * (1.0 - g_soft)) / max(1.0 - r, 1e-4) + (
-                f_hard.detach() * g_soft
-            ) / max(r, 1e-4)
+            loss_ratio = 0.25 * (
+                ((1.0 - f_hard.detach()) * (1.0 - g_soft)) / max(1.0 - r, 1e-4)
+                + (f_hard.detach() * g_soft) / max(r, 1e-4)
+            )
 
         return PatcherOutput(
             patch_h=patch_h,
@@ -337,6 +345,7 @@ class LocalByteDecoder(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed = shared_embed
+        self.embed_scale = math.sqrt(float(cfg.d_byte))
         self.w_down = nn.Linear(cfg.d_model, cfg.d_byte, bias=False)
         self.intra_pos_embed = nn.Embedding(cfg.max_patch_len + 2, cfg.d_byte)
         self.layers = nn.ModuleList(
@@ -383,7 +392,7 @@ class LocalByteDecoder(nn.Module):
         prev_bytes = torch.cat([bos, x_bytes[:, :-1].to(torch.long)], dim=1) if T > 1 else bos[:, :T]
         prev_bytes = torch.where(eff_doc_start | (~byte_valid), torch.zeros_like(prev_bytes), prev_bytes)
 
-        u_prev = self.embed(prev_bytes)                                  # [P, T, d_byte]
+        u_prev = self.embed(prev_bytes) * self.embed_scale               # [P, T, d_byte]
         cond_seg = self.w_down(z_hat)                                    # [P, S, d_byte]
         cond_bt = gather_seg_to_byte(cond_seg, seg_map.byte_to_seg)      # [P, T, d_byte]
         pos_bt = self.intra_pos_embed(seg_map.intra_seg_pos.to(torch.long))
@@ -416,7 +425,7 @@ class LocalByteDecoder(nn.Module):
         doc_reset: torch.Tensor,    # [B] bool
         states: list[SlidingWindowState],
     ) -> tuple[torch.Tensor, list[SlidingWindowState]]:
-        u_prev = self.embed(prev_byte.to(torch.long))
+        u_prev = self.embed(prev_byte.to(torch.long)) * self.embed_scale
         cond = self.w_down(z_hat_cur)
         pos_e = self.intra_pos_embed(intra_pos.to(torch.long).clamp(0, self.cfg.max_patch_len))
         h = u_prev + cond + pos_e

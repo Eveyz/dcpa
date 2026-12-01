@@ -100,10 +100,18 @@ class DCPAModelV5(nn.Module):
         self,
         out: DCPAV5ForwardOutput,
         expert_counts_override: Optional[list[torch.Tensor]] = None,
+        boundary_rate_override: Optional[torch.Tensor] = None,
     ) -> None:
         counts = out.expert_counts if expert_counts_override is None else expert_counts_override
         for layer, c in zip(self.layers, counts):
             layer.moe.update_balance_bias(c)  # type: ignore[union-attr]
+        b_rate = (
+            out.metrics_tensors.get("boundary_rate")
+            if boundary_rate_override is None
+            else boundary_rate_override
+        )
+        if b_rate is not None:
+            self.patcher.update_rate_bias(b_rate)
 
     # ------------------------------------------------------------------
     # Parameter Accounting & Optimizer Groups
@@ -146,17 +154,23 @@ class DCPAModelV5(nn.Module):
     def parameter_groups(self) -> list[dict[str, Any]]:
         decay: list[nn.Parameter] = []
         no_decay: list[nn.Parameter] = []
+        patch_router: list[nn.Parameter] = []
         no_decay_ids = {id(self.embed.weight), id(self.byte_decoder.intra_pos_embed.weight)}
+        router_ids = {id(self.patcher.w_q_b.weight), id(self.patcher.w_k_b.weight)}
         for p in self.parameters():
             if not p.requires_grad:
                 continue
-            if p.ndim < 2 or id(p) in no_decay_ids:
+            if id(p) in router_ids:
+                patch_router.append(p)
+            elif p.ndim < 2 or id(p) in no_decay_ids:
                 no_decay.append(p)
             else:
                 decay.append(p)
+        router_lr = float(self.cfg.lr) * 0.3
         groups = [
             {"name": "decay", "params": decay, "lr": self.cfg.lr, "base_lr": self.cfg.lr, "weight_decay": self.cfg.weight_decay},
             {"name": "no_decay", "params": no_decay, "lr": self.cfg.lr, "base_lr": self.cfg.lr, "weight_decay": 0.0},
+            {"name": "patch_router", "params": patch_router, "lr": router_lr, "base_lr": router_lr, "weight_decay": self.cfg.weight_decay},
         ]
         return [g for g in groups if g["params"]]
 

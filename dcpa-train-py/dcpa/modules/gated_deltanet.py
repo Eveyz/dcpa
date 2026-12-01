@@ -141,21 +141,25 @@ class GatedDeltaNetLayer(nn.Module):
             out = out + torch.where(same_doc.unsqueeze(-1), shifted, torch.zeros_like(shifted)) * w[:, lag].view(1, 1, D)
         return out
 
-    def _chunk_wy_step(
+    def _chunk_parallel_wy_forward(
         self,
-        q_c: torch.Tensor,         # [P, H, C, d_k] fp32
-        k_c: torch.Tensor,         # [P, H, C, d_k] fp32
-        v_c: torch.Tensor,         # [P, H, C, d_v] fp32
-        beta_c: torch.Tensor,      # [P, H, C] fp32
-        log_gamma_c: torch.Tensor, # [P, H, C] fp32 <= 0
-        reset_c: torch.Tensor,     # [P, C] bool
-        valid_c: torch.Tensor,     # [P, C] bool
-        doc_id_c: torch.Tensor,    # [P, C] int32
-        m_base: torch.Tensor,      # [P, H, d_k, d_v] fp32
-        base_doc_id: torch.Tensor, # [P] int32
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        P, H, C, _ = k_c.shape
-        dev = k_c.device
+        q_ch: torch.Tensor,    # [P, N_c, H, C, d_k] fp32
+        k_ch: torch.Tensor,    # [P, N_c, H, C, d_k] fp32
+        v_ch: torch.Tensor,    # [P, N_c, H, C, d_v] fp32
+        b_ch: torch.Tensor,    # [P, N_c, H, C] fp32
+        g_ch: torch.Tensor,    # [P, N_c, H, C] fp32 <= 0
+        rst_ch: torch.Tensor,  # [P, N_c, C] bool
+        val_ch: torch.Tensor,  # [P, N_c, C] bool
+        doc_ch: torch.Tensor,  # [P, N_c, C] int32
+    ) -> torch.Tensor:
+        """Exact inclusive-causal WY chunk-parallel DeltaNet with 1-shot batched `solve_triangular`.
+
+        Hoists `T = I + beta * decay * (K K^T)` and `solve_triangular(T, [beta*decay_base*K, beta*V])`
+        OUT of the `N_c`-chunk recurrence so all `P * N_c * H` chunks solve in ONE parallel BLAS call,
+        leaving only tiny inter-chunk state GEMMs inside the `N_c` loop.
+        """
+        P, N_c, H, C, _ = k_ch.shape
+        dev = k_ch.device
 
         if C == self.chunk_size:
             eye_c = self._eye_c
@@ -166,57 +170,92 @@ class GatedDeltaNetLayer(nn.Module):
             strict_lower = torch.tril(torch.ones((C, C), device=dev, dtype=torch.bool), diagonal=-1)
             lower = torch.tril(torch.ones((C, C), device=dev, dtype=torch.bool), diagonal=0)
 
-        doc_grp = reset_c.to(torch.int32).cumsum(dim=1)  # [P, C]
-        base_alive = (doc_grp == 0) & (doc_id_c == base_doc_id.unsqueeze(1)) & valid_c  # [P, C]
-        g_cum = log_gamma_c.cumsum(dim=-1)  # [P, H, C]
+        # 1. Precompute active incoming document ID entering each chunk [P, N_c]
+        pos_c = torch.arange(C, device=dev, dtype=torch.int64).unsqueeze(0)
+        doc_cur = torch.full((P,), EMPTY_DOC_SENTINEL, device=dev, dtype=torch.int32)
+        base_docs: list[torch.Tensor] = []
+        for c_idx in range(N_c):
+            base_docs.append(doc_cur)
+            vc = val_ch[:, c_idx]
+            dc = doc_ch[:, c_idx]
+            any_v = vc.any(dim=1)
+            last_idx = torch.where(vc, pos_c, torch.zeros_like(pos_c)).max(dim=1).values
+            last_doc = dc.gather(1, last_idx.unsqueeze(1)).squeeze(1)
+            doc_cur = torch.where(any_v, last_doc, doc_cur)
+        base_doc_all = torch.stack(base_docs, dim=1)  # [P, N_c]
 
-        same_doc = doc_grp.unsqueeze(2) == doc_grp.unsqueeze(1)  # [P, C, C]
-        write_mask = same_doc & strict_lower.unsqueeze(0)        # i > j in same doc
-        read_mask = same_doc & lower.unsqueeze(0)                # i >= j in same doc (inclusive causal!)
+        # 2. All-chunk parallel masks, decays, and 1-shot WY triangular solve
+        doc_grp = rst_ch.to(torch.int32).cumsum(dim=-1)                                          # [P, N_c, C]
+        base_alive = (doc_grp == 0) & (doc_ch == base_doc_all.unsqueeze(-1)) & val_ch            # [P, N_c, C]
+        g_cum = g_ch.cumsum(dim=-1)                                                              # [P, N_c, H, C]
 
-        log_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)     # [P, H, C, C]
+        same_doc = doc_grp.unsqueeze(-1) == doc_grp.unsqueeze(-2)                                # [P, N_c, C, C]
+        write_mask = (same_doc & strict_lower.view(1, 1, C, C)).unsqueeze(2)                     # [P, N_c, 1, C, C]
+        read_mask = (same_doc & lower.view(1, 1, C, C)).unsqueeze(2)                             # [P, N_c, 1, C, C]
+        log_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)                                     # [P, N_c, H, C, C]
 
-        # 1. Exact unit-lower-triangular WY solve: T @ U = RHS
-        safe_log_w = torch.where(write_mask.unsqueeze(1), log_diff.clamp(-40.0, 0.0), torch.zeros_like(log_diff))
-        decay_w = torch.exp(safe_log_w) * write_mask.unsqueeze(1).to(torch.float32)
-        kk = torch.matmul(k_c, k_c.transpose(-1, -2))  # [P, H, C, C]
-        t_mat = eye_c.view(1, 1, C, C) + beta_c.unsqueeze(-1) * decay_w * kk
+        safe_log_w = torch.where(write_mask, log_diff.clamp(-40.0, 0.0), torch.zeros_like(log_diff))
+        decay_w = torch.exp(safe_log_w) * write_mask.to(torch.float32)
+        kk = torch.matmul(k_ch, k_ch.transpose(-1, -2))                                          # [P, N_c, H, C, C]
+        t_mat = eye_c.view(1, 1, 1, C, C) + b_ch.unsqueeze(-1) * decay_w * kk
 
-        safe_g_base = torch.where(base_alive.unsqueeze(1), g_cum.clamp(-40.0, 0.0), torch.zeros_like(g_cum))
-        decay_base = torch.exp(safe_g_base) * base_alive.unsqueeze(1).to(torch.float32)  # [P, H, C]
-        base_pred = torch.matmul(k_c, m_base) * decay_base.unsqueeze(-1)                 # [P, H, C, d_v]
-        rhs = beta_c.unsqueeze(-1) * (v_c - base_pred)                                   # [P, H, C, d_v]
-        u_c = torch.linalg.solve_triangular(t_mat, rhs, upper=False, unitriangular=True) # [P, H, C, d_v]
+        base_alive_h = base_alive.unsqueeze(2)                                                   # [P, N_c, 1, C]
+        safe_g_base = torch.where(base_alive_h, g_cum.clamp(-40.0, 0.0), torch.zeros_like(g_cum))
+        decay_base = torch.exp(safe_g_base) * base_alive_h.to(torch.float32)                     # [P, N_c, H, C]
 
-        # 2. Exact inclusive-causal readout: o_i = M_i^T @ q_i
-        o_inter = torch.matmul(q_c, m_base) * decay_base.unsqueeze(-1)  # [P, H, C, d_v]
-        safe_log_r = torch.where(read_mask.unsqueeze(1), log_diff.clamp(-40.0, 0.0), torch.zeros_like(log_diff))
-        decay_r = torch.exp(safe_log_r) * read_mask.unsqueeze(1).to(torch.float32)
-        qk_eff = torch.matmul(q_c, k_c.transpose(-1, -2)) * decay_r     # [P, H, C, C]
-        o_intra = torch.matmul(qk_eff, u_c)                             # [P, H, C, d_v]
-        o_c = o_inter + o_intra
+        # Exact WY factorization: T @ u_c = beta*v - (beta*decay_base*k) @ M_base
+        #   => u_c = T^{-1}(beta*v) - T^{-1}(beta*decay_base*k) @ M_base = u_v - w @ M_base
+        # Flatten to canonical contiguous 3D [P*N_c*H, C, *] for optimal cuBLAS strsmBatched
+        # and to avoid PyTorch MPS 4D/5D solve_triangular corruption.
+        rhs_k = (b_ch * decay_base).unsqueeze(-1) * k_ch                                         # [P, N_c, H, C, d_k]
+        rhs_v = b_ch.unsqueeze(-1) * v_ch                                                        # [P, N_c, H, C, d_v]
+        rhs_cat = torch.cat([rhs_k, rhs_v], dim=-1)                                              # [P, N_c, H, C, d_k+d_v]
+        B_tri = P * N_c * H
+        wu_cat = torch.linalg.solve_triangular(
+            t_mat.reshape(B_tri, C, C).contiguous(),
+            rhs_cat.reshape(B_tri, C, self.d_k + self.d_v).contiguous(),
+            upper=False,
+            unitriangular=True,
+        ).view(P, N_c, H, C, self.d_k + self.d_v)
+        w_ch, u_v_ch = wu_cat.split([self.d_k, self.d_v], dim=-1)
 
-        # 3. Fold chunk into next state M_next for the chunk's final active document
-        any_valid = valid_c.any(dim=1)
-        final_grp = doc_grp[:, -1]
-        last_valid_idx = (valid_c.to(torch.int64).sum(dim=1) - 1).clamp(0, C - 1)
-        last_valid_doc = doc_id_c.gather(1, last_valid_idx.unsqueeze(1)).squeeze(1)
-        next_doc = torch.where(any_valid, last_valid_doc, base_doc_id)
+        # 3. Precompute all-chunk readout matrices and end-of-chunk decay weights in parallel
+        safe_log_r = torch.where(read_mask, log_diff.clamp(-40.0, 0.0), torch.zeros_like(log_diff))
+        decay_r = torch.exp(safe_log_r) * read_mask.to(torch.float32)
+        qk_eff = torch.matmul(q_ch, k_ch.transpose(-1, -2)) * decay_r                            # [P, N_c, H, C, C]
+        q_base = q_ch * decay_base.unsqueeze(-1)                                                 # [P, N_c, H, C, d_k]
 
-        base_survives = any_valid & (final_grp == 0) & (doc_id_c[:, 0] == base_doc_id)
-        g_end = g_cum[:, :, -1]
-        safe_g_end = torch.where(base_survives.unsqueeze(1), g_end.clamp(-40.0, 0.0), torch.zeros_like(g_end))
-        decay_base_end = torch.exp(safe_g_end) * base_survives.unsqueeze(1).to(torch.float32)
+        any_valid = val_ch.any(dim=-1)                                                           # [P, N_c]
+        final_grp = doc_grp[..., -1]                                                             # [P, N_c]
+        base_survives = (any_valid & (final_grp == 0) & (doc_ch[..., 0] == base_doc_all)).unsqueeze(2)
+        g_end = g_cum[..., -1]                                                                   # [P, N_c, H]
+        safe_g_end = torch.where(base_survives, g_end.clamp(-40.0, 0.0), torch.zeros_like(g_end))
+        decay_base_end = torch.exp(safe_g_end) * base_survives.to(torch.float32)                 # [P, N_c, H]
 
-        keep_j = (doc_grp == final_grp.unsqueeze(1)) & valid_c
+        keep_j = ((doc_grp == final_grp.unsqueeze(-1)) & val_ch).unsqueeze(2)                    # [P, N_c, 1, C]
         log_end_j = g_end.unsqueeze(-1) - g_cum
-        safe_log_end_j = torch.where(keep_j.unsqueeze(1), log_end_j.clamp(-40.0, 0.0), torch.zeros_like(log_end_j))
-        decay_end_j = torch.exp(safe_log_end_j) * keep_j.unsqueeze(1).to(torch.float32)
+        safe_log_end_j = torch.where(keep_j, log_end_j.clamp(-40.0, 0.0), torch.zeros_like(log_end_j))
+        decay_end_j = torch.exp(safe_log_end_j) * keep_j.to(torch.float32)
+        k_dec_t = (k_ch * decay_end_j.unsqueeze(-1)).transpose(-1, -2)                           # [P, N_c, H, d_k, C]
 
-        k_dec = k_c * decay_end_j.unsqueeze(-1)
-        m_folded = m_base * decay_base_end.view(P, H, 1, 1) + torch.matmul(k_dec.transpose(-1, -2), u_c)
-        m_next = torch.where(any_valid.view(P, 1, 1, 1), m_folded, m_base)
-        return o_c, m_next, next_doc
+        # 4. Tiny N_c-step inter-chunk state fold (pure GEMMs only; zero exp/solve/masks!)
+        m_cur = torch.zeros((P, H, self.d_k, self.d_v), device=dev, dtype=torch.float32)
+        u_chunks: list[torch.Tensor] = []
+        o_inter_chunks: list[torch.Tensor] = []
+        for c_idx in range(N_c):
+            u_c = u_v_ch[:, c_idx] - torch.matmul(w_ch[:, c_idx], m_cur)                         # [P, H, C, d_v]
+            u_chunks.append(u_c)
+            o_inter_chunks.append(torch.matmul(q_base[:, c_idx], m_cur))                         # [P, H, C, d_v]
+            if c_idx + 1 < N_c:
+                m_folded = (
+                    m_cur * decay_base_end[:, c_idx].unsqueeze(-1).unsqueeze(-1)
+                    + torch.matmul(k_dec_t[:, c_idx], u_c)
+                )
+                m_cur = torch.where(any_valid[:, c_idx].view(P, 1, 1, 1), m_folded, m_cur)
+
+        u_all = torch.stack(u_chunks, dim=1)                                                     # [P, N_c, H, C, d_v]
+        o_inter = torch.stack(o_inter_chunks, dim=1)                                             # [P, N_c, H, C, d_v]
+        return o_inter + torch.matmul(qk_eff, u_all)
 
     def forward(
         self,
@@ -262,30 +301,8 @@ class GatedDeltaNetLayer(nn.Module):
             val_ch = seg_valid.view(P, N_c, C)
             doc_ch = seg_doc_id.view(P, N_c, C)
 
-            m_cur = torch.zeros((P, self.H, self.d_k, self.d_v), device=device, dtype=torch.float32)
-            doc_cur = torch.full((P,), EMPTY_DOC_SENTINEL, device=device, dtype=torch.int32)
-            o_chunks: list[torch.Tensor] = []
-
-            for c_idx in range(N_c):
-                o_c, m_cur, doc_cur = self._chunk_wy_step(
-                    q_ch[:, c_idx],
-                    k_ch[:, c_idx],
-                    v_ch[:, c_idx],
-                    b_ch[:, c_idx],
-                    g_ch[:, c_idx],
-                    rst_ch[:, c_idx],
-                    val_ch[:, c_idx],
-                    doc_ch[:, c_idx],
-                    m_cur,
-                    doc_cur,
-                )
-                o_chunks.append(o_c)
-
-            o_seq = (
-                torch.stack(o_chunks, dim=1)
-                .permute(0, 1, 3, 2, 4)
-                .reshape(P, S, self.H * self.d_v)
-            )
+            o_all = self._chunk_parallel_wy_forward(q_ch, k_ch, v_ch, b_ch, g_ch, rst_ch, val_ch, doc_ch)
+            o_seq = o_all.permute(0, 1, 3, 2, 4).reshape(P, S, self.H * self.d_v)
 
         delta = self.w_o(self.norm_o(o_seq.to(orig_dtype)) * g_out)
         delta = torch.where(seg_valid.unsqueeze(-1), delta, torch.zeros_like(delta))

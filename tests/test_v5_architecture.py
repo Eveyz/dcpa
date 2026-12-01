@@ -227,7 +227,7 @@ def test_gradients_finite_and_checkpoint_parity():
     grads_ref = {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
 
     # Verify boundary predictor, DeltaNet, SWA, MoE, and tied embed ALL got finite non-NaN gradients
-    for key_sub in ("embed.weight", "patcher.w_logit.weight", "patcher.w_end.weight", "layers.0.w_q.weight", "layers.3.attn.w_qkv.weight"):
+    for key_sub in ("embed.weight", "patcher.w_q_b.weight", "patcher.w_k_b.weight", "patcher.w_end.weight", "layers.0.w_q.weight", "layers.3.attn.w_qkv.weight"):
         assert key_sub in grads_ref, f"Missing gradient for {key_sub}"
         assert torch.isfinite(grads_ref[key_sub]).all(), f"Non-finite gradient in {key_sub}"
 

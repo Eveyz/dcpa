@@ -204,16 +204,20 @@ class DecoupledMoE(nn.Module):
             else:
                 counts = oh.sum(dim=0)
 
-        # 3. Routed SwiGLU Experts: SM80+ BF16 grouped_mm fast path or vectorized static BMM
-        w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)  # [E, D, 2*H]
-        w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)    # [E, H, D]
-
+        # 3. Routed SwiGLU Experts:
+        #    (a) SM80+ BF16 native `F.grouped_mm`
+        #    (b) Tiny streaming inference fast path (N <= 32)
+        #    (c) True Top-K sparse per-expert GEMMs (T4 FP16/FP32, MPS, CPU -> eliminates E-x wasted FLOPs!)
+        #    (d) Static dense BMM fallback only when `torch.compile` traces non-SM80 graphs
         if x_n.dtype == torch.bfloat16 and E >= 4 and E > top_k and _supports_grouped_mm(dev):
-            flat_e = top_idx.reshape(-1)
-            perm = torch.argsort(flat_e, stable=True)
+            w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)  # [E, D, 2*H]
+            w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)    # [E, H, D]
+            M = N * top_k
+            flat_e = top_idx.reshape(M)
+            perm = torch.argsort(flat_e)
             e_sorted = flat_e[perm]
-            tok_sorted = torch.div(perm, top_k, rounding_mode="floor")
-            x_sorted = x_n[tok_sorted].contiguous()
+            tok_sorted = perm if top_k == 1 else torch.div(perm, top_k, rounding_mode="floor")
+            x_sorted = x_n.index_select(0, tok_sorted).contiguous()
             cnt = torch.zeros((E,), device=dev, dtype=torch.int32).scatter_add(
                 0, e_sorted, torch.ones_like(e_sorted, dtype=torch.int32)
             )
@@ -221,11 +225,14 @@ class DecoupledMoE(nn.Module):
             gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
             gr, ur = gu_out.chunk(2, dim=-1)
             y_sorted = _GROUPED_MM_OP(F.silu(gr) * ur, w_d_t, offs=offs)
-            inv_perm = torch.argsort(perm)
-            y_pairs = y_sorted[inv_perm].view(N, top_k, D)
+            inv_perm = torch.empty_like(perm)
+            inv_perm.scatter_(0, perm, torch.arange(M, device=dev, dtype=perm.dtype))
+            y_pairs = y_sorted.index_select(0, inv_perm).view(N, top_k, D)
             y_routed = (y_pairs.float() * g_base.unsqueeze(-1)).sum(dim=1).to(x_flat.dtype)
         elif not self.training and not torch.is_grad_enabled() and N <= 32:
             # Tiny streaming fast path (avoids expanding across all E experts for B=1!)
+            w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)
+            w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)
             y_routed_f = torch.zeros((N, D), device=dev, dtype=torch.float32)
             for k_i in range(top_k):
                 e_ids = top_idx[:, k_i]
@@ -233,7 +240,35 @@ class DecoupledMoE(nn.Module):
                 yk = torch.bmm((F.silu(gk) * uk).unsqueeze(1), w_d_t[e_ids]).squeeze(1)
                 y_routed_f = y_routed_f + g_base[:, k_i : k_i + 1] * yk.float()
             y_routed = y_routed_f.to(x_flat.dtype)
+        elif E > top_k and not torch.compiler.is_compiling():
+            # Sparse Top-K bucketed cuBLAS/MPS GEMMs: each token computes ONLY its `top_k` experts!
+            M = N * top_k
+            flat_e = top_idx.reshape(M)
+            perm = torch.argsort(flat_e)
+            e_sorted = flat_e[perm]
+            tok_sorted = perm if top_k == 1 else torch.div(perm, top_k, rounding_mode="floor")
+            x_sorted = x_n.index_select(0, tok_sorted)
+            counts_list = torch.bincount(e_sorted, minlength=E).tolist()
+
+            w_gu_c = self.w_gu.to(dtype=x_n.dtype)
+            w_d_c = self.w_d.to(dtype=x_n.dtype)
+            out_chunks: list[torch.Tensor] = []
+            offset = 0
+            for e_idx, c_e in enumerate(counts_list):
+                if c_e <= 0:
+                    continue
+                x_e = x_sorted[offset : offset + c_e]
+                offset += c_e
+                gr, ur = F.linear(x_e, w_gu_c[e_idx]).chunk(2, dim=-1)
+                out_chunks.append(F.linear(F.silu(gr) * ur, w_d_c[e_idx]))
+            y_sorted = torch.cat(out_chunks, dim=0) if out_chunks else x_sorted.new_empty((0, D))
+            inv_perm = torch.empty_like(perm)
+            inv_perm.scatter_(0, perm, torch.arange(M, device=dev, dtype=perm.dtype))
+            y_pairs = y_sorted.index_select(0, inv_perm).view(N, top_k, D)
+            y_routed = (y_pairs.float() * g_base.unsqueeze(-1)).sum(dim=1).to(x_flat.dtype)
         else:
+            w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)
+            w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)
             gate_full = torch.zeros((N, E), device=dev, dtype=torch.float32).scatter_add(1, top_idx, g_base)
             x_e = x_n.unsqueeze(0).expand(E, -1, -1)
             g_all, u_all = torch.bmm(x_e, w_gu_t).chunk(2, dim=-1)

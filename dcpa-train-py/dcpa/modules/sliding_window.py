@@ -127,8 +127,15 @@ class CausalSlidingWindowAttn(nn.Module):
             # Safe self-diagonal fallback on padded/invalid rows so SDPA never hits all-False -> NaN
             diag_fb = self._diag_chunk.unsqueeze(0) & (~val_q.unsqueeze(-1) | (doc_q.unsqueeze(-1) < 0))
             attn_mask = (valid_mask | diag_fb).unsqueeze(1)  # [B_blk, 1, W, 2W]
+            if device.type == "cuda" and q_blk.dtype in (torch.float16, torch.bfloat16):
+                # Float additive bias unlocks CUTLASS Memory-Efficient SDPA on Turing T4 (sm_75)!
+                sdpa_mask: torch.Tensor = torch.zeros(
+                    attn_mask.shape, device=device, dtype=q_blk.dtype
+                ).masked_fill(~attn_mask, float("-inf"))
+            else:
+                sdpa_mask = attn_mask
 
-            ctx_blk = F.scaled_dot_product_attention(q_blk, k_2w, v_2w, attn_mask=attn_mask)
+            ctx_blk = F.scaled_dot_product_attention(q_blk, k_2w, v_2w, attn_mask=sdpa_mask)
             ctx = ctx_blk.permute(0, 2, 1, 3).reshape(P, L, D)
         else:
             # General fallback for short or non-divisible eval/test lengths
@@ -138,12 +145,18 @@ class CausalSlidingWindowAttn(nn.Module):
             same_doc = (doc_id.unsqueeze(-1) == doc_id.unsqueeze(-2)) & (doc_id.unsqueeze(-1) >= 0) & valid.bool().unsqueeze(-1)
             diag_fb = (diff == 0).unsqueeze(0) & (~valid.bool().unsqueeze(-1) | (doc_id.unsqueeze(-1) < 0))
             attn_mask = ((same_doc & in_win.unsqueeze(0)) | diag_fb).unsqueeze(1)  # [P, 1, L, L]
+            if device.type == "cuda" and q_rot.dtype in (torch.float16, torch.bfloat16):
+                sdpa_mask = torch.zeros(
+                    attn_mask.shape, device=device, dtype=q_rot.dtype
+                ).masked_fill(~attn_mask, float("-inf"))
+            else:
+                sdpa_mask = attn_mask
 
             ctx = F.scaled_dot_product_attention(
                 q_rot.permute(0, 2, 1, 3),
                 k_rot.permute(0, 2, 1, 3),
                 v.permute(0, 2, 1, 3),
-                attn_mask=attn_mask,
+                attn_mask=sdpa_mask,
             ).permute(0, 2, 1, 3).reshape(P, L, D)
 
         delta = self.w_o(ctx.to(orig_dtype))

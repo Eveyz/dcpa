@@ -1,0 +1,292 @@
+# DCPA v5 Unified Predictive-Surprise ("Surprise Is All You Need") — 200M Scale-Up
+# Exact footprint: 222.1M total params | ~78.3M active/patch | O(1) 3.02 MB BF16 stream state
+# 1 Causal Signal (s_t = -log p_fast(x_t | x_{<t})) drives:
+#   1. Dynamic Byte Patching (patcher_mode: "surprise")
+#   2. Surprise-Modulated O(1) DeltaNet Memory Consolidation (use_surprise_memory: true)
+#   3. Surprise-Routed Adaptive MoE Compute Top-1 -> Top-2 (use_surprise_adaptive_moe: true)
+#
+# Quick commands:
+#   1) Zero-download HF dataset ping:
+#      python scripts/ping_hf_datasets.py --config configs/v5/dcpa_v5_200m_surprise.yaml
+#   2) Forge ~20.1 GB bilingual 6-domain corpus (~5.0B BPE-equiv tokens):
+#      python data/prepare_vast_corpus.py --profile v5_200m_20g --nvme-root /workspace/nvme_cache
+#   3) Launch training (1x RTX 5090 / A100 / H100; on 4x GPU pass --grad-accum 1):
+#      python train/train_v5.py --config configs/v5/dcpa_v5_200m_surprise.yaml \
+#          --data-dir /workspace/nvme_cache/data --out-dir artifacts/v5_200m_surprise
+schema_version: 5
+architecture: dcpa_v5_surprise
+experiment_name: dcpa_v5_200m_surprise
+preset: v5_200m_surprise
+
+model:
+  vocab_size: 256
+  grid_lanes: 32
+  grid_bytes: 4096               # 32 * 4096 = 128 KB micro-step; x grad_accum 2 = 256 KB/step
+  grid_segs: 768                 # 768 % 128 == 0, 768 % 64 == 0, 768/4096 = 0.1875 >= 1/6
+  max_patch_len: 16
+  target_patch_rate: 0.1666667   # ~6.0 bytes / patch
+  d_byte: 256
+  n_byte_heads: 4
+  byte_window: 32
+  n_enc_layers: 2
+  n_dec_layers: 2
+  byte_ffn_hidden: 768
+  d_model: 768
+  n_layers: 12
+  n_heads: 12
+  swa_layer_indices: [3, 7, 11]  # 3:1 hybrid: 9 Gated DeltaNet + 3 Causal SWA
+  swa_window: 128
+  delta_heads: 12
+  delta_dk: 64
+  delta_dv: 64
+  delta_chunk_size: 64
+  delta_conv_kernel: 4
+  num_experts: 8
+  top_k_experts: 1
+  shared_hidden: 512
+  routed_hidden: 768
+  # Unified Predictive-Surprise switches
+  patcher_mode: surprise         # "fixed" | "cosine" | "surprise" | "surprise_hybrid"
+  lambda_fast_ce: 0.10
+  use_surprise_memory: true
+  use_surprise_adaptive_moe: true
+  top_k_surprise: 2
+  surprise_moe_threshold: 1.0    # ~20-25% highest-surprise patches upgrade Top-1 -> Top-2
+  lambda_ratio: 0.05
+  lr: 4.0e-4
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+
+data:
+  idx_format: "<QIBBBB"
+  corpus_profile: v5_200m_20g    # python data/prepare_vast_corpus.py --profile v5_200m_20g
+  target_total_gb: 20.1          # ~17.6 GB 6-domain pretrain + ~2.5 GB cap/SFT (~5.0B BPE-equiv tokens)
+  domain_weights:
+    0: 0.45  # en (FineWeb-Edu + Cosmopedia-v2 + FinePhrase [+ optional Nemotron-CC-v2.1])
+    1: 0.20  # zh (FineWeb2-HQ + OpenCSG V2/V2.1 + ZH-Cosmopedia [+ optional CCI3-HQ/Infinity])
+    2: 0.12  # formal (FineMath-4plus + OpenWebMath + FOLIO + ProofWriter [+ optional Nemotron-Math])
+    3: 0.15  # python (Swallow-Code-v2 + OpenCodeReasoning 1&2 + Python-Edu [+ optional Nemotron-Code])
+    4: 0.03  # sql_struct (sql-create-context + CTE/JSON schemas)
+    5: 0.05  # javascript (the-stack-smol-xl data/javascript [+ optional Nemotron-Code])
+  hf_sources:
+    # --- Pretrain 6-Domain Core (100% live-verified ungated — zero license click needed) ---
+    - repo: HuggingFaceFW/fineweb-edu
+      config: sample-100BT
+      split: train
+      domain: en
+      gated: false
+      role: pretrain_primary
+    - repo: HuggingFaceTB/smollm-corpus
+      config: cosmopedia-v2
+      split: train
+      domain: en
+      gated: false
+      role: pretrain_primary
+    - repo: HuggingFaceFW/finephrase
+      config: all
+      split: train
+      domain: en
+      gated: false
+      role: pretrain_s1
+    - repo: epfml/FineWeb2-HQ
+      config: cmn_Hani
+      split: train
+      domain: zh
+      gated: false
+      role: pretrain_primary
+    - repo: opencsg/chinese-fineweb-edu-v2
+      config: null
+      split: train
+      domain: zh
+      gated: false
+      role: pretrain_primary
+    - repo: opencsg/Fineweb-Edu-Chinese-V2.1
+      config: null
+      split: train
+      subpath: "4_5"
+      domain: zh
+      gated: false
+      role: pretrain_primary
+    - repo: opencsg/chinese-cosmopedia
+      config: null
+      split: train
+      domain: zh
+      gated: false
+      role: pretrain_primary
+    - repo: HuggingFaceTB/finemath
+      config: finemath-4plus
+      split: train
+      domain: formal
+      gated: false
+      role: pretrain_primary
+    - repo: open-web-math/open-web-math
+      config: null
+      split: train
+      domain: formal
+      gated: false
+      role: pretrain_primary
+    - repo: tasksource/folio
+      config: null
+      split: train
+      domain: formal
+      gated: false
+      role: pretrain_logic
+    - repo: tasksource/proofwriter
+      config: null
+      split: train
+      domain: formal
+      gated: false
+      role: pretrain_logic
+    - repo: tokyotech-llm/swallow-code-v2
+      config: stage4-llm-rewrite
+      split: train
+      domain: python
+      gated: false
+      role: pretrain_primary
+    - repo: nvidia/OpenCodeReasoning
+      config: split_0
+      split: split_0
+      domain: python
+      gated: false
+      role: pretrain_primary
+    - repo: nvidia/OpenCodeReasoning-2
+      config: train
+      split: python
+      domain: python
+      gated: false
+      role: pretrain_primary
+    - repo: HuggingFaceTB/smollm-corpus
+      config: python-edu
+      split: train
+      domain: python
+      gated: false
+      role: pretrain_s1
+    - repo: b-mc2/sql-create-context
+      config: null
+      split: train
+      domain: sql_struct
+      gated: false
+      role: pretrain_primary
+    - repo: bigcode/the-stack-smol-xl
+      config: null
+      split: train
+      subpath: data/javascript
+      domain: javascript
+      gated: false
+      role: pretrain_primary
+    # --- Capability & Stage-5 SFT Shards (ungated) ---
+    - repo: PleIAs/SYNTH
+      config: null
+      split: train
+      domain: cap_reasoning
+      gated: false
+      role: capability
+    - repo: facebook/natural_reasoning
+      config: null
+      split: train
+      domain: cap_reasoning
+      gated: false
+      role: capability
+    - repo: allenai/ai2_arc
+      config: ARC-Challenge
+      split: train
+      domain: cap_reasoning
+      gated: false
+      role: capability
+    - repo: m-a-p/COIG-CQIA
+      config: null
+      split: train
+      domain: cap_reasoning
+      gated: false
+      role: capability
+    - repo: HuggingFaceTB/smoltalk
+      config: all
+      split: train
+      domain: cap_instruct
+      gated: false
+      role: capability
+    - repo: OpenAssistant/oasst2
+      config: null
+      split: train
+      domain: cap_instruct
+      gated: false
+      role: capability
+    - repo: bigcode/commitpackft
+      config: null
+      split: train
+      subpath: data/python
+      domain: cap_code
+      gated: false
+      role: capability
+    - repo: teknium/OpenHermes-2.5
+      config: null
+      split: train
+      domain: sft
+      gated: false
+      role: sft
+    # --- Optional Tier-0 Gated Upgrades (auto-enabled once approved on HF + HF_TOKEN set) ---
+    - repo: nvidia/Nemotron-CC-v2.1
+      config: High-Quality
+      split: train
+      domain: en
+      gated: manual
+      optional: true
+      role: pretrain_gated_upgrade
+    - repo: nvidia/Nemotron-CC-Math-v1
+      config: 4plus
+      split: train
+      domain: formal
+      gated: auto
+      optional: true
+      role: pretrain_gated_upgrade
+    - repo: nvidia/Nemotron-CC-Code-v1
+      config: data
+      split: train
+      domain: python
+      gated: manual
+      optional: true
+      role: pretrain_gated_upgrade
+    - repo: BAAI/CCI3-HQ
+      config: null
+      split: train
+      domain: zh
+      gated: auto
+      optional: true
+      role: pretrain_gated_upgrade
+    - repo: BAAI/Infinity-Instruct
+      config: 7M_core
+      split: train
+      domain: zh
+      gated: auto
+      optional: true
+      role: pretrain_gated_upgrade
+    - repo: Salesforce/xlam-function-calling-60k
+      config: null
+      split: train
+      domain: cap_toolcall
+      gated: auto
+      optional: true
+      role: capability_gated_upgrade
+
+hardware:
+  amp: bf16
+  bf16: true
+  allow_tf32: true
+  compile_model: true
+  grad_checkpoint: false
+  grad_accum_steps: 2            # 256 KB/step on 1 GPU (~20.5 GB over 80,000 steps)
+
+wandb:
+  enabled: true
+  project: dcpa-v5-surprise
+  mode: online
+  log_every_steps: 10
+
+training:
+  total_steps: 80000             # 80,000 * 256 KB = ~20.5 GB (~5.1B BPE-equiv tokens)
+  warmup_steps: 2000
+  wsd_decay_fraction: 0.18
+  min_lr_ratio: 0.05
+  eval_every_steps: 1000
+  save_every_steps: 2000
+  cap_mix_prob: 0.25

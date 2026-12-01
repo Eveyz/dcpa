@@ -297,11 +297,11 @@ def _stream_hf_writing(max_items: int) -> Iterator[tuple[str, int, str]]:
         except Exception:
             continue
 
-    # 2. HuggingFaceTB/cosmopedia-v2
+    # 2. HuggingFaceTB/smollm-corpus (cosmopedia-v2)
     en_budget = max(1, int(max_items * 0.35))
     got_en = 0
     try:
-        ds_cosmo = load_dataset("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2", split="train", streaming=True)
+        ds_cosmo = load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True)
         for row in ds_cosmo:
             if got_en >= en_budget:
                 break

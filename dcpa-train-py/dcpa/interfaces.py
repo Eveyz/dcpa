@@ -296,6 +296,68 @@ class DCPAV5Config:
         )
 
     @classmethod
+    def v5_200m_surprise(cls) -> DCPAV5Config:
+        """DCPA v5 200M Unified Surprise (~222.1M total, ~78.3M active, 12L, O(1) ~3.02 MB BF16 state)."""
+        base = cls.v5_200m().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base.update(
+            top_k_experts=1,
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.0,
+        )
+        return cls(**base)
+
+    @classmethod
+    def v5_500m(cls) -> DCPAV5Config:
+        """DCPA v5 500M scale-up preset (~504.1M total, 16L: 12 DeltaNet + 4 SWA, D=1024, E=8 Top-2)."""
+        return cls(
+            grid_lanes=32,
+            grid_bytes=4096,
+            grid_segs=768,
+            d_byte=384,
+            n_byte_heads=6,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=1024,
+            d_model=1024,
+            n_layers=16,
+            n_heads=16,
+            swa_layer_indices=(3, 7, 11, 15),
+            swa_window=128,
+            delta_heads=16,
+            delta_dk=64,
+            delta_dv=64,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            num_experts=8,
+            top_k_experts=2,
+            shared_hidden=768,
+            routed_hidden=960,
+            lr=3e-4,
+        )
+
+    @classmethod
+    def v5_500m_surprise(cls) -> DCPAV5Config:
+        """DCPA v5 500M Flagship Unified Surprise (~504.1M total, ~184.6M active, 16L, O(1) ~5.34 MB BF16 state)."""
+        base = cls.v5_500m().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base.update(
+            top_k_experts=1,
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.0,
+        )
+        return cls(**base)
+
+    @classmethod
     def v5_micro_surprise(cls) -> DCPAV5Config:
         """Tiny fast Surprise-enabled preset for unit tests and parity verification."""
         base = cls.v5_micro().to_dict()

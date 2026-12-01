@@ -72,6 +72,7 @@ SID_OPENCODEREASONING = 51
 SID_OPENCODEREASONING_2 = 52
 SID_FINEWEB_EDU_100BT_V3 = 53
 SID_STACK_SMOL_XL_JS_V3 = 54
+SID_OPENWEBMATH_V3 = 55
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,16 @@ V3_FLAT_SOURCE_DESCRIPTORS: dict[str, SourceDescriptor] = {
         config_name="sample-100BT",
         split="train",
     ),
+    "HuggingFaceTB/smollm-corpus": SourceDescriptor(
+        repo_id="HuggingFaceTB/smollm-corpus",
+        source_id=SID_COSMOPEDIA_S2,
+        lang_id=0,
+        stage_tier=2,
+        text_fields=("text", "content"),
+        description="Ungated synthetic textbooks, tutorials & STEM chapters (SmolLM Corpus cosmopedia-v2).",
+        config_name="cosmopedia-v2",
+        split="train",
+    ),
     "epfml/FineWeb2-HQ": SourceDescriptor(
         repo_id="epfml/FineWeb2-HQ",
         source_id=SID_FINEWEB2_HQ,
@@ -131,16 +142,16 @@ V3_FLAT_SOURCE_DESCRIPTORS: dict[str, SourceDescriptor] = {
         config_name=None,
         split="train",
     ),
-    "opencsg/Fineweb-Edu-Chinese-V2.2": SourceDescriptor(
-        repo_id="opencsg/Fineweb-Edu-Chinese-V2.2",
+    "opencsg/Fineweb-Edu-Chinese-V2.1": SourceDescriptor(
+        repo_id="opencsg/Fineweb-Edu-Chinese-V2.1",
         source_id=SID_ZH_FINEWEB_EDU_V22,
         lang_id=1,
         stage_tier=2,
         text_fields=("text", "content"),
-        description="Updated Chinese educational score 4-5 prose (OpenCSG Fineweb-Edu-Chinese V2.2 parquet).",
+        description="High-score Chinese educational score 4-5 prose (OpenCSG Fineweb-Edu-Chinese V2.1 4_5 parquet).",
         config_name=None,
         split="train",
-        parquet_glob="hf://datasets/opencsg/Fineweb-Edu-Chinese-V2.2/4_5/*.parquet",
+        parquet_glob="hf://datasets/opencsg/Fineweb-Edu-Chinese-V2.1/4_5/*.parquet",
     ),
     "opencsg/chinese-cosmopedia": SourceDescriptor(
         repo_id="opencsg/chinese-cosmopedia",
@@ -180,6 +191,26 @@ V3_FLAT_SOURCE_DESCRIPTORS: dict[str, SourceDescriptor] = {
         text_fields=("text", "content"),
         description="Formal math derivations, symbolic equations & proofs (Nemotron-CC-Math v1 4plus; gated=auto).",
         config_name="4plus",
+        split="train",
+    ),
+    "HuggingFaceTB/finemath": SourceDescriptor(
+        repo_id="HuggingFaceTB/finemath",
+        source_id=SID_FINEMATH_S2,
+        lang_id=2,
+        stage_tier=2,
+        text_fields=("text", "content"),
+        description="Ungated top-scoring mathematical reasoning & derivations (FineMath finemath-4plus).",
+        config_name="finemath-4plus",
+        split="train",
+    ),
+    "open-web-math/open-web-math": SourceDescriptor(
+        repo_id="open-web-math/open-web-math",
+        source_id=SID_OPENWEBMATH_V3,
+        lang_id=2,
+        stage_tier=2,
+        text_fields=("text", "content"),
+        description="Ungated LaTeX/mathematical web documents & proofs (OpenWebMath).",
+        config_name=None,
         split="train",
     ),
     "tokyotech-llm/swallow-code-v2": SourceDescriptor(
@@ -1286,12 +1317,12 @@ def stream_en_us_pd_books_s1() -> Iterator[tuple[bytes, int]]:
 
 
 def stream_en_cosmopedia_s2() -> Iterator[tuple[bytes, int]]:
-    """Stage 2/3 (`600..3600 B`): `HuggingFaceTB/cosmopedia-v2` rhetoric, philosophy, history & STEM."""
+    """Stage 2/3 (`600..3600 B`): `HuggingFaceTB/smollm-corpus` (`cosmopedia-v2`) rhetoric, philosophy, history & STEM."""
     try:
         from datasets import load_dataset
         from data.hf_auth import hf_token_kwargs
 
-        ds = load_dataset("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2", split="train", streaming=True, **hf_token_kwargs())
+        ds = load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True, **hf_token_kwargs())
         for row in ds:
             raw = row.get("text") or ""
             for chunk in _chunk_bounded_paragraphs(str(raw), min_b=560, max_b=3600):

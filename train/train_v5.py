@@ -68,6 +68,9 @@ def load_v5_config_from_yaml(path: str | Path, preset_override: Optional[str] = 
         "v5_48m": DCPAV5Config.v5_48m,
         "v5_48m_surprise": DCPAV5Config.v5_48m_surprise,
         "v5_200m": DCPAV5Config.v5_200m,
+        "v5_200m_surprise": DCPAV5Config.v5_200m_surprise,
+        "v5_500m": DCPAV5Config.v5_500m,
+        "v5_500m_surprise": DCPAV5Config.v5_500m_surprise,
     }
     if preset_name not in presets:
         raise ValueError(f"Unknown DCPA v5 preset: {preset_name!r}")

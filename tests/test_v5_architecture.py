@@ -498,3 +498,45 @@ def test_train_v5_two_rank_gloo_ddp_surprise(tmp_path):
     assert (out_dir / "ckpt_final.pt").is_file()
     assert "mode=surprise +surp_mem +surp_moe(1->2@tau=0.5)" in res.stdout
     assert "fast=" in res.stdout and "top2=" in res.stdout
+
+
+def test_v5_scaling_presets_yamls_and_50g_profile():
+    """Verify all configs/v5/*.yaml, 200M/500M param counts (meta device), and v5_500m_50g dry-run."""
+    from data.prepare_vast_corpus import prepare_vast_corpus
+    from train.train_v5 import load_v5_config_from_yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    yaml_files = sorted((repo_root / "configs" / "v5").glob("*.yaml"))
+    assert len(yaml_files) >= 4
+    names = {p.name for p in yaml_files}
+    assert {"dcpa_v5_200m_surprise.yaml", "dcpa_v5_500m_surprise.yaml"}.issubset(names)
+
+    for yf in yaml_files:
+        cfg, raw = load_v5_config_from_yaml(yf)
+        assert cfg.grid_bytes % cfg.byte_window == 0
+        assert cfg.grid_segs % cfg.swa_window == 0
+        assert cfg.grid_segs % cfg.delta_chunk_size == 0
+        if yf.name in ("dcpa_v5_200m_surprise.yaml", "dcpa_v5_500m_surprise.yaml"):
+            assert cfg.patcher_mode == "surprise"
+            assert cfg.use_surprise_memory and cfg.use_surprise_adaptive_moe
+            hf_sources = (raw.get("data") or {}).get("hf_sources") or []
+            assert len(hf_sources) >= 25
+            assert any(s["repo"] == "HuggingFaceFW/fineweb-edu" for s in hf_sources)
+            assert any(s["repo"] == "opencsg/Fineweb-Edu-Chinese-V2.1" for s in hf_sources)
+            assert any(s["repo"] == "HuggingFaceTB/finemath" and s["config"] == "finemath-4plus" for s in hf_sources)
+
+    with torch.device("meta"):
+        p200 = DCPAModelV5(DCPAV5Config.v5_200m_surprise()).count_parameters()
+        p500 = DCPAModelV5(DCPAV5Config.v5_500m_surprise()).count_parameters()
+    assert 215_000_000 <= p200["trainable_total"] <= 230_000_000
+    assert 70_000_000 <= p200["active_avg_per_patch"] <= 85_000_000
+    assert 495_000_000 <= p500["trainable_total"] <= 515_000_000
+    assert 175_000_000 <= p500["active_avg_per_patch"] <= 195_000_000
+
+    for prof in ("v5_200m_20g", "v5_500m_50g"):
+        plan = prepare_vast_corpus(profile=prof, dry_run=True)
+        assert plan["dry_run"] is True and plan["v3_flat"] is True
+        assert "HuggingFaceFW/fineweb-edu" in plan["v3_sources"]
+        assert "opencsg/Fineweb-Edu-Chinese-V2.1" in plan["v3_sources"]
+        assert "HuggingFaceTB/finemath" in plan["v3_sources"]
+        assert "opencsg/Fineweb-Edu-Chinese-V2.2" not in plan["v3_sources"]

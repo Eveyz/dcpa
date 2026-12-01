@@ -278,6 +278,48 @@ PROFILES: dict[str, DataProfileSpec] = {
         cap_code_mb=4800.0,
         v3_flat=True,
     ),
+    "v5_200m_20g": DataProfileSpec(
+        name="v5_200m_20g",
+        description=(
+            "DCPA v5 200M Surprise ~20.1 GB bilingual 6-domain corpus (~17.6 GB pretrain + ~2.5 GB cap/SFT; "
+            "~5.0B BPE-equiv tokens; 100% live-verified ungated HF sources + optional gated Nemotron/BAAI auto-upgrade)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=40.0,
+        stem_upgrade=True,
+        corpus_workers=6,
+        cap_reasoning_mb=650.0,
+        cap_instruct_mb=260.0,
+        cap_writing_mb=480.0,
+        cap_toolcall_mb=240.0,
+        sft_train_mb=240.0,
+        sft_val_mb=8.0,
+        min_free_gb=44.0,
+        cognitive_v2=True,
+        cap_code_mb=650.0,
+        v3_flat=True,
+    ),
+    "v5_500m_50g": DataProfileSpec(
+        name="v5_500m_50g",
+        description=(
+            "DCPA v5 500M Flagship Surprise ~50.5 GB bilingual 6-domain corpus (~44.0 GB pretrain + ~6.5 GB cap/SFT; "
+            "~12.6B BPE-equiv tokens; 100% live-verified ungated HF sources + optional gated Nemotron/BAAI auto-upgrade)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=100.0,
+        stem_upgrade=True,
+        corpus_workers=6,
+        cap_reasoning_mb=1800.0,
+        cap_instruct_mb=700.0,
+        cap_writing_mb=1200.0,
+        cap_toolcall_mb=600.0,
+        sft_train_mb=600.0,
+        sft_val_mb=16.0,
+        min_free_gb=110.0,
+        cognitive_v2=True,
+        cap_code_mb=1600.0,
+        v3_flat=True,
+    ),
     "v3_flat_en_3g": DataProfileSpec(
         name="v3_flat_en_3g",
         description=(

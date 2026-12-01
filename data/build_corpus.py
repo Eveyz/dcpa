@@ -1354,16 +1354,24 @@ def _populate_v3_flat_domain(
 
     if not offline:
         v3_repos_by_lang: dict[int, tuple[str, ...]] = {
-            0: ("nvidia/Nemotron-CC-v2.1", "HuggingFaceFW/fineweb-edu"),
+            0: (
+                "nvidia/Nemotron-CC-v2.1",
+                "HuggingFaceFW/fineweb-edu",
+                "HuggingFaceTB/smollm-corpus",
+            ),
             1: (
                 "epfml/FineWeb2-HQ",
                 "opencsg/chinese-fineweb-edu-v2",
-                "opencsg/Fineweb-Edu-Chinese-V2.2",
+                "opencsg/Fineweb-Edu-Chinese-V2.1",
                 "opencsg/chinese-cosmopedia",
                 "BAAI/CCI3-HQ",
                 "BAAI/Infinity-Instruct",
             ),
-            2: ("nvidia/Nemotron-CC-Math-v1",),
+            2: (
+                "nvidia/Nemotron-CC-Math-v1",
+                "HuggingFaceTB/finemath",
+                "open-web-math/open-web-math",
+            ),
             3: (
                 "tokyotech-llm/swallow-code-v2",
                 "nvidia/Nemotron-CC-Code-v1",

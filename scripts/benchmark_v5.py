@@ -40,7 +40,18 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Benchmark DCPA v5 Minimalist Parallel")
     ap.add_argument(
         "--preset",
-        choices=("v5_micro", "v5_micro_surprise", "v5_22m", "v5_22m_surprise", "v5_48m", "v5_48m_surprise", "v5_200m"),
+        choices=(
+            "v5_micro",
+            "v5_micro_surprise",
+            "v5_22m",
+            "v5_22m_surprise",
+            "v5_48m",
+            "v5_48m_surprise",
+            "v5_200m",
+            "v5_200m_surprise",
+            "v5_500m",
+            "v5_500m_surprise",
+        ),
         default="v5_48m_surprise",
     )
     ap.add_argument("--lanes", type=int, default=None)
@@ -60,6 +71,9 @@ def main() -> None:
         "v5_48m": DCPAV5Config.v5_48m,
         "v5_48m_surprise": DCPAV5Config.v5_48m_surprise,
         "v5_200m": DCPAV5Config.v5_200m,
+        "v5_200m_surprise": DCPAV5Config.v5_200m_surprise,
+        "v5_500m": DCPAV5Config.v5_500m,
+        "v5_500m_surprise": DCPAV5Config.v5_500m_surprise,
     }
     cfg = presets[args.preset]()
     overrides = {}

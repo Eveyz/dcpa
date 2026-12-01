@@ -280,7 +280,7 @@ class DualMorphemeWhitenedDG(nn.Module):
             top_scores, top_idx = torch.topk(scores, k=self.cfg.s_active, dim=-1, sorted=True)
             has_energy = (f_bound.pow(2).sum(dim=-1, keepdim=True) > 1e-12).to(torch.float32)
             psi_tilde = F.relu(top_scores) * has_energy
-            norm = psi_tilde.norm(dim=-1, keepdim=True) + 1e-8
+            norm = torch.sqrt(psi_tilde.pow(2).sum(dim=-1, keepdim=True) + 1e-12)
             psi_val = psi_tilde / norm
         return top_idx, psi_val
 
@@ -293,7 +293,7 @@ class DualMorphemeWhitenedDG(nn.Module):
             top_scores, top_idx = torch.topk(scores, k=self.cfg.s_active, dim=-1, sorted=True)
             has_energy = (c_f.pow(2).sum(dim=-1, keepdim=True) > 1e-12).to(torch.float32)
             phi_tilde = F.relu(top_scores) * has_energy
-            norm = phi_tilde.norm(dim=-1, keepdim=True) + 1e-8
+            norm = torch.sqrt(phi_tilde.pow(2).sum(dim=-1, keepdim=True) + 1e-12)
             phi_val = phi_tilde / norm
         return top_idx, phi_val
 
@@ -498,8 +498,8 @@ class HippocampusFlat(nn.Module):
         write_threshold: Union[float, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute crystallization `q_cryst [P, K]` and effective write strength `beta [P, K]`."""
-        slot_norm = evict_target.float().norm(dim=-1)               # [P, K]
-        edge_norm_sum = edges.float().norm(dim=-1).sum(dim=-1)      # [P, K]
+        slot_norm = torch.sqrt(evict_target.float().pow(2).sum(dim=-1) + 1e-12)               # [P, K]
+        edge_norm_sum = torch.sqrt(edges.float().pow(2).sum(dim=-1) + 1e-12).sum(dim=-1)      # [P, K]
         q_cryst = torch.sigmoid(
             self.alpha_q * (slot_norm + self.gamma_e * edge_norm_sum - self.theta_q)
         )

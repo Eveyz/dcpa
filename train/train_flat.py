@@ -826,6 +826,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
     win_t0 = time.perf_counter()
     last_completed_step = start_step
     stop_reason = "completed"
+    consecutive_skips = 0
 
     log_tee_obj = RunLogTee(logs_dir, drive_logs_dir=drive_logs_dir) if dist_ctx.is_primary else None
     with (log_tee_obj if log_tee_obj is not None else contextlib.nullcontext()):
@@ -1025,6 +1026,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 step_healthy = not sync_bool_any(not step_healthy, dist_ctx, device)
 
             if step_healthy:
+                consecutive_skips = 0
                 if use_fp16:
                     scaler.step(optimizer)
                     scaler.update()
@@ -1035,6 +1037,17 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                 if dist_ctx.is_distributed and hasattr(model, "cortical") and hasattr(model.cortical, "tau_think"):
                     sync_tensor_avg_(model.cortical.tau_think, dist_ctx)
             else:
+                consecutive_skips += 1
+                bad_param_desc = ""
+                if dist_ctx.is_primary and (consecutive_skips == 1 or consecutive_skips % 25 == 0):
+                    bad_names: list[str] = []
+                    for pname, p in model.named_parameters():
+                        if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
+                            bad_names.append(pname.replace("._orig_mod.", "."))
+                            if len(bad_names) >= 4:
+                                break
+                    if bad_names:
+                        bad_param_desc = f" | bad_grads={bad_names}"
                 optimizer.zero_grad(set_to_none=True)
                 if use_fp16:
                     scaler.update()
@@ -1045,7 +1058,7 @@ def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: floa
                         grad_norm = float(stats_cpu[1].item())
                     scale_desc = f" | scale={scaler.get_scale():.0f}" if use_fp16 else ""
                     print(
-                        f"[Watchdog][SKIP] step={completed_step} unhealthy loss={loss_val:.4f} grad_norm={grad_norm:.2f}{scale_desc} "
+                        f"[Watchdog][SKIP] step={completed_step} unhealthy loss={loss_val:.4f} grad_norm={grad_norm:.2f}{scale_desc}{bad_param_desc} "
                         "(skipping optimizer step & Drive write)",
                         flush=True,
                     )

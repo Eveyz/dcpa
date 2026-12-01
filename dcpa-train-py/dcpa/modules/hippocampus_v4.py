@@ -45,6 +45,12 @@ from dcpa.ops.rmsnorm import RMSNorm
 EMPTY_DOC_SENTINEL: int = -999999
 
 
+def _safe_l2_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Smooth zero-safe L2 normalization (`x * rsqrt(sum(x^2) + eps)`): zero-free bwd, bounded grad at 0."""
+    xf = x.float()
+    return xf * torch.rsqrt(xf.pow(2).sum(dim=-1, keepdim=True) + float(eps))
+
+
 @dataclass(frozen=True)
 class HippocampusV4Cache:
     """Reusable chunk-level fast-weight snapshots for zero-recompute expression readout."""
@@ -574,7 +580,7 @@ class HippocampusV4DualParallel(nn.Module):
         gamma_logits = self.w_gamma(x_n)  # [P, S, H]
 
         with fp32_island(x3.device):
-            k_f = F.normalize(F.silu(k_raw.float()), dim=-1, eps=self.cfg.eps)
+            k_f = _safe_l2_normalize(F.silu(k_raw.float()), eps=self.cfg.eps)
             v_f = v_raw.float()
             surprise = (
                 self.alpha_info.float() * (mean_info.float() - self.theta_info.float())
@@ -589,7 +595,7 @@ class HippocampusV4DualParallel(nn.Module):
             sv_raw = self.w_slot_v(xv)
             sal_raw = self.w_slot_sal(x_n).squeeze(-1)  # [P, S]
             with fp32_island(x3.device):
-                slot_k = F.normalize(F.silu(sk_raw.float()), dim=-1, eps=self.cfg.eps)
+                slot_k = _safe_l2_normalize(F.silu(sk_raw.float()), eps=self.cfg.eps)
                 slot_v = sv_raw.float()
                 ep_surp = self.alpha_ep_info.float() * (mean_info.float() - self.theta_ep_info.float())
                 slot_sal = torch.sigmoid(sal_raw.float() + ep_surp) * seg_valid.to(torch.float32)
@@ -639,9 +645,9 @@ class HippocampusV4DualParallel(nn.Module):
         q_slot_sem_raw = self.w_slot_q_sem(seed_n) if self.enable_slot_bank else None
 
         with fp32_island(device):
-            q_sem_f = F.normalize(F.silu(q_sem_raw.float()), dim=-1, eps=self.cfg.eps)
+            q_sem_f = _safe_l2_normalize(F.silu(q_sem_raw.float()), eps=self.cfg.eps)
             q_slot_sem_f = (
-                F.normalize(F.silu(q_slot_sem_raw.float()), dim=-1, eps=self.cfg.eps)
+                _safe_l2_normalize(F.silu(q_slot_sem_raw.float()), eps=self.cfg.eps)
                 if q_slot_sem_raw is not None
                 else None
             )
@@ -773,10 +779,12 @@ class HippocampusV4DualParallel(nn.Module):
                 if ow_rates
                 else torch.zeros((), device=device, dtype=torch.float32)
             )
-            # Mild key-off-diagonal hinge inside each chunk prevents key collapse
+            # Mild key-off-diagonal hinge strictly over valid segment pairs inside each chunk
             kk_diag_mask = (1.0 - self._eye_c.to(device=device)).view(1, 1, 1, C, C)
+            pair_valid = (val_ch.unsqueeze(-1) & val_ch.unsqueeze(-2)).to(torch.float32).unsqueeze(2)
+            kk_mask = kk_diag_mask * pair_valid
             kk_all = torch.matmul(k_ch, k_ch.transpose(-1, -2))
-            aux_loss = F.relu(kk_all.abs() - 0.35).pow(2).mul(kk_diag_mask).mean()
+            aux_loss = (F.relu(kk_all.abs() - 0.35).pow(2) * kk_mask).sum() / kk_mask.sum().clamp_min(1.0)
 
         # 3. Output projection & gated comprehension augmentation (BF16 Tensor Core!)
         c_delta = self.w_out_delta_c(self.norm_delta_out(o_delta_seq.to(orig_dtype)))
@@ -839,7 +847,7 @@ class HippocampusV4DualParallel(nn.Module):
 
         with fp32_island(z_hat.device):
             q_lex_ch = (
-                F.normalize(F.silu(q_lex_raw.float()), dim=-1, eps=self.cfg.eps)
+                _safe_l2_normalize(F.silu(q_lex_raw.float()), eps=self.cfg.eps)
                 .view(P, N_c, C, self.H, self.d_k)
                 .permute(0, 1, 3, 2, 4)
                 .reshape(P * N_c, self.H, C, self.d_k)
@@ -869,7 +877,7 @@ class HippocampusV4DualParallel(nn.Module):
                 and cache.slot_valid_chunks is not None
                 and cache.slot_doc_id_chunks is not None
             ):
-                q_ep_flat = F.normalize(F.silu(q_slot_lex_raw.float()), dim=-1, eps=self.cfg.eps).view(
+                q_ep_flat = _safe_l2_normalize(F.silu(q_slot_lex_raw.float()), eps=self.cfg.eps).view(
                     P * N_c, C, self.d_slot_k
                 )
                 o_slot_flat = self._slot_bank_read(
@@ -906,7 +914,7 @@ class HippocampusV4DualParallel(nn.Module):
         P = x_seed_step.shape[0]
         orig_dtype = x_seed_step.dtype
         seed_n = self.norm_seed(x_seed_step)
-        q_sem = F.normalize(F.silu(self.w_q_sem(seed_n).float()).view(P, self.H, self.d_k), dim=-1, eps=self.cfg.eps)
+        q_sem = _safe_l2_normalize(F.silu(self.w_q_sem(seed_n).float()).view(P, self.H, self.d_k), eps=self.cfg.eps)
         alive = (~reset) & (doc_id == state.base_doc_id)
         o_delta = torch.einsum("phk,phkv->phv", q_sem, state.delta_m.float()) * alive.to(torch.float32).view(P, 1, 1)
         o_delta_flat = o_delta.reshape(P, self.H * self.d_v)
@@ -914,7 +922,7 @@ class HippocampusV4DualParallel(nn.Module):
             self.norm_delta_out(o_delta_flat.to(orig_dtype))
         )
         if self.enable_slot_bank:
-            q_ep = F.normalize(F.silu(self.w_slot_q_sem(seed_n).float()), dim=-1, eps=self.cfg.eps).unsqueeze(1)
+            q_ep = _safe_l2_normalize(F.silu(self.w_slot_q_sem(seed_n).float()), eps=self.cfg.eps).unsqueeze(1)
             o_slot = self._slot_bank_read(
                 q_ep=q_ep,
                 doc_id_c=doc_id.unsqueeze(1),
@@ -941,14 +949,14 @@ class HippocampusV4DualParallel(nn.Module):
         P = z_hat_step.shape[0]
         orig_dtype = z_hat_step.dtype
         z_n = self.norm_z(z_hat_step)
-        q_lex = F.normalize(F.silu(self.w_q_lex(z_n).float()).view(P, self.H, self.d_k), dim=-1, eps=self.cfg.eps)
+        q_lex = _safe_l2_normalize(F.silu(self.w_q_lex(z_n).float()).view(P, self.H, self.d_k), eps=self.cfg.eps)
         alive = (~reset) & (doc_id == state.base_doc_id)
         o_delta = torch.einsum("phk,phkv->phv", q_lex, state.delta_m.float()) * alive.to(torch.float32).view(P, 1, 1)
         f_hip = torch.tanh(self.gate_l_delta).to(orig_dtype) * self.w_out_delta_l(
             self.norm_delta_out(o_delta.reshape(P, self.H * self.d_v).to(orig_dtype))
         )
         if self.enable_slot_bank:
-            q_ep = F.normalize(F.silu(self.w_slot_q_lex(z_n).float()), dim=-1, eps=self.cfg.eps).unsqueeze(1)
+            q_ep = _safe_l2_normalize(F.silu(self.w_slot_q_lex(z_n).float()), eps=self.cfg.eps).unsqueeze(1)
             o_slot = self._slot_bank_read(
                 q_ep=q_ep,
                 doc_id_c=doc_id.unsqueeze(1),
@@ -996,9 +1004,8 @@ class HippocampusV4DualParallel(nn.Module):
         next_cbuf = torch.where(valid.view(P, 1, 1), new_cbuf, state.conv_buf.float())
 
         xv = torch.cat([x_n, f_stem_step.float()], dim=-1).to(self.w_v.weight.dtype)
-        k_f = F.normalize(
+        k_f = _safe_l2_normalize(
             F.silu(self.w_k(x_conv.to(self.w_k.weight.dtype)).float()).view(P, self.H, self.d_k),
-            dim=-1,
             eps=self.cfg.eps,
         )
         v_f = self.w_v(xv).float().view(P, self.H, self.d_v)
@@ -1021,8 +1028,8 @@ class HippocampusV4DualParallel(nn.Module):
 
         cand: dict[str, torch.Tensor] = {"beta": beta_f.mean(dim=-1)}
         if self.enable_slot_bank:
-            cand["slot_k"] = F.normalize(
-                F.silu(self.w_slot_k(x_conv.to(self.w_slot_k.weight.dtype)).float()), dim=-1, eps=self.cfg.eps
+            cand["slot_k"] = _safe_l2_normalize(
+                F.silu(self.w_slot_k(x_conv.to(self.w_slot_k.weight.dtype)).float()), eps=self.cfg.eps
             )
             cand["slot_v"] = self.w_slot_v(xv).float()
             ep_surp = self.alpha_ep_info.float() * (mean_info_step.float() - self.theta_ep_info.float())

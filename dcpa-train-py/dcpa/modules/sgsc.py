@@ -384,7 +384,7 @@ class SGSC(nn.Module):
 
         # 6. Slow cortical semantic upscaling
         sem_proj = self.w_sem(f_stem)  # [M_total, D]
-        sem_norm = sem_proj.float().norm(dim=-1)  # [M_total] fp32
+        sem_norm = torch.sqrt(sem_proj.float().pow(2).sum(dim=-1) + 1e-12)  # [M_total] fp32 (zero-safe bwd)
         c_slow = self.norm_c(self.w_res(h_end) + sem_proj)  # [M_total, D]
 
         mean_info = ragged_segment_mean(info.reshape(-1), seg_id, seg_lens)  # [M_total] fp32
@@ -741,9 +741,11 @@ class SGSCFlat(nn.Module):
         f_stem = torch.where(valid_3d, f_stem_raw, torch.zeros_like(f_stem_raw))
 
         # 5. Slow cortical concept projection & auxiliary monitors
-        # Dimension-invariant RMS norm (O(1) ~ 0.6..0.9 across D=128..2048, matching Hippocampus theta_n=1.0)
+        # Dimension-invariant RMS norm (O(1) ~ 0.6..0.9 across D=128..2048, matching Hippocampus theta_n=1.0).
+        # +1e-12 inside sqrt is bit-identical on valid non-zero segments while preventing 0/0 NaN gradients
+        # on invalid zero-padded slots (`seg_valid == False`) under torch.compile AOTAutograd!
         sem_proj = self.w_sem(f_stem)  # [P, S, D]
-        sem_rms = sem_proj.float().pow(2).mean(dim=-1).sqrt()
+        sem_rms = torch.sqrt(sem_proj.float().pow(2).mean(dim=-1) + 1e-12)
         sem_norm = torch.where(
             seg_map.seg_valid,
             sem_rms,
@@ -962,7 +964,7 @@ class SGSCFlat(nn.Module):
             agg = (gamma.unsqueeze(-1).to(v_buf.dtype) * v_buf).sum(dim=1)  # [B, d_s]
             f_stem = self.norm_f.forward_add(h_new, agg)
             sem_proj = self.w_sem(f_stem)
-            sem_norm = sem_proj.float().pow(2).mean(dim=-1).sqrt()
+            sem_norm = torch.sqrt(sem_proj.float().pow(2).mean(dim=-1) + 1e-12)
             x0 = self.norm_c.forward_add(self.w_res(h_new), sem_proj)
             mean_info = seg_info_sum_upd / seg_len_new.float().clamp_min(1.0)
 

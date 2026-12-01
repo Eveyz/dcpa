@@ -409,6 +409,61 @@ def test_v4_yaml_config_and_export_roundtrip(tmp_path: Path) -> None:
     assert (tmp_path / "export_v4" / "golden.safetensors").is_file()
 
 
+def test_compiled_sgsc_invalid_segments_zero_nan_grads() -> None:
+    """Regression test: compiled SGSC with invalid zero-padded segments (`seg_valid == False`) and
+    overflow must NEVER produce `0/0` NaN gradients in `w_sem.weight` (or any param) across stages."""
+    torch.manual_seed(123)
+    cfg = DCPAFlatConfig.flat_micro_v4()
+    cfg.grid_lanes = 4
+    cfg.grid_bytes = 256
+    cfg.grid_segs = 64
+    model = DCPAModelFlat(cfg).train()
+    model.sgsc = torch.compile(model.sgsc, backend="aot_eager")  # type: ignore[assignment]
+
+    P, T = 4, 256
+    x = torch.randint(32, 122, (P, T), dtype=torch.uint8)
+    doc_id = torch.zeros((P, T), dtype=torch.int32)
+    doc_id[0, 100:180] = 1
+    doc_id[0, 180:] = -1
+    doc_id[1, :] = 2
+    doc_id[2, :] = 3
+    doc_id[3, :] = 4
+    ds = torch.zeros((P, T), dtype=torch.bool)
+    ds[:, 0] = True
+    ds[0, 100] = True
+    de = torch.zeros((P, T), dtype=torch.bool)
+    de[:, -1] = True
+    de[0, 99] = True
+    de[0, 179] = True
+    de[0, -1] = False
+    lw = torch.ones((P, T), dtype=torch.float32)
+    lw[0, 180:] = 0.0
+    dm = torch.zeros((8, 3), dtype=torch.int32)
+    batch = StaticGridBatch(x, doc_id, ds, de, lw, dm)
+
+    spikes = torch.zeros((P, T), dtype=torch.bool)
+    spikes[0, 7::8] = True
+    spikes[1, 7::8] = True
+    spikes[2, 1::2] = True   # triggers overflow (> 64 segs)
+    spikes[3, 15::16] = True  # leaves 48 invalid slots
+
+    for st in ("sensory", "full"):
+        model.set_stage_mode(st)
+        model.zero_grad(set_to_none=True)
+        out = model(
+            batch,
+            stage=st,
+            hip_enabled=(st == "full"),
+            use_checkpoint=True,
+            forced_spikes=spikes,
+            return_logits=False,
+        )
+        assert torch.isfinite(out.loss_total)
+        out.loss_total.backward()
+        bad = [n for n, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+        assert not bad, f"Non-finite grads under compiled SGSC in stage={st}: {bad}"
+
+
 def test_v4_hot_path_ast_red_lines() -> None:
     """Enforce zero `nonzero`, `repeat_interleave`, `.item()`, `.cpu()`, `.tolist()` in v4 hot paths."""
     forbidden = {"nonzero", "repeat_interleave", "item", "cpu", "tolist"}

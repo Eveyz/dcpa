@@ -786,9 +786,7 @@ class GraphCrossAttnCorticalLayer(nn.Module):
             # Zero-state soft IoR: when x3_prev == 0 (doc start), q_norm == 0 -> penalty == 0!
             q_norm = torch.sqrt(q_ior.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
             q_hat = q_ior / q_norm
-        sim_prev = torch.matmul(
-            q_hat.to(k_hat.dtype).unsqueeze(-2), k_hat.transpose(-2, -1)
-        ).squeeze(-2).float()  # [..., H, K]
+        sim_prev = (q_hat.to(k_hat.dtype).unsqueeze(-2) * k_hat).sum(dim=-1).float()  # [..., H, K]
         with fp32_island(x3_prev.device):
             strength = F.softplus(self.ior_strength.float())
             return -strength * F.relu(sim_prev)
@@ -814,8 +812,10 @@ class GraphCrossAttnCorticalLayer(nn.Module):
         q = self.w_q(x_n).view(*lead, H, Dh)
 
         scale = 1.0 / math.sqrt(float(Dh))
-        # Tensor Core matmul in `orig_dtype` (BF16 on CUDA, FP32 in Gate 6) avoids 320 MiB/layer FP32 copies
-        scores_raw = torch.matmul(q.unsqueeze(-2), graph_kv.k_g.transpose(-2, -1)).squeeze(-2)
+        # Direct dot reduction over Dh (`[..., H, 1, Dh] * [..., H, K, Dh] -> [..., H, K]`) avoids
+        # non-contiguous `transpose(-2, -1)` + `aten.view` crashes in PyTorch 2.5 AOTAutograd/compile
+        # and fuses into a single Inductor reduction kernel (K=8 is memory-bound, faster than 1x64x8 BMM).
+        scores_raw = (q.unsqueeze(-2) * graph_kv.k_g).sum(dim=-1)
         with fp32_island(dev):
             reg_bias = 2.0 * torch.tanh(
                 F.linear(seg_l_reg.float(), self.w_reg_bias.weight.float())
@@ -832,7 +832,7 @@ class GraphCrossAttnCorticalLayer(nn.Module):
             attn = F.softmax(scores, dim=-1)  # [..., H, K]
             max_slot_w = attn.mean(dim=-2).amax(dim=-1)  # [...] diagnostic
 
-        ctx = torch.matmul(attn.to(orig_dtype).unsqueeze(-2), graph_kv.v_g).squeeze(-2).reshape(*lead, D)
+        ctx = (attn.to(orig_dtype).unsqueeze(-1) * graph_kv.v_g).sum(dim=-2).reshape(*lead, D)
         x_mid, x_mid_norm = self.moe.norm.forward_residual_inplace(x, self.w_o(ctx), mutate_target="delta")
         y_flat, counts = self.moe(
             x_mid.reshape(-1, D),
@@ -889,9 +889,7 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
         with fp32_island(x3_prev.device):
             q_ior = F.linear(x3_prev.float(), self.w_ior_q.weight.float()).view(*lead, H, Dh)
             q_hat = q_ior / torch.sqrt(q_ior.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
-        sim_prev = torch.matmul(
-            q_hat.to(k_hat.dtype).unsqueeze(-2), k_hat.transpose(-2, -1)
-        ).squeeze(-2).float()
+        sim_prev = (q_hat.to(k_hat.dtype).unsqueeze(-2) * k_hat).sum(dim=-1).float()
         with fp32_island(x3_prev.device):
             return -F.softplus(self.ior_strength.float()) * F.relu(sim_prev)
 
@@ -926,7 +924,7 @@ class UnifiedWindowGraphCorticalLayer(nn.Module):
 
         scale = 1.0 / math.sqrt(float(Dh))
         # Compute un-rotated graph attention logits BEFORE in-place Concept-RoPE on q_raw!
-        scores_g_raw = torch.matmul(q_raw.unsqueeze(-2), graph_kv.k_g.transpose(-2, -1)).squeeze(-2)  # [P, S, H, K]
+        scores_g_raw = (q_raw.unsqueeze(-2) * graph_kv.k_g).sum(dim=-1)  # [P, S, H, K]
         ior = self._compute_ior_penalty(x3_prev, graph_kv.k_g, graph_kv.k_g_unit)  # [P, S, H, K]
         with fp32_island(dev):
             reg_bias = 2.0 * torch.tanh(

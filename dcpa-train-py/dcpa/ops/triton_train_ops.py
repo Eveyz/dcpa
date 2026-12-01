@@ -3463,7 +3463,7 @@ def _fused_gather_holo_rope_bwd_op(
     idx_s = torch.where(valid_s, byte_to_seg, S).to(torch.int64).unsqueeze(-1).expand(P, T, D)
     d_seg_f = torch.zeros((P, S + 1, D), device=grad_out.device, dtype=torch.float32)
     d_seg_f.scatter_add_(1, idx_s, g_unrot)
-    return d_seg_f[:, :S, :].to(dtype_ref.dtype)
+    return d_seg_f[:, :S, :].to(dtype_ref.dtype).contiguous()
 
 
 @_fused_gather_holo_rope_bwd_op.register_fake
@@ -3766,7 +3766,6 @@ def _fused_carrier_train_bwd_op(
     d_e_out = torch.empty((P, K, d_r), device=dev, dtype=torch.float32)
     d_e_in = torch.empty((P, K, d_r), device=dev, dtype=torch.float32)
     if P == 0:
-        z_pk = torch.zeros((P, K), device=dev, dtype=torch.float32)
         return (
             d_slots_pre,
             d_edges_pre,
@@ -3777,9 +3776,9 @@ def _fused_carrier_train_bwd_op(
             d_lam,
             d_e_out,
             d_e_in,
-            z_pk,
-            z_pk,
-            z_pk,
+            torch.zeros((P, K), device=dev, dtype=torch.float32),
+            torch.zeros((P, K), device=dev, dtype=torch.float32),
+            torch.zeros((P, K), device=dev, dtype=torch.float32),
             torch.zeros_like(g_assim),
             torch.zeros_like(sigma_full),
             torch.zeros_like(rho_or),
@@ -3919,9 +3918,12 @@ def _fused_carrier_train_bwd_op(
 
     d_ste = d_ste_so + part_ste_e.sum(dim=1)  # [P, 3, K]
     scal_e = part_scal_e.sum(dim=1)           # [P, 3]
+    d_wa = d_ste[:, 0].clone()
+    d_wu = d_ste[:, 1].clone()
+    d_wv = d_ste[:, 2].clone()
     d_ga = (d_scal_so[:, 0] + scal_e[:, 0]).reshape(g_assim.shape).to(g_assim.dtype)
     d_sf = (d_scal_so[:, 1] + scal_e[:, 1]).reshape(sigma_full.shape).to(sigma_full.dtype)
-    d_rho_or = d_scal_so[:, 2].reshape(rho_or.shape).to(rho_or.dtype)
+    d_rho_or = d_scal_so[:, 2].clone().reshape(rho_or.shape).to(rho_or.dtype)
     d_eta = scal_e[:, 2].sum().reshape(eta_e.shape).to(eta_e.dtype)
     return (
         d_slots_pre,
@@ -3933,9 +3935,9 @@ def _fused_carrier_train_bwd_op(
         d_lam.to(lam.dtype),
         d_e_out.to(e_out_cand.dtype),
         d_e_in.to(e_in_cand.dtype),
-        d_ste[:, 0].to(torch.float32),
-        d_ste[:, 1].to(torch.float32),
-        d_ste[:, 2].to(torch.float32),
+        d_wa,
+        d_wu,
+        d_wv,
         d_ga,
         d_sf,
         d_rho_or,

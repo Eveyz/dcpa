@@ -317,6 +317,54 @@ def test_triton_kernels_static_ast_audit() -> None:
         min_launches=22,
         extra_kernel_param_map=fused_map,
     )
+    # Audit every `@torch.library.custom_op` in `triton_train_ops.py` against output-input / output-output aliasing!
+    train_ops_tree = ast.parse(TRITON_TRAIN_FILE.read_text(encoding="utf-8"), filename=str(TRITON_TRAIN_FILE))
+    for node in ast.walk(train_ops_tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        is_custom_op = any(
+            isinstance(d, ast.Call)
+            and isinstance(d.func, ast.Attribute)
+            and d.func.attr == "custom_op"
+            for d in node.decorator_list
+        )
+        if not is_custom_op:
+            continue
+        in_params = {a.arg for a in node.args.args}
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Return) or sub.value is None:
+                continue
+            ret_elts = list(sub.value.elts) if isinstance(sub.value, ast.Tuple) else [sub.value]
+            seen_roots: set[str] = set()
+            for elt in ret_elts:
+                cur = elt
+                cloned = False
+                while True:
+                    if (
+                        isinstance(cur, ast.Call)
+                        and isinstance(cur.func, ast.Attribute)
+                        and cur.func.attr in ("to", "view", "reshape", "squeeze", "unsqueeze")
+                    ):
+                        cur = cur.func.value
+                    elif (
+                        isinstance(cur, ast.Call)
+                        and isinstance(cur.func, ast.Attribute)
+                        and cur.func.attr == "clone"
+                    ):
+                        cloned = True
+                        break
+                    elif isinstance(cur, ast.Subscript):
+                        cur = cur.value
+                    else:
+                        break
+                if not cloned and isinstance(cur, ast.Name):
+                    assert cur.id not in in_params, (
+                        f"{node.name}:{sub.lineno} custom_op returns input `{cur.id}` directly (aliasing violation)"
+                    )
+                    assert cur.id not in seen_roots, (
+                        f"{node.name}:{sub.lineno} custom_op returns multiple views of `{cur.id}` (aliasing violation)"
+                    )
+                    seen_roots.add(cur.id)
     # Iron Law #1 check: zero bare `torch.cuda.*` code references in `train/train_flat.py`
     train_tree = ast.parse(TRAIN_FLAT_FILE.read_text(encoding="utf-8"), filename=str(TRAIN_FLAT_FILE))
     for node in ast.walk(train_tree):

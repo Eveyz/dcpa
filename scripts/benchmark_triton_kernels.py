@@ -619,7 +619,7 @@ def run_correctness_suite(device: torch.device, dtypes: list[torch.dtype]) -> li
 
 def run_training_grad_parity_suite(device: torch.device, dtypes: list[torch.dtype]) -> list[dict[str, Any]]:
     """Verify exact forward + analytical backward gradients for Stage 1-3 training custom_ops."""
-    print("\n[2/4] Training Forward + Backward Gradient Parity Suite (Ops 1-5)")
+    print("\n[2/4] Training Forward + Backward Gradient Parity Suite (Ops 1-7)")
     print(f"  {'Test Name':<46} {'Dtype':<8} {'MaxAbs':>10} {'MaxRel':>10} {'Status':>8}")
     print("  " + "-" * 86)
     results: list[dict[str, Any]] = []

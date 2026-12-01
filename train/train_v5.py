@@ -46,6 +46,7 @@ from utils.distributed import (
     broadcast_model_state,
     cleanup_distributed_context,
     init_distributed_context,
+    sync_bool_any,
     sync_tensor_avg_,
 )
 from utils.wandb_tracker import WandbTracker, resolve_wandb_settings
@@ -67,9 +68,10 @@ def load_v5_config_from_yaml(path: str | Path, preset_override: Optional[str] = 
         raise ValueError(f"Unknown DCPA v5 preset: {preset_name!r}")
 
     cfg_dict = presets[preset_name]().to_dict()
-    for k, v in (raw.get("model") or {}).items():
-        if k in cfg_dict:
-            cfg_dict[k] = v
+    if preset_override is None or preset_override.strip() == str(raw.get("preset", "")).strip():
+        for k, v in (raw.get("model") or {}).items():
+            if k in cfg_dict:
+                cfg_dict[k] = v
     if isinstance(cfg_dict.get("swa_layer_indices"), list):
         cfg_dict["swa_layer_indices"] = tuple(int(x) for x in cfg_dict["swa_layer_indices"])
     return DCPAV5Config(**cfg_dict), raw
@@ -162,8 +164,17 @@ def main() -> None:
     ap.add_argument("--preset", type=str, default=None)
     ap.add_argument("--data-dir", type=str, default="artifacts/data")
     ap.add_argument("--out-dir", type=str, default="artifacts/v5_run")
+    ap.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or path to checkpoint .pt")
     ap.add_argument("--total-steps", type=int, default=None)
     ap.add_argument("--grad-accum", type=int, default=None)
+    ap.add_argument("--amp", type=str, default=None, choices=("auto", "fp32", "bf16", "fp16"))
+    ap.add_argument("--grid-lanes", type=int, default=None)
+    ap.add_argument("--grid-bytes", type=int, default=None)
+    ap.add_argument("--grid-segs", type=int, default=None)
+    ap.add_argument("--max-wall-hours", type=float, default=0.0, help="Graceful checkpoint & exit before timeout (e.g. 10.5 on Kaggle)")
+    ap.add_argument("--wandb", dest="wandb", action="store_true", default=None)
+    ap.add_argument("--no-wandb", dest="wandb", action="store_false")
+    ap.add_argument("--wandb-project", type=str, default=None)
     ap.add_argument("--compile", action="store_true", default=None)
     ap.add_argument("--no-compile", dest="compile", action="store_false")
     ap.add_argument("--grad-checkpoint", action="store_true", default=None)
@@ -180,6 +191,17 @@ def main() -> None:
         raw = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) if Path(args.config).exists() else {}
     else:
         cfg, raw = load_v5_config_from_yaml(args.config, preset_override=args.preset)
+
+    grid_ov = {}
+    if args.grid_lanes is not None:
+        grid_ov["grid_lanes"] = args.grid_lanes
+    if args.grid_bytes is not None:
+        grid_ov["grid_bytes"] = args.grid_bytes
+    if args.grid_segs is not None:
+        grid_ov["grid_segs"] = args.grid_segs
+    if grid_ov:
+        cfg = DCPAV5Config(**{**cfg.to_dict(), **grid_ov})
+
     hw_cfg = raw.get("hardware") or {}
     tr_cfg = raw.get("training") or {}
     data_cfg = raw.get("data") or {}
@@ -187,7 +209,8 @@ def main() -> None:
     if hw_cfg.get("allow_tf32", True):
         configure_cuda_tf32(device)
 
-    amp_dtype = resolve_amp_dtype(device, amp_mode=str(hw_cfg.get("amp", "auto")))
+    amp_mode = args.amp if args.amp is not None else str(hw_cfg.get("amp", "auto"))
+    amp_dtype = resolve_amp_dtype(device, amp_mode=amp_mode)
     total_steps = 4 if args.smoke else int(args.total_steps or tr_cfg.get("total_steps", 10000))
     warmup_steps = 1 if args.smoke else int(tr_cfg.get("warmup_steps", 400))
     decay_frac = float(tr_cfg.get("wsd_decay_fraction", 0.18))
@@ -199,6 +222,30 @@ def main() -> None:
     save_every = 4 if args.smoke else int(tr_cfg.get("save_every_steps", 1000))
 
     model = DCPAModelV5(cfg).to(device)
+    optimizer = torch.optim.AdamW(model.parameter_groups(), betas=(0.9, 0.95), eps=1e-8)
+
+    # Auto-resume from existing v5 checkpoint when available
+    out_dir = Path(args.out_dir)
+    start_step = 0
+    resume_path: Optional[Path] = None
+    if not args.smoke and args.resume != "none":
+        if args.resume == "auto":
+            cand = out_dir / "ckpt_latest.pt"
+            if cand.is_file():
+                resume_path = cand
+        else:
+            cand = Path(args.resume)
+            if cand.is_file():
+                resume_path = cand
+    if resume_path is not None:
+        ck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck["model"], strict=True)
+        if "optimizer" in ck:
+            optimizer.load_state_dict(ck["optimizer"])
+        start_step = int(ck.get("step", 0))
+        if dist_ctx.is_primary:
+            print(f"[Resume] Loaded v5 checkpoint {resume_path} at step {start_step}")
+
     if dist_ctx.world_size > 1:
         broadcast_model_state(model, dist_ctx)
 
@@ -206,15 +253,14 @@ def main() -> None:
     state_kb = model.init_stream_state(1, device=device).state_bytes() / 1024.0
     if dist_ctx.is_primary:
         print(
-            f"[DCPA v5] {raw.get('experiment_name', 'v5')} | device={device} | amp={amp_dtype or 'fp32'} | "
+            f"[DCPA v5] {raw.get('experiment_name', 'v5')} | device={device} | world={dist_ctx.world_size} | "
+            f"amp={amp_dtype or 'fp32'} | grid=[P={cfg.grid_lanes},T={cfg.grid_bytes},S={cfg.grid_segs}] | "
             f"params={p_stats['trainable_total']:,} (active={p_stats['active_avg_per_patch']:,}) | "
             f"O(1) state={state_kb:.1f} KB/stream"
         )
 
     if use_compile and device.type == "cuda" and hasattr(torch, "compile"):
         model = torch.compile(model, dynamic=False)  # type: ignore[assignment]
-
-    optimizer = torch.optim.AdamW(model.parameter_groups(), betas=(0.9, 0.95), eps=1e-8)
 
     # DataLoader (real .bin/.idx shards or synthetic fallback for --smoke)
     data_dir = Path(args.data_dir)
@@ -269,10 +315,11 @@ def main() -> None:
     prefetcher = AsyncBatchPrefetcher(device=device, enabled=(device.type == "cuda"))
     prefetcher.prefetch(next_batch_cpu)
 
-    out_dir = Path(args.out_dir)
+    wb_cli_en = False if (args.smoke or not dist_ctx.is_primary) else args.wandb
     wb_settings = resolve_wandb_settings(
         yaml_wandb_cfg=raw.get("wandb") or {},
-        cli_enabled=(False if (args.smoke or not dist_ctx.is_primary) else None),
+        cli_enabled=wb_cli_en,
+        cli_project=args.wandb_project,
     )
     tracker = WandbTracker(
         **wb_settings,
@@ -284,9 +331,11 @@ def main() -> None:
 
     model.train()
     bytes_per_step = cfg.grid_lanes * cfg.grid_bytes * grad_accum * dist_ctx.world_size
-    t_log = time.perf_counter()
+    t_run_start = time.perf_counter()
+    t_log = t_run_start
+    max_wall_sec = float(args.max_wall_hours) * 3600.0 if args.max_wall_hours > 0.0 else 0.0
 
-    for step in range(total_steps):
+    for step in range(start_step, total_steps):
         lr_mult = wsd_lr_multiplier(step, total_steps, warmup_steps, decay_frac, min_lr_ratio)
         for pg in optimizer.param_groups:
             pg["lr"] = pg["base_lr"] * lr_mult
@@ -366,8 +415,20 @@ def main() -> None:
             ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest")
             print(f"  [saved] {ckpt}")
 
+        if max_wall_sec > 0.0:
+            local_hit = (time.perf_counter() - t_run_start) >= max_wall_sec
+            hit = sync_bool_any(local_hit, dist_ctx, device) if dist_ctx.world_size > 1 else local_hit
+            if hit:
+                if dist_ctx.is_primary:
+                    ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest")
+                    print(f"[WallClock] Reached {args.max_wall_hours:.2f}h limit at step {step + 1}; saved {ckpt} and exiting cleanly.")
+                break
+
+    final_step = min(total_steps, (step + 1) if start_step < total_steps else start_step)
     if dist_ctx.is_primary:
-        save_checkpoint(out_dir, getattr(model, "_orig_mod", model), optimizer, total_steps, cfg, tag="final")
+        save_checkpoint(out_dir, getattr(model, "_orig_mod", model), optimizer, final_step, cfg, tag="latest")
+        if final_step >= total_steps:
+            save_checkpoint(out_dir, getattr(model, "_orig_mod", model), optimizer, final_step, cfg, tag="final")
         (out_dir / "summary.json").write_text(json.dumps(p_stats, indent=2), encoding="utf-8")
     tracker.finish()
     cleanup_distributed_context(dist_inited)

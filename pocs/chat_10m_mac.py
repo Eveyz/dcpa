@@ -100,7 +100,20 @@ def generate_flat_reply(
     sgsc_state = model.sgsc.init_stream_state(1, device=device, dtype=torch.float32)
     g1_state = model.carrier_g1.init_state(1, device=device, dtype=torch.float32)
     g2_state = model.carrier_g2.init_state(1, device=device, dtype=torch.float32)
-    hip_state = model.hippocampus.init_chunk_state(1, device=device, dtype=torch.float32)
+    g1_clause_state = (
+        model.carrier_g1.init_clause_stream_state(1, device=device, dtype=torch.float32)
+        if cfg.carrier_stride > 1
+        else None
+    )
+    g2_clause_state = (
+        model.carrier_g2.init_clause_stream_state(1, device=device, dtype=torch.float32)
+        if cfg.carrier_stride > 1
+        else None
+    )
+    is_v4_hip = bool(getattr(model, "is_v4_hip", False))
+    hip_state = None if is_v4_hip else model.hippocampus.init_chunk_state(1, device=device, dtype=torch.float32)
+    hip_v4_state = model.hippocampus.init_state(1, device=device, dtype=torch.float32) if is_v4_hip else None
+    hip_v4_cands: list[dict[str, torch.Tensor]] = []
 
     ring_stem, ring_pos, ring_depth, ring_valid = model.copy_ring.init_ring_state(1, device=device, dtype=torch.float32)
     ring_sem: Optional[torch.Tensor] = (
@@ -125,16 +138,28 @@ def generate_flat_reply(
 
     def _predict_segment(cur_s: int, cur_start_depth: torch.Tensor, cur_unpin: torch.Tensor):
         x_seed_s = bos if cur_s == 0 else x3_prev
+        reset_cur = torch.tensor([cur_s == 0], device=device, dtype=torch.bool)
+        if is_v4_hip and hip_enabled and hip_v4_state is not None:
+            c_hip_s = model.hippocampus.step_streaming_read_comprehension(
+                x_seed_step=x_seed_s, doc_id=doc0, reset=reset_cur, state=hip_v4_state
+            ).float()
+            x_seed_pred_s = x_seed_s + c_hip_s
+        else:
+            x_seed_pred_s = x_seed_s
+
         ring_kv_pre = ring_stem if ring_sem is None else ring_sem
-        g2_prior = model.carrier_g2.init_state(1, device=device, dtype=torch.float32) if cur_s == 0 else g2_state
-        if cur_s > 0 and bool(cur_unpin.item()) and model.carrier_g2.pin_enabled:
-            g2_prior = CarrierGraphState(
-                slots=g2_state.slots, edges=g2_state.edges, occ=g2_state.occ,
-                slot0_pinned=torch.zeros_like(g2_state.slot0_pinned),
-            )
+        if cfg.carrier_stride > 1 and g2_clause_state is not None:
+            g2_prior = model.carrier_g2.get_strided_read_state(g2_clause_state, reset_cur)
+        else:
+            g2_prior = model.carrier_g2.init_state(1, device=device, dtype=torch.float32) if cur_s == 0 else g2_state
+            if cur_s > 0 and bool(cur_unpin.item()) and model.carrier_g2.pin_enabled:
+                g2_prior = CarrierGraphState(
+                    slots=g2_state.slots, edges=g2_state.edges, occ=g2_state.occ,
+                    slot0_pinned=torch.zeros_like(g2_state.slot0_pinned),
+                )
         pos_s = torch.tensor([cur_s], device=device, dtype=torch.int32)
         pred_step = model.cortical.step_streaming_predict_and_refine(
-            x_seed_step=x_seed_s,
+            x_seed_step=x_seed_pred_s,
             x3_prev_step=x3_prev,
             g2_prior_state=g2_prior,
             ring_kv=ring_kv_pre,
@@ -157,7 +182,12 @@ def generate_flat_reply(
             cur_depth=cur_start_depth,
         ).float()
         f_cort_s = f_slow_s + f_copy_s
-        if hip_enabled:
+        if is_v4_hip and hip_enabled and hip_v4_state is not None:
+            f_hip_s = model.hippocampus.step_streaming_read_expression(
+                z_hat_step=z_hat_s, doc_id=doc0, reset=reset_cur, state=hip_v4_state
+            ).float()
+            f_out_s = f_cort_s + f_hip_s
+        elif hip_enabled and hip_state is not None:
             q_idx, q_val = model.hippocampus.dg.dg_sem(z_hat_s)
             m_l_pre = torch.zeros_like(hip_state.m_l_base) if cur_s == 0 else hip_state.m_l_base
             u_sem_pre = torch.zeros_like(hip_state.u_sem) if cur_s == 0 else hip_state.u_sem
@@ -173,7 +203,8 @@ def generate_flat_reply(
         return f_out_s, delta_syn_s, charge_cur
 
     def _absorb_segment(cur_s: int, sgsc_out: dict[str, torch.Tensor]):
-        nonlocal ring_stem, ring_pos, ring_depth, ring_valid, ring_sem, g1_state, g2_state, hip_state, prev_stem, x3_prev
+        nonlocal ring_stem, ring_pos, ring_depth, ring_valid, ring_sem, g1_state, g2_state
+        nonlocal g1_clause_state, g2_clause_state, hip_state, hip_v4_state, prev_stem, x3_prev
         reset_s = torch.tensor([cur_s == 0], device=device, dtype=torch.bool)
         pos_s = torch.tensor([cur_s], device=device, dtype=torch.int32)
         f_s = sgsc_out["f_stem"].float()
@@ -191,14 +222,40 @@ def generate_flat_reply(
             x0_step=x0_s, ring_stem=ring_stem, ring_pos=ring_pos,
             ring_depth=ring_depth, ring_valid=ring_valid, cur_pos=pos_s, cur_end_depth=en_dep_s,
         ).float()
-        g1_state, g1_post, _, _, _, _ = model.carrier_g1.step_single(
-            state=g1_state, x_in=x1_s, seg_reset=reset_s, seg_valid=valid_1,
-        )
+        if cfg.carrier_stride > 1 and g1_clause_state is not None:
+            g1_post = model.carrier_g1.get_strided_read_state(g1_clause_state, reset_s)
+            g1_clause_state = model.carrier_g1.step_streaming_strided_absorb(
+                g1_clause_state, x_in=x1_s, seg_reset=reset_s, seg_valid=valid_1, stride=cfg.carrier_stride
+            )
+        else:
+            g1_state, g1_post, _, _, _, _ = model.carrier_g1.step_single(
+                state=g1_state, x_in=x1_s, seg_reset=reset_s, seg_valid=valid_1,
+            )
         x3_s, c_kv_sem_s = model.cortical.step_streaming_post_g1(
             x1_step=x1_s, g1_state=g1_post, l_reg_step=l_reg,
         )
         x3_s = x3_s.float()
-        if hip_enabled:
+        if is_v4_hip:
+            if cfg.carrier_stride > 1 and g2_clause_state is not None:
+                g2_clause_state = model.carrier_g2.step_streaming_strided_absorb(
+                    g2_clause_state, x_in=x3_s, seg_reset=reset_s, seg_valid=valid_1,
+                    stride=cfg.carrier_stride, pin_trig=pin_s, unpin_trig=unpin_s,
+                )
+            else:
+                g2_state, _, _, _, _, _ = model.carrier_g2.step_single(
+                    state=g2_state, x_in=x3_s, seg_reset=reset_s, seg_valid=valid_1,
+                    pin_trig=pin_s, unpin_trig=unpin_s,
+                )
+            if hip_enabled and hip_v4_state is not None:
+                hip_v4_state, cand = model.hippocampus.step_streaming_write_delta(
+                    x3_step=x3_s, f_stem_step=f_s, sem_norm_step=sn_s, mean_info_step=mi_s,
+                    doc_id=doc0, reset=reset_s, valid=valid_1, state=hip_v4_state,
+                )
+                hip_v4_cands.append(cand)
+                if (cur_s + 1) % cfg.hip_v4_chunk_size == 0 or bool(unpin_s.item()):
+                    hip_v4_state = model.hippocampus.flush_streaming_slot_bank_chunk(hip_v4_state, hip_v4_cands)
+                    hip_v4_cands.clear()
+        elif hip_enabled and hip_state is not None:
             hip_step = model.hippocampus.step_streaming(
                 x3=x3_s, f_stem=f_s, prev_stem=prev_stem, sem_norm=sn_s, mean_info=mi_s,
                 doc_id=doc0, reset=reset_s, valid=valid_1, pin_trig=pin_s, unpin_trig=unpin_s,
@@ -209,10 +266,16 @@ def generate_flat_reply(
             hip_state = hip_step.next_hip_state
             prev_stem = hip_step.next_prev_stem
         else:
-            g2_state, _, _, _, _, _ = model.carrier_g2.step_single(
-                state=g2_state, x_in=x3_s, seg_reset=reset_s, seg_valid=valid_1,
-                pin_trig=pin_s, unpin_trig=unpin_s,
-            )
+            if cfg.carrier_stride > 1 and g2_clause_state is not None:
+                g2_clause_state = model.carrier_g2.step_streaming_strided_absorb(
+                    g2_clause_state, x_in=x3_s, seg_reset=reset_s, seg_valid=valid_1,
+                    stride=cfg.carrier_stride, pin_trig=pin_s, unpin_trig=unpin_s,
+                )
+            else:
+                g2_state, _, _, _, _, _ = model.carrier_g2.step_single(
+                    state=g2_state, x_in=x3_s, seg_reset=reset_s, seg_valid=valid_1,
+                    pin_trig=pin_s, unpin_trig=unpin_s,
+                )
         if ring_sem is not None and c_kv_sem_s is not None:
             ring_sem = torch.cat([ring_sem[:, 1:, :], c_kv_sem_s.float().unsqueeze(1)], dim=1)
         x3_prev = x3_s

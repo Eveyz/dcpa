@@ -68,6 +68,7 @@ LOSS_MASK_SYNTAX_X10: int = 15
 LOSS_MASK_ANCHOR_X10: int = 30
 
 CarrierGradGuardMode = Literal["none", "router_sg", "soft_clip"]
+HippocampusMode = Literal["v3_sparse_dg", "v4_dual_parallel"]
 
 
 def decode_fixed_point_loss_mask(raw_mask: torch.Tensor) -> torch.Tensor:
@@ -114,6 +115,8 @@ class DCPAFlatConfig:
     edge_decay: float = 0.97      # R3: explicit edge spectral contraction gamma_A in (0, 0.99]
     carrier_grad_guard: CarrierGradGuardMode = "none"
     carrier_grad_clip_rms: float = 1.0
+    # v4.0 Hierarchical Clause-Stride Carrier: 1 = per-segment (v3.3), 8 = clause-level proposition carrier (8x shorter serial depth)
+    carrier_stride: int = 1
 
     # 8-layer deep cortical stack (L1 before G1, L2-L3 after G1, L4-L6 after G2_prior, L7-L8 refine)
     n_layers: int = 8
@@ -153,6 +156,23 @@ class DCPAFlatConfig:
     lambda_eta: float = 0.95
     hip_write_threshold: float = 0.05
     hip_sleep_beta_threshold: float = 0.25
+
+    # Module 4 v4.0: Decoupled Dual-Pathway Parallel Hippocampus
+    #   Pathway A: Multi-Head Dense Chunk-Parallel Gated DeltaNet (~128 KB O(1) fp32 fast weights)
+    #   Pathway B: Fixed-Slot Differentiable Episodic Bank (64-128 slots, ~65-130 KB, exact recall & overwrite correction)
+    hippocampus_mode: HippocampusMode = "v3_sparse_dg"
+    hip_v4_heads: int = 8
+    hip_v4_dk: int = 64
+    hip_v4_dv: int = 64
+    hip_v4_chunk_size: int = 32
+    hip_v4_conv_kernel: int = 4
+    hip_v4_num_slots: int = 64
+    hip_v4_slot_dk: int = 64
+    hip_v4_slot_dv: int = 192
+    hip_v4_writes_per_chunk: int = 4
+    hip_v4_overwrite_sim: float = 0.82
+    hip_v4_slot_decay: float = 0.995
+    hip_v4_enable_slot_bank: bool = True
 
     # Module 1 & 5: SGSC & PMD sensorimotor micro-cores
     d_l: int = 64
@@ -229,6 +249,23 @@ class DCPAFlatConfig:
             raise ValueError(f"edge_decay must be in (0, 0.995], got {self.edge_decay}")
         if self.carrier_grad_guard not in ("none", "router_sg", "soft_clip"):
             raise ValueError(f"Invalid carrier_grad_guard: {self.carrier_grad_guard}")
+        if self.carrier_stride < 1 or self.grid_segs % self.carrier_stride != 0:
+            raise ValueError(
+                f"carrier_stride ({self.carrier_stride}) must be >= 1 and divide grid_segs ({self.grid_segs})"
+            )
+        if self.hippocampus_mode not in ("v3_sparse_dg", "v4_dual_parallel"):
+            raise ValueError(f"Invalid hippocampus_mode: {self.hippocampus_mode}")
+        if self.hippocampus_mode == "v4_dual_parallel":
+            if self.hip_v4_chunk_size < 1 or self.grid_segs % self.hip_v4_chunk_size != 0:
+                raise ValueError(
+                    f"hip_v4_chunk_size ({self.hip_v4_chunk_size}) must divide grid_segs ({self.grid_segs})"
+                )
+            if self.hip_v4_heads < 1 or self.hip_v4_dk < 8 or self.hip_v4_dv < 8:
+                raise ValueError("hip_v4_heads >= 1 and hip_v4_dk/dv >= 8 required for v4_dual_parallel")
+            if self.hip_v4_enable_slot_bank and (
+                self.hip_v4_num_slots < 4 or not (1 <= self.hip_v4_writes_per_chunk <= self.hip_v4_chunk_size)
+            ):
+                raise ValueError("Invalid EpisodicSlotBank num_slots / writes_per_chunk")
         if self.d_l != 64:
             raise ValueError("d_l must be 64 (32D lang + 32D style)")
 
@@ -273,6 +310,88 @@ class DCPAFlatConfig:
             d_h=512,
             s_active=16,
             dg_whiten_hidden=64,
+        )
+
+    @classmethod
+    def flat_micro_v4(cls) -> DCPAFlatConfig:
+        """Tiny fast DCPA v4.0 config for local CPU/MPS unit tests & streaming/parallel parity."""
+        return cls(
+            grid_lanes=4,
+            grid_bytes=256,
+            grid_segs=64,
+            window_size=32,
+            c_scan=8,
+            carrier_stride=4,
+            carrier_grad_guard="router_sg",
+            hip_chunk_size=16,
+            hippocampus_mode="v4_dual_parallel",
+            hip_v4_heads=4,
+            hip_v4_dk=32,
+            hip_v4_dv=32,
+            hip_v4_chunk_size=16,
+            hip_v4_conv_kernel=4,
+            hip_v4_num_slots=16,
+            hip_v4_slot_dk=32,
+            hip_v4_slot_dv=64,
+            hip_v4_writes_per_chunk=2,
+            d_s=64,
+            d_concept=128,
+            n_heads=4,
+            k_slots=8,
+            d_r=16,
+            d_merge=64,
+            d_sem_ring=64,
+            num_experts=4,
+            top_k_experts=1,
+            shared_hidden=64,
+            routed_hidden=96,
+            d_h=512,
+            s_active=8,
+            dg_whiten_hidden=64,
+        )
+
+    @classmethod
+    def flat_48m_v4(cls) -> DCPAFlatConfig:
+        """DCPA-Flat-48M v4.0 preset: Clause-Stride Carrier (stride=8) + Decoupled Dual-Pathway Parallel Hippocampus
+        (8x64x64 Chunk-Parallel Gated DeltaNet + 64-slot Differentiable Episodic Bank, ~199 KB fp32 O(1) state)."""
+        return cls(
+            grid_lanes=64,
+            grid_bytes=2048,
+            grid_segs=384,
+            window_size=128,
+            c_scan=16,
+            carrier_stride=8,
+            carrier_grad_guard="router_sg",
+            hip_chunk_size=32,
+            hippocampus_mode="v4_dual_parallel",
+            hip_v4_heads=8,
+            hip_v4_dk=64,
+            hip_v4_dv=64,
+            hip_v4_chunk_size=32,
+            hip_v4_conv_kernel=4,
+            hip_v4_num_slots=64,
+            hip_v4_slot_dk=64,
+            hip_v4_slot_dv=192,
+            hip_v4_writes_per_chunk=4,
+            hip_v4_overwrite_sim=0.82,
+            hip_v4_slot_decay=0.995,
+            d_s=192,
+            d_concept=512,
+            n_heads=8,
+            k_slots=8,
+            d_r=32,
+            d_merge=256,
+            d_sem_ring=128,
+            num_experts=8,
+            top_k_experts=1,
+            shared_hidden=256,
+            routed_hidden=384,
+            d_h=4096,
+            s_active=32,
+            dg_whiten_hidden=192,
+            lr_micro=6.5e-4,
+            lr_concept=5.0e-4,
+            lr_scalar_gate=1.2e-3,
         )
 
     @classmethod
@@ -587,6 +706,61 @@ class HippocampusChunkState:
 
 
 @dataclass(frozen=True)
+class HippocampusV4State:
+    """DCPA v4.0 strictly O(1) Dual-Pathway Hippocampus state (~199 KB fp32 / ~100 KB fp16 per lane).
+
+    Pathway A (Multi-Head Gated DeltaNet):
+      - `delta_m [P, H, d_k, d_v]` float32 fast associative weights (128 KB for 8x64x64)
+      - `conv_buf [P, K_conv-1, D]` float32 causal short-conv history for local phrase binding
+    Pathway B (Fixed-Slot Differentiable Episodic Bank):
+      - `slot_keys [P, N_slots, d_slot_k]` float32 L2-normalized address keys
+      - `slot_vals [P, N_slots, d_slot_v]` float32 lossless concept+lexical payload
+      - `slot_imp  [P, N_slots]` float32 decayed salience / importance score
+      - `slot_valid [P, N_slots]` bool active occupancy mask
+      - `slot_doc_id [P, N_slots]` int32 lazy doc-ID isolation tag
+    """
+
+    delta_m: torch.Tensor       # [P, H, d_k, d_v] float32
+    conv_buf: torch.Tensor      # [P, K_conv-1, D] float32
+    base_doc_id: torch.Tensor   # [P]              int32
+    slot_keys: torch.Tensor     # [P, N_slots, d_slot_k] float32
+    slot_vals: torch.Tensor     # [P, N_slots, d_slot_v] float32
+    slot_imp: torch.Tensor      # [P, N_slots]           float32
+    slot_valid: torch.Tensor    # [P, N_slots]           bool
+    slot_doc_id: torch.Tensor   # [P, N_slots]           int32
+
+    def state_bytes(self) -> int:
+        """Exact per-lane runtime byte footprint of the O(1) Hippocampus v4.0 state."""
+        P = max(1, int(self.delta_m.shape[0]))
+        total = 0
+        for t in (
+            self.delta_m,
+            self.conv_buf,
+            self.base_doc_id,
+            self.slot_keys,
+            self.slot_vals,
+            self.slot_imp,
+            self.slot_valid,
+            self.slot_doc_id,
+        ):
+            total += int(t.numel() * t.element_size())
+        return total // P
+
+
+@dataclass(frozen=True)
+class ClauseCarrierStreamState:
+    """O(1) streaming accumulator for Clause-Stride (`carrier_stride > 1`) CarrierGraph."""
+
+    carrier_state: CarrierGraphState
+    clause_sum: torch.Tensor      # [P, D] float32 sum of segment vectors in current clause
+    clause_count: torch.Tensor    # [P]    int32   number of valid segments accumulated in current clause
+    clause_pin_any: torch.Tensor  # [P]    bool    whether any segment in current clause triggered Slot-0 pin
+    clause_unpin_any: torch.Tensor# [P]    bool    whether any segment in current clause triggered unpin
+    clause_reset_any: torch.Tensor# [P]    bool    whether a doc reset occurred in current clause
+    seg_in_clause: int            # 0 .. stride-1
+
+
+@dataclass(frozen=True)
 class PluginExpertPack:
     """WS-3 / WS-6 unified domain & personal-sleep Additive Dead-Zone plugin pack."""
 
@@ -643,6 +817,7 @@ __all__ = [
     "LOSS_MASK_SYNTAX_X10",
     "LOSS_MASK_ANCHOR_X10",
     "CarrierGradGuardMode",
+    "HippocampusMode",
     "decode_fixed_point_loss_mask",
     "DCPAFlatConfig",
     "StaticGridBatch",
@@ -650,6 +825,8 @@ __all__ = [
     "CarrierGraphState",
     "CarrierScanOut",
     "HippocampusChunkState",
+    "HippocampusV4State",
+    "ClauseCarrierStreamState",
     "PluginExpertPack",
     "BrainSnapshotV3",
 ]

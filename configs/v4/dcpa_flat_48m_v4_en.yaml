@@ -1,0 +1,150 @@
+# DCPA-Flat-48M v4.0 — Parallel Dual-Pathway Hippocampus + Clause-Stride Carrier (~53.4M trainable, ~17.7M active)
+#
+# Architectural upgrades over v3.3:
+#   1. Decoupled Dual-Pathway Parallel Hippocampus (`hippocampus_mode: v4_dual_parallel`):
+#      - Pathway A: 8-head 64x64 Chunk-Parallel Gated DeltaNet (~128 KB fp32 O(1) state, 100% Tensor-Core WY GEMMs)
+#      - Pathway B: 64-slot Differentiable Episodic Bank (~65 KB fp32 O(1) state, Flash Cross-Attn + in-place overwrite)
+#      - Surprise-driven write gate from (x3, mean_info, RMS sem_norm) — ZERO G2 eviction coupling!
+#   2. Hierarchical Clause-Stride Carrier (`carrier_stride: 8`):
+#      - Cuts Carrier G1 & G2 serial steps by 8x (S=384 -> 48 clause steps; S=768 -> 96 clause steps)!
+#   3. Wide-and-short DGX Spark / Cloud friendly grid (`P=64, T=2048, S=384` = 131 KB/micro-batch):
+#      - Maximizes GPU SM occupancy while cutting recurrent depth in half.
+#
+# Launch:
+#   python train/train_flat.py --config configs/v4/dcpa_flat_48m_v4_en.yaml \
+#     --data-dir /workspace/nvme_cache/data \
+#     --cap-data-dir /workspace/nvme_cache/cap_data \
+#     --sft-data-dir /workspace/nvme_cache/sft_data
+
+schema_version: 4
+architecture: dcpa_flat_v4_0
+experiment_name: dcpa_flat_v4_48m_en_parallel_hip
+preset: flat_48m_v4
+
+model:
+  vocab_size: 256
+  grid_lanes: 64
+  grid_bytes: 2048
+  grid_segs: 384               # 2048 / 6.0 ≈ 341 segs < 384 (zero overflow, 2x shorter serial depth!)
+  max_seg_len: 16
+  target_spike_rate: 0.1666667 # ~6.0 B/seg word/morpheme granularity
+  d_s: 192
+  d_concept: 512
+  n_heads: 8
+  k_slots: 8
+  d_r: 32
+  d_merge: 256
+  c_scan: 16
+  carrier_stride: 8            # 8x fewer Carrier G1/G2 serial steps (384 -> 48 clause steps!)
+  occ_min: 0.05
+  occ_max: 0.95
+  occ_relax: 0.995
+  slot_keep_max: 0.990
+  full_gate_center: 0.20
+  full_gate_temp: 0.05
+  edge_decay: 0.97
+  carrier_grad_guard: router_sg
+  n_layers: 8
+  n_pre_g1_layers: 1
+  n_post_g1_layers: 2
+  n_predict_full_layers: 3
+  n_refine_layers: 2
+  refine_frac: 0.25
+  use_local_window_layers: true
+  local_window_layers: [0, 3, 5]
+  window_size: 128
+  share_stem_ring: false
+  d_sem_ring: 128
+  num_experts: 8
+  top_k_experts: 1
+  shared_hidden: 256
+  routed_hidden: 384
+  plugin_top_k: 2
+  plugin_tau_min: 0.35
+  # v4.0 Dual-Pathway Parallel Hippocampus (~199 KB fp32 / ~100 KB fp16 O(1) total state)
+  hippocampus_mode: v4_dual_parallel
+  hip_v4_heads: 8
+  hip_v4_dk: 64
+  hip_v4_dv: 64
+  hip_v4_chunk_size: 32
+  hip_v4_conv_kernel: 4
+  hip_v4_num_slots: 64
+  hip_v4_slot_dk: 64
+  hip_v4_slot_dv: 192
+  hip_v4_writes_per_chunk: 4
+  hip_v4_overwrite_sim: 0.82
+  hip_v4_slot_decay: 0.995
+  hip_v4_enable_slot_bank: true
+
+data:
+  recommended_profile: v3_flat_en_12g
+  idx_format: "<QIBBBB"
+  loss_mask_fixed_point_scale: 0.1
+  domain_weights:
+    0: 0.78  # en
+    1: 0.00  # zh (disabled for concentrated English chat + reasoning)
+    2: 0.10  # formal
+    3: 0.12  # python
+    4: 0.00  # sql_struct
+    5: 0.00  # javascript
+
+hardware:
+  amp: auto
+  bf16: true
+  allow_tf32: true
+  compile_chunks: true
+  grad_checkpoint: auto
+  grad_accum_steps: 2          # 2 x (64 x 2048) = 262 KB/step
+
+wandb:
+  enabled: true
+  project: dcpa-flat-v4
+  mode: online
+  log_every_steps: 10
+
+training:
+  total_steps: 90000           # 90k x 262 KB ≈ 23.6 GB concentrated EN stream (~5.5B words); override --total-steps 24000 for 6.3 GB sweet-spot
+  warmup_steps: 1800
+  lr_schedule: wsd
+  wsd_decay_fraction: 0.18
+  min_lr_ratio: 0.05
+  lr_micro: 6.5e-4
+  lr_concept: 5.0e-4
+  lr_scalar_gate: 1.2e-3
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+  eval_every_steps: 1000
+  save_every_steps: 1000
+  save_every_minutes: 10.0
+  max_healthy_grad_norm: 1000.0
+  stages:
+    stage1_sensory:
+      fraction: 0.08
+      mode: sensory
+      grid: {P: 64, T: 2048, S: 384}
+      hip_enabled: false
+      cap_mix_prob: 0.0
+    stage2_cortex_skeleton:
+      fraction: 0.34
+      mode: cortex
+      grid: {P: 64, T: 2048, S: 384}
+      hip_enabled: false
+      cap_mix_prob: 0.15
+    stage3_deep_reasoning:
+      fraction: 0.36
+      mode: cortex
+      grid: {P: 64, T: 2048, S: 384}
+      hip_enabled: false
+      cap_mix_prob: 0.30
+    stage4_hippocampus:
+      fraction: 0.12
+      mode: hippocampus
+      grid: {P: 64, T: 2048, S: 384}
+      hip_enabled: true
+      cap_mix_prob: 0.40
+    stage5_polish_sft:
+      fraction: 0.10
+      mode: full
+      grid: {P: 64, T: 2048, S: 384}
+      hip_enabled: true
+      cap_mix_prob: 0.60

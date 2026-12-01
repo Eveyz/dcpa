@@ -48,6 +48,7 @@ from dcpa.modules.hippocampus_flat import (
     HippocampusInterleavedOut,
     HippocampusWriteEvents,
 )
+from dcpa.modules.hippocampus_v4 import HippocampusV4DualParallel, HippocampusV4Out
 from dcpa.modules.pmd import PMDFlat, PMDFlatOutput
 from dcpa.modules.sgsc import SGSCFlat
 from dcpa.ops.fp32 import fp32_island
@@ -76,6 +77,7 @@ class DCPAFlatForwardOutput:
     g1_scan: Optional[CarrierScanOut] = None
     g2_scan: Optional[CarrierScanOut] = None
     hip_out: Optional[HippocampusInterleavedOut] = None
+    hip_v4_out: Optional[HippocampusV4Out] = None
     x3: Optional[torch.Tensor] = None
     f_out_seg: Optional[torch.Tensor] = None
     expert_counts: list[torch.Tensor] = field(default_factory=list)
@@ -153,8 +155,11 @@ class DCPAModelFlat(nn.Module):
         # 3. 8-layer deep cortical stack (L1 pre-G1, L2-L3 post-G1, L4-L6 G2_prior + W=128, L7-L8 refine)
         self.cortical = CorticalStackFlat(cfg)
 
-        # 4. Sandwiched chunk-folded Hippocampus & residual-whitened dual-morpheme DG
-        self.hippocampus = HippocampusFlat(cfg)
+        # 4. Hippocampus: v3.3 sandwiched sparse DG OR v4.0 decoupled dual-pathway parallel
+        self.is_v4_hip: bool = cfg.hippocampus_mode == "v4_dual_parallel"
+        self.hippocampus: nn.Module = (
+            HippocampusV4DualParallel(cfg) if self.is_v4_hip else HippocampusFlat(cfg)
+        )
 
         # 5. Pure 48KB f_stem Holographic Copy Ring (W=128 + always-open sink column)
         self.copy_ring = HolographicCopyRing(cfg)
@@ -208,7 +213,8 @@ class DCPAModelFlat(nn.Module):
         self.zero_grad(set_to_none=True)
         for p in self.parameters():
             p.requires_grad_(False)
-        self.hippocampus.dg.freeze_whiten(True)
+        if not self.is_v4_hip:
+            self.hippocampus.dg.freeze_whiten(True)
 
     def set_stage_mode(self, mode: FlatStageMode) -> None:
         """Configure trainable parameters for developmental stages."""
@@ -222,13 +228,15 @@ class DCPAModelFlat(nn.Module):
             for p in self.hippocampus.parameters():
                 p.requires_grad_(False)
         elif mode == "hippocampus":
-            # Stage 4: freeze sensory micro-cores & keep DG whitening + hippocampal gates/adapters trainable
+            # Stage 4: freeze sensory micro-cores & keep hippocampal parameters trainable
             self.sgsc.embed.weight.requires_grad_(False)
             self.sgsc.theta_raw.requires_grad_(False)
-            self.hippocampus.dg.freeze_whiten(False)
+            if not self.is_v4_hip:
+                self.hippocampus.dg.freeze_whiten(False)
         elif mode == "full":
-            # Stage 5 / inference stationarity: freeze DG whitening so fast-weight key geometry never drifts
-            self.hippocampus.dg.freeze_whiten(True)
+            # Stage 5 / inference stationarity: freeze v3 DG whitening so fast-weight key geometry never drifts
+            if not self.is_v4_hip:
+                self.hippocampus.dg.freeze_whiten(True)
 
     def count_parameters(self) -> dict[str, int]:
         """Exact trainable parameter breakdown + average active parameters per segment."""
@@ -361,8 +369,9 @@ class DCPAModelFlat(nn.Module):
         compiled.append("carrier_g1.chunk")
         self.carrier_g2.enable_compiled_chunk(**compile_kw)
         compiled.append("carrier_g2.chunk")
-        self.hippocampus.enable_compiled_interleaved_step(self._g2_carrier_step_adapter, **compile_kw)
-        compiled.append("hippocampus.step")
+        if not self.is_v4_hip:
+            self.hippocampus.enable_compiled_interleaved_step(self._g2_carrier_step_adapter, **compile_kw)
+            compiled.append("hippocampus.step")
         if compile_cortical:
             self.cortical.enable_compiled_methods(**compile_kw)
             compiled.append("cortical")
@@ -381,7 +390,8 @@ class DCPAModelFlat(nn.Module):
         self.pmd = unwrap_compiled_module(self.pmd)  # type: ignore[assignment]
         self.carrier_g1.disable_compiled_chunk()
         self.carrier_g2.disable_compiled_chunk()
-        self.hippocampus.disable_compiled_interleaved_step()
+        if not self.is_v4_hip:
+            self.hippocampus.disable_compiled_interleaved_step()
         self.cortical.disable_compiled_methods()
 
     @torch.no_grad()
@@ -515,13 +525,22 @@ class DCPAModelFlat(nn.Module):
             use_checkpoint=use_checkpoint,
         )
 
-        # 3. Carrier G1: free-flowing post-update contractive graph scan
-        g1_scan = self.carrier_g1.forward_scan(
-            x_seq=x1,
-            seg_reset=bridge.seg_reset,
-            seg_valid=bridge.seg_valid,
-            use_checkpoint=use_checkpoint,
-        )
+        # 3. Carrier G1: free-flowing contractive graph scan (stride=1 per-seg v3.3 OR clause-stride v4.0)
+        if cfg.carrier_stride > 1:
+            g1_scan = self.carrier_g1.forward_scan_strided(
+                x_seq=x1,
+                seg_reset=bridge.seg_reset,
+                seg_valid=bridge.seg_valid,
+                stride=cfg.carrier_stride,
+                use_checkpoint=use_checkpoint,
+            )
+        else:
+            g1_scan = self.carrier_g1.forward_scan(
+                x_seq=x1,
+                seg_reset=bridge.seg_reset,
+                seg_valid=bridge.seg_valid,
+                use_checkpoint=use_checkpoint,
+            )
 
         # 4. L2-L3 (post-G1): shared G1 KV graph cross-attention + MoE + optional +32KB semantic ring
         x3, c_kv_sem, aux_post = self.cortical.forward_post_g1(
@@ -532,10 +551,62 @@ class DCPAModelFlat(nn.Module):
             use_checkpoint=use_checkpoint,
         )
 
-        # 5. Carrier G2 (+ R4 causal chunk-interleaved Hippocampus when enabled)
+        # Strictly causal shift of `x3` for prior prediction seed & soft IoR
+        x3_shifted = torch.cat([torch.zeros_like(x3[:, :1, :]), x3[:, :-1, :]], dim=1)
+        x3_prev = torch.where(bridge.seg_reset.unsqueeze(-1), torch.zeros_like(x3_shifted), x3_shifted)
+        bos = self.bos_concept.to(device=device, dtype=x3.dtype).view(1, 1, cfg.d_concept)
+        x_seed = torch.where(bridge.seg_reset.unsqueeze(-1), bos.expand(P, S, -1), x3_prev)
+
+        # 5. Carrier G2 + Hippocampus:
+        #    - v4.0 (`v4_dual_parallel`): completely DECOUPLED! G2 runs independently (clause-stride),
+        #      and Dual-Pathway Parallel Hippocampus runs chunk-parallel Tensor Core WY + Episodic Bank!
+        #    - v3.3 (`v3_sparse_dg`): legacy R4 causal chunk-interleaved `HIPR <-> G2` loop.
         hip_out: Optional[HippocampusInterleavedOut] = None
+        hip_v4_out: Optional[HippocampusV4Out] = None
         write_events: Optional[HippocampusWriteEvents] = None
-        if use_hip:
+        x_seed_pred = x_seed
+
+        if self.is_v4_hip:
+            if cfg.carrier_stride > 1:
+                g2_scan = self.carrier_g2.forward_scan_strided(
+                    x_seq=x3,
+                    seg_reset=bridge.seg_reset,
+                    seg_valid=bridge.seg_valid,
+                    stride=cfg.carrier_stride,
+                    seg_pin_trig=bridge.seg_pin_trig,
+                    seg_unpin_trig=bridge.seg_unpin_trig,
+                    use_checkpoint=use_checkpoint,
+                )
+            else:
+                g2_scan = self.carrier_g2.forward_scan(
+                    x_seq=x3,
+                    seg_reset=bridge.seg_reset,
+                    seg_valid=bridge.seg_valid,
+                    seg_pin_trig=bridge.seg_pin_trig,
+                    seg_unpin_trig=bridge.seg_unpin_trig,
+                    use_checkpoint=use_checkpoint,
+                )
+            if use_hip:
+                hip_v4_out = self.hippocampus.forward_parallel(
+                    x3=x3,
+                    x_seed=x_seed,
+                    f_stem=bridge.f_stem,
+                    sem_norm=bridge.sem_norm,
+                    mean_info=bridge.mean_info,
+                    seg_doc_id=bridge.seg_doc_id,
+                    seg_reset=bridge.seg_reset,
+                    seg_valid=bridge.seg_valid,
+                    use_checkpoint=use_checkpoint,
+                )
+                x_seed_pred = x_seed + hip_v4_out.c_hip_prior
+                loss_dg = hip_v4_out.aux_loss
+                mean_ach = hip_v4_out.mean_salience
+                mean_beta = hip_v4_out.mean_beta
+            else:
+                loss_dg = zero
+                mean_ach = zero
+                mean_beta = zero
+        elif use_hip:
             g2_init = self.carrier_g2.init_state(P, device=device, dtype=x3.dtype)
             hip_out = self.hippocampus.forward_interleaved_with_carrier_g2(
                 x3=x3,
@@ -560,30 +631,35 @@ class DCPAModelFlat(nn.Module):
             mean_ach = hip_out.mean_ach
             mean_beta = hip_out.mean_beta
         else:
-            g2_scan = self.carrier_g2.forward_scan(
-                x_seq=x3,
-                seg_reset=bridge.seg_reset,
-                seg_valid=bridge.seg_valid,
-                seg_pin_trig=bridge.seg_pin_trig,
-                seg_unpin_trig=bridge.seg_unpin_trig,
-                use_checkpoint=use_checkpoint,
-            )
+            if cfg.carrier_stride > 1:
+                g2_scan = self.carrier_g2.forward_scan_strided(
+                    x_seq=x3,
+                    seg_reset=bridge.seg_reset,
+                    seg_valid=bridge.seg_valid,
+                    stride=cfg.carrier_stride,
+                    seg_pin_trig=bridge.seg_pin_trig,
+                    seg_unpin_trig=bridge.seg_unpin_trig,
+                    use_checkpoint=use_checkpoint,
+                )
+            else:
+                g2_scan = self.carrier_g2.forward_scan(
+                    x_seq=x3,
+                    seg_reset=bridge.seg_reset,
+                    seg_valid=bridge.seg_valid,
+                    seg_pin_trig=bridge.seg_pin_trig,
+                    seg_unpin_trig=bridge.seg_unpin_trig,
+                    use_checkpoint=use_checkpoint,
+                )
             loss_dg = zero
             mean_ach = zero
             mean_beta = zero
-
-        # 6. Strictly causal shift of `x3` for prior prediction seed & soft IoR
-        x3_shifted = torch.cat([torch.zeros_like(x3[:, :1, :]), x3[:, :-1, :]], dim=1)
-        x3_prev = torch.where(bridge.seg_reset.unsqueeze(-1), torch.zeros_like(x3_shifted), x3_shifted)
-        bos = self.bos_concept.to(device=device, dtype=x3.dtype).view(1, 1, cfg.d_concept)
-        x_seed = torch.where(bridge.seg_reset.unsqueeze(-1), bos.expand(P, S, -1), x3_prev)
 
         # Ring KV for L4/L6 unified window attention (`c_kv_sem` +32KB default, or shared `f_stem` 0KB)
         ring_kv = bridge.f_stem if (c_kv_sem is None) else c_kv_sem
 
         # 7. L4-L6 (full prior prediction + uncertainty u_n) + L7-L8 (Top-25% / threshold refinement)
         pred_out: CorticalPredOut = self.cortical.forward_predict_and_refine(
-            x_seed=x_seed,
+            x_seed=x_seed_pred,
             x3_prev=x3_prev,
             g2_prior=g2_scan,
             ring_kv=ring_kv,
@@ -602,7 +678,7 @@ class DCPAModelFlat(nn.Module):
             + list(pred_out.expert_counts)
         )
 
-        # 8. Three-way stem confluence: Slow Cortex + HolographicCopyRing + Hippocampus M^{L<-C}
+        # 8. Three-way stem confluence: Slow Cortex + HolographicCopyRing + Hippocampus Expression
         f_slow = self.w_lex_slow(pred_out.z_hat)
         f_copy = self.copy_ring(
             q_state=pred_out.z_hat,
@@ -612,7 +688,14 @@ class DCPAModelFlat(nn.Module):
             seg_end_depth=bridge.seg_end_depth,
         )
         f_cort = f_slow + f_copy
-        if use_hip and write_events is not None:
+        if self.is_v4_hip and use_hip and hip_v4_out is not None:
+            f_hip = self.hippocampus.read_expression_parallel(
+                z_hat=pred_out.z_hat,
+                seg_valid=bridge.seg_valid,
+                cache=hip_v4_out.cache,
+            )
+            f_out_seg = (f_cort.float() + f_hip.float()).to(f_cort.dtype)
+        elif use_hip and write_events is not None:
             f_hip, rho_out = self.hippocampus.read_expression_chunk_triangular(
                 q_concept=pred_out.z_hat,
                 seg_doc_id=bridge.seg_doc_id,
@@ -740,6 +823,7 @@ class DCPAModelFlat(nn.Module):
             g1_scan=g1_scan,
             g2_scan=g2_scan,
             hip_out=hip_out,
+            hip_v4_out=hip_v4_out,
             x3=x3,
             f_out_seg=f_out_seg,
             expert_counts=all_expert_counts,
@@ -784,7 +868,19 @@ class DCPAModelFlat(nn.Module):
             # Initialize strictly O(1) streaming runtime states
             g1_state = self.carrier_g1.init_state(1, device=device, dtype=torch.float32)
             g2_state = self.carrier_g2.init_state(1, device=device, dtype=torch.float32)
-            hip_state = self.hippocampus.init_chunk_state(1, device=device, dtype=torch.float32)
+            g1_clause_state = (
+                self.carrier_g1.init_clause_stream_state(1, device=device, dtype=torch.float32)
+                if cfg.carrier_stride > 1
+                else None
+            )
+            g2_clause_state = (
+                self.carrier_g2.init_clause_stream_state(1, device=device, dtype=torch.float32)
+                if cfg.carrier_stride > 1
+                else None
+            )
+            hip_state = None if self.is_v4_hip else self.hippocampus.init_chunk_state(1, device=device, dtype=torch.float32)
+            hip_v4_state = self.hippocampus.init_state(1, device=device, dtype=torch.float32) if self.is_v4_hip else None
+            hip_v4_chunk_cands: list[dict[str, torch.Tensor]] = []
 
             ring_stem, ring_pos, ring_depth, ring_valid = self.copy_ring.init_ring_state(
                 1, device=device, dtype=torch.float32
@@ -849,21 +945,35 @@ class DCPAModelFlat(nn.Module):
 
                 # (A) Strictly causal `< s` prediction BEFORE absorbing segment `s`
                 x_seed_s = bos if s == 0 else x3_prev
+                if self.is_v4_hip and hip_enabled and hip_v4_state is not None:
+                    c_hip_s = self.hippocampus.step_streaming_read_comprehension(
+                        x_seed_step=x_seed_s,
+                        doc_id=doc0,
+                        reset=reset_s,
+                        state=hip_v4_state,
+                    ).float()
+                    x_seed_pred_s = x_seed_s + c_hip_s
+                else:
+                    x_seed_pred_s = x_seed_s
+
                 ring_kv_pre = ring_stem if ring_sem is None else ring_sem
                 # Post-reset pre-update G2 prior matches batched `Carrier G2` when `s == 0`
-                g2_prior_for_pred = (
-                    self.carrier_g2.init_state(1, device=device, dtype=torch.float32) if s == 0 else g2_state
-                )
-                if s > 0 and bool(unpin_s.item()) and self.carrier_g2.pin_enabled:
-                    g2_prior_for_pred = CarrierGraphState(
-                        slots=g2_state.slots,
-                        edges=g2_state.edges,
-                        occ=g2_state.occ,
-                        slot0_pinned=torch.zeros_like(g2_state.slot0_pinned),
+                if cfg.carrier_stride > 1 and g2_clause_state is not None:
+                    g2_prior_for_pred = self.carrier_g2.get_strided_read_state(g2_clause_state, reset_s)
+                else:
+                    g2_prior_for_pred = (
+                        self.carrier_g2.init_state(1, device=device, dtype=torch.float32) if s == 0 else g2_state
                     )
+                    if s > 0 and bool(unpin_s.item()) and self.carrier_g2.pin_enabled:
+                        g2_prior_for_pred = CarrierGraphState(
+                            slots=g2_state.slots,
+                            edges=g2_state.edges,
+                            occ=g2_state.occ,
+                            slot0_pinned=torch.zeros_like(g2_state.slot0_pinned),
+                        )
 
                 pred_step = self.cortical.step_streaming_predict_and_refine(
-                    x_seed_step=x_seed_s,
+                    x_seed_step=x_seed_pred_s,
                     x3_prev_step=x3_prev,
                     g2_prior_state=g2_prior_for_pred,
                     ring_kv=ring_kv_pre,
@@ -887,8 +997,17 @@ class DCPAModelFlat(nn.Module):
                 ).float()
                 f_cort_s = f_slow_s + f_copy_s
 
-                # Strictly causal expression read from pre-write `hip_state`
-                if hip_enabled:
+                # Strictly causal expression read from pre-write hippocampal state
+                if self.is_v4_hip and hip_enabled and hip_v4_state is not None:
+                    f_hip_s = self.hippocampus.step_streaming_read_expression(
+                        z_hat_step=z_hat_s,
+                        doc_id=doc0,
+                        reset=reset_s,
+                        state=hip_v4_state,
+                    ).float()
+                    rho_s = torch.ones((1,), device=device, dtype=torch.float32)
+                    f_out_s = f_cort_s + f_hip_s
+                elif hip_enabled and hip_state is not None:
                     q_idx, q_val = self.hippocampus.dg.dg_sem(z_hat_s)
                     m_l_pre = torch.zeros_like(hip_state.m_l_base) if s == 0 else hip_state.m_l_base
                     u_sem_pre = torch.zeros_like(hip_state.u_sem) if s == 0 else hip_state.u_sem
@@ -946,12 +1065,22 @@ class DCPAModelFlat(nn.Module):
                     cur_pos=pos_s,
                     cur_end_depth=en_dep_s,
                 ).float()
-                g1_state, g1_post, _, _, _, _ = self.carrier_g1.step_single(
-                    state=g1_state,
-                    x_in=x1_s,
-                    seg_reset=reset_s,
-                    seg_valid=valid_1,
-                )
+                if cfg.carrier_stride > 1 and g1_clause_state is not None:
+                    g1_post = self.carrier_g1.get_strided_read_state(g1_clause_state, reset_s)
+                    g1_clause_state = self.carrier_g1.step_streaming_strided_absorb(
+                        g1_clause_state,
+                        x_in=x1_s,
+                        seg_reset=reset_s,
+                        seg_valid=valid_1,
+                        stride=cfg.carrier_stride,
+                    )
+                else:
+                    g1_state, g1_post, _, _, _, _ = self.carrier_g1.step_single(
+                        state=g1_state,
+                        x_in=x1_s,
+                        seg_reset=reset_s,
+                        seg_valid=valid_1,
+                    )
                 x3_s, c_kv_sem_s = self.cortical.step_streaming_post_g1(
                     x1_step=x1_s,
                     g1_state=g1_post,
@@ -959,7 +1088,48 @@ class DCPAModelFlat(nn.Module):
                 )
                 x3_s = x3_s.float()
 
-                if hip_enabled:
+                if self.is_v4_hip:
+                    g2_prior_slots_list.append(g2_prior_for_pred.slots[0])
+                    if cfg.carrier_stride > 1 and g2_clause_state is not None:
+                        g2_clause_state = self.carrier_g2.step_streaming_strided_absorb(
+                            g2_clause_state,
+                            x_in=x3_s,
+                            seg_reset=reset_s,
+                            seg_valid=valid_1,
+                            stride=cfg.carrier_stride,
+                            pin_trig=pin_s,
+                            unpin_trig=unpin_s,
+                        )
+                    else:
+                        g2_state, _, _, _, _, _ = self.carrier_g2.step_single(
+                            state=g2_state,
+                            x_in=x3_s,
+                            seg_reset=reset_s,
+                            seg_valid=valid_1,
+                            pin_trig=pin_s,
+                            unpin_trig=unpin_s,
+                        )
+                    if hip_enabled and hip_v4_state is not None:
+                        hip_v4_state, cand = self.hippocampus.step_streaming_write_delta(
+                            x3_step=x3_s,
+                            f_stem_step=f_s,
+                            sem_norm_step=sn_s,
+                            mean_info_step=mi_s,
+                            doc_id=doc0,
+                            reset=reset_s,
+                            valid=valid_1,
+                            state=hip_v4_state,
+                        )
+                        max_beta_list.append(cand["beta"][0])
+                        hip_v4_chunk_cands.append(cand)
+                        if (s + 1) % cfg.hip_v4_chunk_size == 0:
+                            hip_v4_state = self.hippocampus.flush_streaming_slot_bank_chunk(
+                                hip_v4_state, hip_v4_chunk_cands
+                            )
+                            hip_v4_chunk_cands.clear()
+                    else:
+                        max_beta_list.append(torch.zeros((), device=device, dtype=torch.float32))
+                elif hip_enabled and hip_state is not None:
                     hip_step = self.hippocampus.step_streaming(
                         x3=x3_s,
                         f_stem=f_s,
@@ -984,15 +1154,27 @@ class DCPAModelFlat(nn.Module):
                     g2_prior_slots_list.append(hip_step.prior_g2_state.slots[0])
                     max_beta_list.append(hip_step.max_beta[0])
                 else:
-                    g2_state, g2_prior_s, _, _, _, _ = self.carrier_g2.step_single(
-                        state=g2_state,
-                        x_in=x3_s,
-                        seg_reset=reset_s,
-                        seg_valid=valid_1,
-                        pin_trig=pin_s,
-                        unpin_trig=unpin_s,
-                    )
-                    g2_prior_slots_list.append(g2_prior_s.slots[0])
+                    if cfg.carrier_stride > 1 and g2_clause_state is not None:
+                        g2_prior_slots_list.append(g2_prior_for_pred.slots[0])
+                        g2_clause_state = self.carrier_g2.step_streaming_strided_absorb(
+                            g2_clause_state,
+                            x_in=x3_s,
+                            seg_reset=reset_s,
+                            seg_valid=valid_1,
+                            stride=cfg.carrier_stride,
+                            pin_trig=pin_s,
+                            unpin_trig=unpin_s,
+                        )
+                    else:
+                        g2_state, g2_prior_s, _, _, _, _ = self.carrier_g2.step_single(
+                            state=g2_state,
+                            x_in=x3_s,
+                            seg_reset=reset_s,
+                            seg_valid=valid_1,
+                            pin_trig=pin_s,
+                            unpin_trig=unpin_s,
+                        )
+                        g2_prior_slots_list.append(g2_prior_s.slots[0])
                     max_beta_list.append(torch.zeros((), device=device, dtype=torch.float32))
 
                 if ring_sem is not None and c_kv_sem_s is not None:
@@ -1029,9 +1211,19 @@ class DCPAModelFlat(nn.Module):
                 "byte_logits": byte_logits_all,
                 "p_seg_end": p_seg_end_all,
                 "charge_e": charge_e_all,
-                "final_m_c": hip_state.m_c_base[0],
-                "final_m_l": hip_state.m_l_base[0],
-                "final_u_lex": hip_state.u_lex[0],
+                **(
+                    {
+                        "final_delta_m": hip_v4_state.delta_m[0],
+                        "final_slot_keys": hip_v4_state.slot_keys[0],
+                        "final_slot_vals": hip_v4_state.slot_vals[0],
+                    }
+                    if (self.is_v4_hip and hip_v4_state is not None)
+                    else {
+                        "final_m_c": hip_state.m_c_base[0],
+                        "final_m_l": hip_state.m_l_base[0],
+                        "final_u_lex": hip_state.u_lex[0],
+                    }
+                ),
             }
         finally:
             self.train(was_training)

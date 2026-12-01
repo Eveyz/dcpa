@@ -32,6 +32,7 @@ from dcpa.interfaces import (
     CarrierGradGuardMode,
     CarrierGraphState,
     CarrierScanOut,
+    ClauseCarrierStreamState,
     DCPAFlatConfig,
 )
 from dcpa.ops.fp32 import fp32_island
@@ -430,6 +431,7 @@ class ContractiveGraphCarrier(nn.Module):
         unpin_trig: Optional[torch.Tensor] = None,
         return_slot_info: bool = False,
         allow_inplace: bool = False,
+        force_return_post: bool = False,
     ) -> tuple[Any, ...]:
         P, D = u_in_f.shape
         K = self.k_slots
@@ -836,7 +838,7 @@ class ContractiveGraphCarrier(nn.Module):
             occ=occ_next,
             slot0_pinned=pinned_next,
         )
-        out_state = prior_state if self.return_prior else next_state
+        out_state = next_state if force_return_post else (prior_state if self.return_prior else next_state)
         if return_slot_info:
             is_assim = g_assim.squeeze(-1) >= 0.5
             is_merge = (~is_assim) & (sigma_full >= 0.5)
@@ -931,6 +933,7 @@ class ContractiveGraphCarrier(nn.Module):
         valid_chunk: torch.Tensor,
         pin_chunk: Optional[torch.Tensor] = None,
         unpin_chunk: Optional[torch.Tensor] = None,
+        force_return_post: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1008,6 +1011,7 @@ class ContractiveGraphCarrier(nn.Module):
                 unpin_trig=u_t,
                 # Keep `slots_pre` immutable here because it is returned as `et_t` (`evict_target_seq`)!
                 allow_inplace=False,
+                force_return_post=force_return_post,
             )
             slots_arr[t] = out_t.slots
             edges_arr[t] = out_t.edges
@@ -1073,6 +1077,7 @@ class ContractiveGraphCarrier(nn.Module):
         valid_chunk: torch.Tensor,
         pin_chunk: Optional[torch.Tensor],
         unpin_chunk: Optional[torch.Tensor],
+        force_return_post: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1093,7 +1098,16 @@ class ContractiveGraphCarrier(nn.Module):
             else self._forward_chunk_preproj
         )
         s_seq, e_seq, o_seq, nxt, ew_seq, et_seq, ew_num, ew_den = chunk_fn(
-            st, u_in_chunk, e_in_src_chunk, e_in_dst_chunk, lam_in_chunk, reset_chunk, valid_chunk, pin_chunk, unpin_chunk
+            st,
+            u_in_chunk,
+            e_in_src_chunk,
+            e_in_dst_chunk,
+            lam_in_chunk,
+            reset_chunk,
+            valid_chunk,
+            pin_chunk,
+            unpin_chunk,
+            force_return_post,
         )
         return (
             s_seq,
@@ -1120,6 +1134,7 @@ class ContractiveGraphCarrier(nn.Module):
         hip_inject: Optional[torch.Tensor] = None,
         chunk_size: Optional[int] = None,
         use_checkpoint: bool = False,
+        force_return_post: bool = False,
     ) -> CarrierScanOut:
         """Chunked outer loop over `S // c_scan` static chunks returning frozen `CarrierScanOut`."""
         P, S, _ = x_seq.shape
@@ -1203,12 +1218,13 @@ class ContractiveGraphCarrier(nn.Module):
                     vc,
                     pc,
                     uc,
+                    force_return_post,
                     use_reentrant=False,
                 )
                 cur = CarrierGraphState(slots=ns, edges=ne, occ=no, slot0_pinned=npin)
             else:
                 s_seq, e_seq, o_seq, cur, ew_seq, et_seq, ew_num, ew_den = chunk_fn(
-                    cur, u_c, es_c, ed_c, lm_c, rc, vc, pc, uc
+                    cur, u_c, es_c, ed_c, lm_c, rc, vc, pc, uc, force_return_post
                 )
 
             slots_chunks[ci] = s_seq
@@ -1236,6 +1252,240 @@ class ContractiveGraphCarrier(nn.Module):
             evict_weight=evict_weight,
             evict_target=evict_target,
             empty_write_rate=empty_write_rate,
+        )
+
+    # ------------------------------------------------------------------
+    # DCPA v4.0 Hierarchical Clause-Stride Carrier (`carrier_stride > 1`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_clause_chunk_size(s_clauses: int, max_chunk: int) -> int:
+        c = min(int(s_clauses), int(max_chunk))
+        while c > 1 and (s_clauses % c) != 0:
+            c -= 1
+        return max(1, c)
+
+    def forward_scan_strided(
+        self,
+        x_seq: torch.Tensor,
+        seg_reset: torch.Tensor,
+        seg_valid: torch.Tensor,
+        *,
+        stride: int,
+        init_state: Optional[CarrierGraphState] = None,
+        seg_pin_trig: Optional[torch.Tensor] = None,
+        seg_unpin_trig: Optional[torch.Tensor] = None,
+        chunk_size: Optional[int] = None,
+        use_checkpoint: bool = False,
+    ) -> CarrierScanOut:
+        """Strictly causal Clause-Stride Carrier scan: cuts serial depth by `stride` (e.g. 8x).
+
+        Every segment `(c, r)` in clause `c` reads the carrier state from the end of clause `c - 1`
+        (or clean `init_state` if `c == 0` or a document reset occurred at/before `r` in clause `c`),
+        guaranteeing ZERO future leakage and exact parity with O(1) streaming `step_streaming_strided_*`.
+        """
+        R = int(stride)
+        if R <= 1:
+            return self.forward_scan(
+                x_seq=x_seq,
+                seg_reset=seg_reset,
+                seg_valid=seg_valid,
+                init_state=init_state,
+                seg_pin_trig=seg_pin_trig,
+                seg_unpin_trig=seg_unpin_trig,
+                chunk_size=chunk_size,
+                use_checkpoint=use_checkpoint,
+            )
+
+        P, S, D = x_seq.shape
+        if S % R != 0:
+            raise ValueError(f"Sequence length S={S} must be divisible by carrier_stride={R}")
+        S_c = S // R
+        dev = x_seq.device
+        orig_dtype = x_seq.dtype
+        K = self.k_slots
+        d_r = self.d_r
+
+        valid_c = seg_valid.view(P, S_c, R)
+        reset_c = (seg_reset & seg_valid).view(P, S_c, R)
+        doc_grp = reset_c.to(torch.int32).cumsum(dim=2)  # [P, S_c, R]
+        final_grp = doc_grp[:, :, -1:]                   # [P, S_c, 1]
+        pool_mask = valid_c & (doc_grp == final_grp)     # [P, S_c, R] only pool final active doc in clause
+
+        clause_valid = pool_mask.any(dim=2)              # [P, S_c]
+        clause_reset = reset_c.any(dim=2)                # [P, S_c]
+        pool_f = pool_mask.to(torch.float32)
+        clause_x = (
+            (x_seq.view(P, S_c, R, D).float() * pool_f.unsqueeze(-1)).sum(dim=2)
+            / pool_f.sum(dim=2, keepdim=True).clamp_min(1.0)
+        ).to(orig_dtype)
+
+        clause_pin = (
+            None
+            if seg_pin_trig is None
+            else (seg_pin_trig.view(P, S_c, R) & pool_mask).any(dim=2)
+        )
+        clause_unpin = (
+            None
+            if seg_unpin_trig is None
+            else (seg_unpin_trig.view(P, S_c, R) & pool_mask).any(dim=2)
+        )
+
+        eff_c = self._resolve_clause_chunk_size(S_c, self.c_scan if chunk_size is None else int(chunk_size))
+        clause_scan = self.forward_scan(
+            x_seq=clause_x,
+            seg_reset=clause_reset,
+            seg_valid=clause_valid,
+            init_state=init_state,
+            seg_pin_trig=clause_pin,
+            seg_unpin_trig=clause_unpin,
+            chunk_size=eff_c,
+            use_checkpoint=use_checkpoint,
+            force_return_post=True,
+        )
+
+        # Build strictly causal pre-clause state `[init, post_0, post_1, ..., post_{S_c-2}]`
+        init_st = self.init_state(P, device=dev, dtype=orig_dtype) if init_state is None else init_state
+        prev_slots = torch.cat([init_st.slots.unsqueeze(1), clause_scan.slots_seq[:, :-1]], dim=1)  # [P, S_c, K, D]
+        prev_edges = torch.cat([init_st.edges.unsqueeze(1), clause_scan.edges_seq[:, :-1]], dim=1)  # [P, S_c, K, K, d_r]
+        prev_occ = torch.cat([init_st.occ.unsqueeze(1), clause_scan.occ_seq[:, :-1]], dim=1)        # [P, S_c, K]
+
+        # Broadcast [P, S_c, ...] -> [P, S_c, R, ...] via zero-copy expand (zero repeat_interleave)
+        # Segments at/after a mid-clause doc reset (`doc_grp > 0`) see clean `init_st`!
+        use_prev = doc_grp == 0  # [P, S_c, R]
+        init_s_b = init_st.slots.view(P, 1, 1, K, D).expand(P, S_c, R, K, D)
+        init_e_b = init_st.edges.view(P, 1, 1, K, K, d_r).expand(P, S_c, R, K, K, d_r)
+        init_o_b = init_st.occ.view(P, 1, 1, K).expand(P, S_c, R, K)
+
+        slots_exp = torch.where(
+            use_prev.view(P, S_c, R, 1, 1),
+            prev_slots.unsqueeze(2).expand(P, S_c, R, K, D),
+            init_s_b,
+        ).reshape(P, S, K, D)
+        edges_exp = torch.where(
+            use_prev.view(P, S_c, R, 1, 1, 1),
+            prev_edges.unsqueeze(2).expand(P, S_c, R, K, K, d_r),
+            init_e_b,
+        ).reshape(P, S, K, K, d_r)
+        occ_exp = torch.where(
+            use_prev.view(P, S_c, R, 1),
+            prev_occ.unsqueeze(2).expand(P, S_c, R, K),
+            init_o_b,
+        ).reshape(P, S, K)
+
+        return CarrierScanOut(
+            slots_seq=slots_exp,
+            edges_seq=edges_exp,
+            occ_seq=occ_exp,
+            final_state=clause_scan.final_state,
+            evict_weight=None,
+            evict_target=None,
+            empty_write_rate=clause_scan.empty_write_rate,
+        )
+
+    @torch.no_grad()
+    def init_clause_stream_state(
+        self,
+        P: int,
+        device: Optional[torch.device] = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> ClauseCarrierStreamState:
+        dev = self.init_slots_raw.device if device is None else device
+        return ClauseCarrierStreamState(
+            carrier_state=self.init_state(P, device=dev, dtype=dtype),
+            clause_sum=torch.zeros((P, self.d_concept), device=dev, dtype=torch.float32),
+            clause_count=torch.zeros((P,), device=dev, dtype=torch.int32),
+            clause_pin_any=torch.zeros((P,), device=dev, dtype=torch.bool),
+            clause_unpin_any=torch.zeros((P,), device=dev, dtype=torch.bool),
+            clause_reset_any=torch.zeros((P,), device=dev, dtype=torch.bool),
+            seg_in_clause=0,
+        )
+
+    @torch.no_grad()
+    def get_strided_read_state(
+        self,
+        stream_state: ClauseCarrierStreamState,
+        seg_reset: torch.Tensor,  # [P] bool
+    ) -> CarrierGraphState:
+        """Return exact strictly-causal carrier state visible to current segment `s` (branchless, zero `.item()`)."""
+        cur = stream_state.carrier_state
+        P = int(cur.slots.shape[0])
+        has_reset = stream_state.clause_reset_any | seg_reset.bool()
+        init_st = self.init_state(P, device=cur.slots.device, dtype=cur.slots.dtype)
+        m_s = has_reset.view(P, 1, 1)
+        m_e = has_reset.view(P, 1, 1, 1)
+        m_o = has_reset.view(P, 1)
+        return CarrierGraphState(
+            slots=torch.where(m_s, init_st.slots, cur.slots),
+            edges=torch.where(m_e, init_st.edges, cur.edges),
+            occ=torch.where(m_o, init_st.occ, cur.occ),
+            slot0_pinned=torch.where(has_reset, init_st.slot0_pinned, cur.slot0_pinned),
+        )
+
+    @torch.no_grad()
+    def step_streaming_strided_absorb(
+        self,
+        stream_state: ClauseCarrierStreamState,
+        x_in: torch.Tensor,
+        seg_reset: torch.Tensor,
+        seg_valid: torch.Tensor,
+        *,
+        stride: int,
+        pin_trig: Optional[torch.Tensor] = None,
+        unpin_trig: Optional[torch.Tensor] = None,
+    ) -> ClauseCarrierStreamState:
+        """Absorb one segment into the O(1) clause accumulator and step carrier once every `stride` segments."""
+        P = int(x_in.shape[0])
+        dev = x_in.device
+        R = max(1, int(stride))
+        valid_b = seg_valid.bool()
+        reset_b = seg_reset.bool() & valid_b
+        pin_b = torch.zeros((P,), device=dev, dtype=torch.bool) if pin_trig is None else (pin_trig.bool() & valid_b)
+        unpin_b = torch.zeros((P,), device=dev, dtype=torch.bool) if unpin_trig is None else (unpin_trig.bool() & valid_b)
+
+        # Reset clause accumulator if a new document starts at this segment
+        c_sum = torch.where(reset_b.unsqueeze(-1), torch.zeros_like(stream_state.clause_sum), stream_state.clause_sum)
+        c_cnt = torch.where(reset_b, torch.zeros_like(stream_state.clause_count), stream_state.clause_count)
+        c_pin = torch.where(reset_b, torch.zeros_like(stream_state.clause_pin_any), stream_state.clause_pin_any)
+        c_unp = torch.where(reset_b, torch.zeros_like(stream_state.clause_unpin_any), stream_state.clause_unpin_any)
+        c_rst = stream_state.clause_reset_any | reset_b
+
+        c_sum = torch.where(valid_b.unsqueeze(-1), c_sum + x_in.float(), c_sum)
+        c_cnt = torch.where(valid_b, c_cnt + 1, c_cnt)
+        c_pin = c_pin | pin_b
+        c_unp = c_unp | unpin_b
+
+        next_pos = stream_state.seg_in_clause + 1
+        if next_pos < R:
+            return ClauseCarrierStreamState(
+                carrier_state=stream_state.carrier_state,
+                clause_sum=c_sum,
+                clause_count=c_cnt,
+                clause_pin_any=c_pin,
+                clause_unpin_any=c_unp,
+                clause_reset_any=c_rst,
+                seg_in_clause=next_pos,
+            )
+
+        # Clause boundary reached: run ONE carrier step on pooled proposition mean!
+        clause_valid = c_cnt > 0
+        clause_x = (c_sum / c_cnt.to(torch.float32).clamp_min(1.0).unsqueeze(-1)).to(x_in.dtype)
+        next_carrier, _, _, _, _, _ = self.step_single(
+            state=stream_state.carrier_state,
+            x_in=clause_x,
+            seg_reset=c_rst,
+            seg_valid=clause_valid,
+            pin_trig=c_pin if self.pin_enabled else None,
+            unpin_trig=c_unp if self.pin_enabled else None,
+        )
+        return ClauseCarrierStreamState(
+            carrier_state=next_carrier,
+            clause_sum=torch.zeros_like(c_sum),
+            clause_count=torch.zeros_like(c_cnt),
+            clause_pin_any=torch.zeros_like(c_pin),
+            clause_unpin_any=torch.zeros_like(c_unp),
+            clause_reset_any=torch.zeros_like(c_rst),
+            seg_in_clause=0,
         )
 
 

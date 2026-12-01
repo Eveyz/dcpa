@@ -103,8 +103,12 @@ def build_flat_config_from_yaml(raw: dict[str, Any], preset_override: Optional[s
     preset_name = (preset_override or str(raw.get("preset", "flat_48m"))).strip()
     if preset_name == "flat_micro":
         base = DCPAFlatConfig.flat_micro()
+    elif preset_name == "flat_micro_v4":
+        base = DCPAFlatConfig.flat_micro_v4()
     elif preset_name == "flat_48m":
         base = DCPAFlatConfig.flat_48m()
+    elif preset_name == "flat_48m_v4":
+        base = DCPAFlatConfig.flat_48m_v4()
     elif preset_name == "flat_206m":
         base = DCPAFlatConfig.flat_206m()
     elif preset_name in ("flat_300m", "flat_300m_16l"):
@@ -577,7 +581,16 @@ def main() -> None:
 
 def _train_main(args: argparse.Namespace, *, dist_ctx: DistContext, run_t0: float) -> None:
     raw_yaml = load_yaml_config(args.config)
-    preset = "flat_micro" if args.smoke else args.preset
+    if args.smoke:
+        if args.preset in ("flat_micro", "flat_micro_v4"):
+            preset = args.preset
+        else:
+            is_v4_yaml = str(raw_yaml.get("model", {}).get("hippocampus_mode", "")).strip() == "v4_dual_parallel" or (
+                str(raw_yaml.get("preset", "")).strip().endswith("_v4")
+            )
+            preset = "flat_micro_v4" if is_v4_yaml else "flat_micro"
+    else:
+        preset = args.preset
     cfg = build_flat_config_from_yaml(raw_yaml, preset_override=preset)
     if args.use_local_window_layers is not None:
         cfg.use_local_window_layers = args.use_local_window_layers == "true"

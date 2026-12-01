@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -45,6 +46,7 @@ from utils.distributed import (
     all_reduce_metrics_dict,
     broadcast_model_state,
     cleanup_distributed_context,
+    dist_barrier,
     init_distributed_context,
     sync_bool_any,
     sync_tensor_avg_,
@@ -117,18 +119,21 @@ def save_checkpoint(
     step: int,
     cfg: DCPAV5Config,
     tag: str = "latest",
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / f"ckpt_{tag}.pt"
-    torch.save(
-        {
-            "step": step,
-            "config": cfg.to_dict(),
-            "model": get_clean_state_dict(model),
-            "optimizer": optimizer.state_dict(),
-        },
-        ckpt_path,
-    )
+    tmp_path = out_dir / f".ckpt_{tag}.pt.tmp"
+    payload: dict[str, Any] = {
+        "step": step,
+        "config": cfg.to_dict(),
+        "model": get_clean_state_dict(model),
+        "optimizer": optimizer.state_dict(),
+    }
+    if scaler is not None and scaler.is_enabled():
+        payload["grad_scaler"] = scaler.state_dict()
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, ckpt_path)
     cfg.save_json(out_dir / "config.json")
     return ckpt_path
 
@@ -148,7 +153,7 @@ def evaluate_bpb(
         if n >= num_batches:
             break
         batch_dev = batch.to(device, non_blocking=(device.type == "cuda"))
-        with amp_autocast(device, dtype=amp_dtype):
+        with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
             out = model(batch_dev, use_checkpoint=False)
         m = out.materialize_metrics()
         for k, v in m.items():
@@ -158,32 +163,11 @@ def evaluate_bpb(
     return {f"val_{k}": v / max(n, 1) for k, v in totals.items()}
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="DCPA v5 Minimalist Parallel 1-Stage Trainer")
-    ap.add_argument("--config", type=str, default="configs/v5/dcpa_v5_48m.yaml")
-    ap.add_argument("--preset", type=str, default=None)
-    ap.add_argument("--data-dir", type=str, default="artifacts/data")
-    ap.add_argument("--out-dir", type=str, default="artifacts/v5_run")
-    ap.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or path to checkpoint .pt")
-    ap.add_argument("--total-steps", type=int, default=None)
-    ap.add_argument("--grad-accum", type=int, default=None)
-    ap.add_argument("--amp", type=str, default=None, choices=("auto", "fp32", "bf16", "fp16"))
-    ap.add_argument("--grid-lanes", type=int, default=None)
-    ap.add_argument("--grid-bytes", type=int, default=None)
-    ap.add_argument("--grid-segs", type=int, default=None)
-    ap.add_argument("--max-wall-hours", type=float, default=0.0, help="Graceful checkpoint & exit before timeout (e.g. 10.5 on Kaggle)")
-    ap.add_argument("--wandb", dest="wandb", action="store_true", default=None)
-    ap.add_argument("--no-wandb", dest="wandb", action="store_false")
-    ap.add_argument("--wandb-project", type=str, default=None)
-    ap.add_argument("--compile", action="store_true", default=None)
-    ap.add_argument("--no-compile", dest="compile", action="store_false")
-    ap.add_argument("--grad-checkpoint", action="store_true", default=None)
-    ap.add_argument("--smoke", action="store_true", help="Fast synthetic 4-step end-to-end smoke test")
-    ap.add_argument("--seed", type=int, default=42)
-    args = ap.parse_args()
-
-    dist_ctx, dist_inited = init_distributed_context()
-    device = get_device()
+def _run_training(args: argparse.Namespace, dist_ctx) -> None:
+    if dist_ctx.is_distributed and dist_ctx.backend == "nccl":
+        device = torch.device("cuda", dist_ctx.local_rank)
+    else:
+        device = get_device(preferred=args.device)
     seed_everything(args.seed + dist_ctx.rank)
 
     if args.smoke and args.preset is None:
@@ -210,7 +194,11 @@ def main() -> None:
         configure_cuda_tf32(device)
 
     amp_mode = args.amp if args.amp is not None else str(hw_cfg.get("amp", "auto"))
-    amp_dtype = resolve_amp_dtype(device, amp_mode=amp_mode)
+    amp_dtype = None if args.smoke else resolve_amp_dtype(device, amp_mode=amp_mode)
+    use_bf16 = bool(amp_dtype == torch.bfloat16)
+    use_fp16 = bool(amp_dtype == torch.float16 and device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", init_scale=16384.0, enabled=use_fp16)
+
     total_steps = 4 if args.smoke else int(args.total_steps or tr_cfg.get("total_steps", 10000))
     warmup_steps = 1 if args.smoke else int(tr_cfg.get("warmup_steps", 400))
     decay_frac = float(tr_cfg.get("wsd_decay_fraction", 0.18))
@@ -220,9 +208,13 @@ def main() -> None:
     use_compile = bool(hw_cfg.get("compile_model", False) if args.compile is None else args.compile) and (not args.smoke)
     eval_every = 2 if args.smoke else int(tr_cfg.get("eval_every_steps", 500))
     save_every = 4 if args.smoke else int(tr_cfg.get("save_every_steps", 1000))
+    log_every = max(1, int((raw.get("wandb") or {}).get("log_every_steps", 10)))
 
     model = DCPAModelV5(cfg).to(device)
-    optimizer = torch.optim.AdamW(model.parameter_groups(), betas=(0.9, 0.95), eps=1e-8)
+    opt_kw: dict[str, Any] = {"betas": (0.9, 0.95), "eps": 1e-8}
+    if device.type == "cuda":
+        opt_kw["fused"] = True
+    optimizer = torch.optim.AdamW(model.parameter_groups(), **opt_kw)
 
     # Auto-resume from existing v5 checkpoint when available
     out_dir = Path(args.out_dir)
@@ -242,9 +234,15 @@ def main() -> None:
         model.load_state_dict(ck["model"], strict=True)
         if "optimizer" in ck:
             optimizer.load_state_dict(ck["optimizer"])
+        if use_fp16 and isinstance(ck.get("grad_scaler"), dict) and ck["grad_scaler"]:
+            try:
+                scaler.load_state_dict(ck["grad_scaler"])
+            except Exception as sc_exc:
+                if dist_ctx.is_primary:
+                    print(f"[Resume][WARN] GradScaler state skipped ({sc_exc})", flush=True)
         start_step = int(ck.get("step", 0))
         if dist_ctx.is_primary:
-            print(f"[Resume] Loaded v5 checkpoint {resume_path} at step {start_step}")
+            print(f"[Resume] Loaded v5 checkpoint {resume_path} at step {start_step}", flush=True)
 
     if dist_ctx.world_size > 1:
         broadcast_model_state(model, dist_ctx)
@@ -256,7 +254,8 @@ def main() -> None:
             f"[DCPA v5] {raw.get('experiment_name', 'v5')} | device={device} | world={dist_ctx.world_size} | "
             f"amp={amp_dtype or 'fp32'} | grid=[P={cfg.grid_lanes},T={cfg.grid_bytes},S={cfg.grid_segs}] | "
             f"params={p_stats['trainable_total']:,} (active={p_stats['active_avg_per_patch']:,}) | "
-            f"O(1) state={state_kb:.1f} KB/stream"
+            f"O(1) state={state_kb:.1f} KB/stream",
+            flush=True,
         )
 
     if use_compile and device.type == "cuda" and hasattr(torch, "compile"):
@@ -295,22 +294,30 @@ def main() -> None:
                         grid_lanes=cfg.grid_lanes,
                         grid_bytes=cfg.grid_bytes,
                         domain_weights=dom_w or None,
-                        seed=args.seed + 12345,
+                        seed=args.seed + 12345 + dist_ctx.rank * 997,
                     )
                 )
         else:
             def val_iter_fn():
-                yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 999)
+                yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 999 + dist_ctx.rank * 997)
     else:
         step_counter = [0]
 
         def next_batch_cpu() -> StaticGridBatch:
             step_counter[0] += 1
-            return make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + step_counter[0])
+            return make_synthetic_batch(
+                cfg.grid_lanes,
+                cfg.grid_bytes,
+                args.seed + dist_ctx.rank * 100003 + step_counter[0],
+            )
 
         def val_iter_fn():
             for i in range(2):
-                yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 10000 + i)
+                yield make_synthetic_batch(
+                    cfg.grid_lanes,
+                    cfg.grid_bytes,
+                    args.seed + 10000 + dist_ctx.rank * 997 + i,
+                )
 
     prefetcher = AsyncBatchPrefetcher(device=device, enabled=(device.type == "cuda"))
     prefetcher.prefetch(next_batch_cpu)
@@ -333,6 +340,8 @@ def main() -> None:
     bytes_per_step = cfg.grid_lanes * cfg.grid_bytes * grad_accum * dist_ctx.world_size
     t_run_start = time.perf_counter()
     t_log = t_run_start
+    steps_since_log = 0
+    last_completed_step = start_step
     max_wall_sec = float(args.max_wall_hours) * 3600.0 if args.max_wall_hours > 0.0 else 0.0
 
     for step in range(start_step, total_steps):
@@ -349,10 +358,13 @@ def main() -> None:
             if micro + 1 < grad_accum or step + 1 < total_steps:
                 prefetcher.prefetch(next_batch_cpu)
 
-            with amp_autocast(device, dtype=amp_dtype):
+            with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
                 out = model(batch_dev, use_checkpoint=use_ckpt)
                 scaled_loss = out.loss_total / float(grad_accum)
-            scaled_loss.backward()
+            if use_fp16:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
             last_out = out
 
             if accum_counts is None:
@@ -362,25 +374,43 @@ def main() -> None:
                     accum_counts[i] = accum_counts[i] + c.detach()
 
         if dist_ctx.world_size > 1:
-            all_reduce_gradients_coalesced(model, dist_ctx)
+            all_reduce_gradients_coalesced(
+                list(model.parameters()),
+                dist_ctx,
+                use_bf16_comm=use_bf16,
+            )
             if accum_counts is not None:
                 for c in accum_counts:
                     sync_tensor_avg_(c, dist_ctx)
 
+        if use_fp16:
+            scaler.unscale_(optimizer)
+
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm))
-        optimizer.step()
+        if use_fp16:
+            scale_before = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+            opt_stepped = scaler.get_scale() >= scale_before
+        else:
+            optimizer.step()
+            opt_stepped = True
 
         assert last_out is not None
         raw_model = getattr(model, "_orig_mod", model)
-        raw_model.post_optimizer_step(last_out, expert_counts_override=accum_counts)
+        if opt_stepped:
+            raw_model.post_optimizer_step(last_out, expert_counts_override=accum_counts)
 
-        if (step + 1) % max(1, int((raw.get("wandb") or {}).get("log_every_steps", 10))) == 0 or step == 0 or args.smoke:
+        steps_since_log += 1
+        last_completed_step = step + 1
+
+        if (step + 1) % log_every == 0 or step == start_step or (step + 1) == total_steps or args.smoke:
             synchronize(device)
             dt = max(time.perf_counter() - t_log, 1e-6)
             metrics = last_out.materialize_metrics()
             if dist_ctx.world_size > 1:
-                metrics = all_reduce_metrics_dict(metrics, dist_ctx)
-            kb_s = (bytes_per_step / 1024.0) / dt
+                metrics = all_reduce_metrics_dict(metrics, dist_ctx, device)
+            kb_s = (bytes_per_step * steps_since_log / 1024.0) / dt
             metrics["grad_norm"] = grad_norm
             metrics["lr"] = optimizer.param_groups[0]["lr"]
             metrics["kb_per_sec"] = kb_s
@@ -388,7 +418,8 @@ def main() -> None:
                 print(
                     f"step {step + 1:5d}/{total_steps} | loss={metrics['loss_total']:.4f} "
                     f"bpb={metrics['bpb']:.3f} rate={metrics['boundary_rate']:.3f} "
-                    f"ovf={metrics['overflow_byte_ratio']:.4f} gnorm={grad_norm:.2f} | {kb_s:.1f} KB/s"
+                    f"ovf={metrics['overflow_byte_ratio']:.4f} gnorm={grad_norm:.2f} | {kb_s:.1f} KB/s",
+                    flush=True,
                 )
                 tracker.log_train_step(
                     step=step + 1,
@@ -405,33 +436,76 @@ def main() -> None:
                     total_steps=total_steps,
                 )
             t_log = time.perf_counter()
+            steps_since_log = 0
 
-        if (step + 1) % eval_every == 0:
+        if (step + 1) % eval_every == 0 or (step + 1) == total_steps:
             val_m = evaluate_bpb(raw_model, val_iter_fn, device, amp_dtype, num_batches=2 if args.smoke else 8)
+            if dist_ctx.world_size > 1:
+                val_m = all_reduce_metrics_dict(val_m, dist_ctx, device)
             if dist_ctx.is_primary:
-                print(f"  [eval @ {step + 1}] " + " ".join(f"{k}={v:.4f}" for k, v in val_m.items()))
+                print(
+                    f"  [eval @ {step + 1}] " + " ".join(f"{k}={v:.4f}" for k, v in val_m.items()),
+                    flush=True,
+                )
 
         if dist_ctx.is_primary and (step + 1) % save_every == 0:
-            ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest")
-            print(f"  [saved] {ckpt}")
+            ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
+            print(f"  [saved] {ckpt}", flush=True)
 
         if max_wall_sec > 0.0:
             local_hit = (time.perf_counter() - t_run_start) >= max_wall_sec
             hit = sync_bool_any(local_hit, dist_ctx, device) if dist_ctx.world_size > 1 else local_hit
             if hit:
                 if dist_ctx.is_primary:
-                    ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest")
-                    print(f"[WallClock] Reached {args.max_wall_hours:.2f}h limit at step {step + 1}; saved {ckpt} and exiting cleanly.")
+                    ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
+                    print(
+                        f"[WallClock] Reached {args.max_wall_hours:.2f}h limit at step {step + 1}; saved {ckpt} and exiting cleanly.",
+                        flush=True,
+                    )
                 break
 
-    final_step = min(total_steps, (step + 1) if start_step < total_steps else start_step)
+    final_step = min(total_steps, last_completed_step)
     if dist_ctx.is_primary:
-        save_checkpoint(out_dir, getattr(model, "_orig_mod", model), optimizer, final_step, cfg, tag="latest")
+        raw_model = getattr(model, "_orig_mod", model)
+        save_checkpoint(out_dir, raw_model, optimizer, final_step, cfg, tag="latest", scaler=scaler)
         if final_step >= total_steps:
-            save_checkpoint(out_dir, getattr(model, "_orig_mod", model), optimizer, final_step, cfg, tag="final")
+            save_checkpoint(out_dir, raw_model, optimizer, final_step, cfg, tag="final", scaler=scaler)
         (out_dir / "summary.json").write_text(json.dumps(p_stats, indent=2), encoding="utf-8")
     tracker.finish()
-    cleanup_distributed_context(dist_inited)
+    if dist_ctx.world_size > 1:
+        dist_barrier(dist_ctx)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="DCPA v5 Minimalist Parallel 1-Stage Trainer")
+    ap.add_argument("--config", type=str, default="configs/v5/dcpa_v5_48m.yaml")
+    ap.add_argument("--preset", type=str, default=None)
+    ap.add_argument("--device", type=str, default="auto", help="auto | cuda | cuda:N | mps | cpu")
+    ap.add_argument("--data-dir", type=str, default="artifacts/data")
+    ap.add_argument("--out-dir", type=str, default="artifacts/v5_run")
+    ap.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or path to checkpoint .pt")
+    ap.add_argument("--total-steps", type=int, default=None)
+    ap.add_argument("--grad-accum", type=int, default=None)
+    ap.add_argument("--amp", type=str, default=None, choices=("auto", "fp32", "bf16", "fp16"))
+    ap.add_argument("--grid-lanes", type=int, default=None)
+    ap.add_argument("--grid-bytes", type=int, default=None)
+    ap.add_argument("--grid-segs", type=int, default=None)
+    ap.add_argument("--max-wall-hours", type=float, default=0.0, help="Graceful checkpoint & exit before timeout (e.g. 10.5 on Kaggle)")
+    ap.add_argument("--wandb", dest="wandb", action="store_true", default=None)
+    ap.add_argument("--no-wandb", dest="wandb", action="store_false")
+    ap.add_argument("--wandb-project", type=str, default=None)
+    ap.add_argument("--compile", action="store_true", default=None)
+    ap.add_argument("--no-compile", dest="compile", action="store_false")
+    ap.add_argument("--grad-checkpoint", action="store_true", default=None)
+    ap.add_argument("--smoke", action="store_true", help="Fast synthetic 4-step end-to-end smoke test")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    dist_ctx, dist_inited = init_distributed_context(preferred_device=args.device)
+    try:
+        _run_training(args, dist_ctx)
+    finally:
+        cleanup_distributed_context(dist_inited)
 
 
 if __name__ == "__main__":

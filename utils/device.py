@@ -427,19 +427,20 @@ def resolve_amp_dtype(
 
 def amp_autocast(
     device: torch.device,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: Optional[torch.dtype] = torch.bfloat16,
     enabled: bool = True,
 ) -> ContextManager[Any]:
     """Cross-platform AMP autocast context manager.
 
     Strictly activates `torch.amp.autocast('cuda', ...)` only when `device.type == 'cuda'`.
-    When `enabled=False` on CUDA, explicitly returns `torch.amp.autocast(device_type='cuda', enabled=False)`
-    so nested float32 precision islands genuinely override an outer bfloat16 autocast block.
-    Safely falls back to `contextlib.nullcontext()` (pure float32) on T4, MPS, and CPU.
+    When `enabled=False` or `dtype is None` on CUDA, explicitly returns
+    `torch.amp.autocast(device_type='cuda', enabled=False)` so nested float32 precision islands
+    genuinely override an outer autocast block and `dtype=None` never silently falls back to unscaled FP16.
+    Safely falls back to `contextlib.nullcontext()` (pure float32) on MPS and CPU.
     """
     if device.type != "cuda" or not is_cuda_available():
         return contextlib.nullcontext()
-    if not enabled:
+    if not enabled or dtype is None:
         return torch.amp.autocast(device_type="cuda", enabled=False)
     if dtype == torch.bfloat16 and not _cuda_supports_native_bf16(device):
         return contextlib.nullcontext()

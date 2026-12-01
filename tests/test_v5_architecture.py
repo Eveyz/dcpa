@@ -308,3 +308,35 @@ def test_overfit_and_streaming_generate():
     m.eval()
     gen = m.generate(b"def add(", max_new_bytes=16, temperature=0.0)
     assert isinstance(gen, bytes) and len(gen) <= 16
+
+
+def test_train_v5_two_rank_gloo_ddp(tmp_path):
+    """Verify every `world_size > 1` DDP path in `train/train_v5.py` via real 2-rank Gloo execution."""
+    import subprocess
+    import sys
+
+    train_script = Path(__file__).resolve().parents[1] / "train" / "train_v5.py"
+    out_dir = tmp_path / "ddp_run"
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nproc_per_node=2",
+        str(train_script),
+        "--device",
+        "cpu",
+        "--out-dir",
+        str(out_dir),
+        "--smoke",
+        "--max-wall-hours",
+        "1.0",
+        "--grad-checkpoint",
+        "--no-wandb",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, f"2-rank DDP failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert (out_dir / "ckpt_latest.pt").is_file()
+    assert (out_dir / "ckpt_final.pt").is_file()
+    assert "world=2" in res.stdout
+    assert "[eval @ 4]" in res.stdout

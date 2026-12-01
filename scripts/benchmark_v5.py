@@ -80,7 +80,7 @@ def main() -> None:
     # Warmup
     for _ in range(2):
         model.zero_grad(set_to_none=True)
-        with amp_autocast(device, dtype=amp_dtype):
+        with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
             out = model(batch, use_checkpoint=args.grad_ckpt)
         out.loss_total.backward()
     synchronize(device)
@@ -91,7 +91,7 @@ def main() -> None:
     t0 = time.perf_counter()
     for _ in range(args.iters):
         model.zero_grad(set_to_none=True)
-        with amp_autocast(device, dtype=amp_dtype):
+        with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
             out = model(batch, use_checkpoint=args.grad_ckpt)
         out.loss_total.backward()
     synchronize(device)

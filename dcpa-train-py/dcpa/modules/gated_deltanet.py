@@ -69,6 +69,15 @@ class GatedDeltaNetLayer(nn.Module):
         self.w_beta = nn.Linear(self.D, self.H, bias=True)
         self.w_gamma = nn.Linear(self.D, self.H, bias=True)
 
+        # Optional Surprise-Modulated Memory Consolidation gates (0 extra FLOPs, 100% chunk-parallel!)
+        self.use_surprise_memory = bool(cfg.use_surprise_memory)
+        if self.use_surprise_memory:
+            self.w_beta_surp: Optional[nn.Parameter] = nn.Parameter(torch.full((self.H,), 0.3, dtype=torch.float32))
+            self.w_gamma_surp: Optional[nn.Parameter] = nn.Parameter(torch.zeros((self.H,), dtype=torch.float32))
+        else:
+            self.w_beta_surp = None
+            self.w_gamma_surp = None
+
         self.moe = DecoupledMoE(
             d_model=cfg.d_model,
             shared_hidden=cfg.shared_hidden,
@@ -79,6 +88,9 @@ class GatedDeltaNetLayer(nn.Module):
             router_logit_min=cfg.router_logit_min,
             plugin_top_k=cfg.plugin_top_k,
             plugin_tau_min=cfg.plugin_tau_min,
+            use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
+            top_k_surprise=cfg.top_k_surprise,
+            surprise_threshold=cfg.surprise_moe_threshold,
             eps=cfg.eps,
         )
 
@@ -263,6 +275,7 @@ class GatedDeltaNetLayer(nn.Module):
         seg_doc_id: torch.Tensor, # [P, S] int32
         seg_reset: torch.Tensor,  # [P, S] bool
         seg_valid: torch.Tensor,  # [P, S] bool
+        patch_surp: Optional[torch.Tensor] = None,  # [P, S] fp32 causal standardized patch surprise
     ) -> tuple[torch.Tensor, torch.Tensor]:
         P, S, D = x.shape
         device = x.device
@@ -289,8 +302,14 @@ class GatedDeltaNetLayer(nn.Module):
             k_f = _safe_l2_normalize(F.silu(k_raw.float()), eps=self.eps)
             v_f = v_raw.float()
             val_f = seg_valid.to(torch.float32).unsqueeze(-1)
-            beta_f = torch.sigmoid(beta_logits.float()) * val_f
-            log_gamma_f = -F.softplus(gamma_logits.float()) * val_f
+            b_log_f = beta_logits.float()
+            g_log_f = gamma_logits.float()
+            if self.use_surprise_memory and patch_surp is not None and self.w_beta_surp is not None and self.w_gamma_surp is not None:
+                s_in = patch_surp.float().unsqueeze(-1)  # [P, S, 1]
+                b_log_f = b_log_f + s_in * self.w_beta_surp.float().view(1, 1, self.H)
+                g_log_f = g_log_f + s_in * self.w_gamma_surp.float().view(1, 1, self.H)
+            beta_f = torch.sigmoid(b_log_f) * val_f
+            log_gamma_f = -F.softplus(g_log_f) * val_f
 
             q_ch = q_f.view(P, N_c, C, self.H, self.d_k).permute(0, 1, 3, 2, 4).contiguous()
             k_ch = k_f.view(P, N_c, C, self.H, self.d_k).permute(0, 1, 3, 2, 4).contiguous()
@@ -307,7 +326,7 @@ class GatedDeltaNetLayer(nn.Module):
         delta = self.w_o(self.norm_o(o_seq.to(orig_dtype)) * g_out)
         delta = torch.where(seg_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
         h = x + delta
-        y, counts = self.moe(h, sample_mask=seg_valid)
+        y, counts = self.moe(h, sample_mask=seg_valid, surprise=patch_surp)
         y = torch.where(seg_valid.unsqueeze(-1), y, torch.zeros_like(y))
         return y, counts
 
@@ -318,6 +337,7 @@ class GatedDeltaNetLayer(nn.Module):
         doc_id: torch.Tensor,     # [B] int32
         doc_reset: torch.Tensor,  # [B] bool
         state: DeltaNetState,
+        patch_surp: Optional[torch.Tensor] = None,  # [B] fp32
     ) -> tuple[torch.Tensor, DeltaNetState]:
         """Exact single-step O(1) Gated DeltaNet update + inclusive readout (matches chunk WY)."""
         B, D = x_step.shape
@@ -339,8 +359,14 @@ class GatedDeltaNetLayer(nn.Module):
         k_f = _safe_l2_normalize(F.silu(self.w_k(x_conv).float()).view(B, self.H, self.d_k), eps=self.eps)
         v_f = self.w_v(x_n).float().view(B, self.H, self.d_v)
         g_out = F.silu(self.w_g(x_n))
-        beta_f = torch.sigmoid(self.w_beta(x_n).float())
-        gamma_f = torch.exp(-F.softplus(self.w_gamma(x_n).float()))
+        b_log_f = self.w_beta(x_n).float()
+        g_log_f = self.w_gamma(x_n).float()
+        if self.use_surprise_memory and patch_surp is not None and self.w_beta_surp is not None and self.w_gamma_surp is not None:
+            s_in = patch_surp.float().view(B, 1)
+            b_log_f = b_log_f + s_in * self.w_beta_surp.float().view(1, self.H)
+            g_log_f = g_log_f + s_in * self.w_gamma_surp.float().view(1, self.H)
+        beta_f = torch.sigmoid(b_log_f)
+        gamma_f = torch.exp(-F.softplus(g_log_f))
 
         m_prev = torch.where(alive.view(B, 1, 1, 1), state.m.float(), torch.zeros_like(state.m.float()))
         m_tilde = m_prev * gamma_f.view(B, self.H, 1, 1)
@@ -350,7 +376,7 @@ class GatedDeltaNetLayer(nn.Module):
 
         o_step = torch.einsum("bhk,bhkv->bhv", q_f, m_new).reshape(B, self.H * self.d_v)
         h = x_step + self.w_o(self.norm_o(o_step.to(orig_dtype)) * g_out)
-        y, _ = self.moe(h)
+        y, _ = self.moe(h, surprise=patch_surp)
 
         next_state = DeltaNetState(m=m_new, conv_buf=new_cbuf, base_doc_id=doc_id.to(torch.int32))
         return y, next_state

@@ -112,11 +112,20 @@ class DCPAV5Config:
     plugin_top_k: int = 2
     plugin_tau_min: float = 0.35
 
+    # Unified Predictive-Surprise controls ("Surprise Is All You Need")
+    # patcher_mode: "fixed" | "cosine" | "surprise" | "surprise_hybrid"
+    patcher_mode: str = "cosine"
+    lambda_fast_ce: float = 0.1
+    use_surprise_memory: bool = False
+    use_surprise_adaptive_moe: bool = False
+    top_k_surprise: int = 2
+    surprise_moe_threshold: float = 1.0
+
     # Standard 1D RoPE & normalization
     rope_theta: float = 10000.0
     eps: float = 1e-6
 
-    # Training loss & optimizer defaults (ONLY 2 losses: Next-Byte CE + H-Net ratio balance)
+    # Training loss & optimizer defaults
     lambda_ratio: float = 0.05
     lr: float = 5e-4
     weight_decay: float = 0.05
@@ -125,6 +134,10 @@ class DCPAV5Config:
     def __post_init__(self) -> None:
         if self.vocab_size != 256:
             raise ValueError(f"vocab_size must be 256 (raw UTF-8 bytes), got {self.vocab_size}")
+        if self.patcher_mode not in ("fixed", "cosine", "surprise", "surprise_hybrid"):
+            raise ValueError(
+                f"patcher_mode must be 'fixed' | 'cosine' | 'surprise' | 'surprise_hybrid', got {self.patcher_mode!r}"
+            )
         if self.d_byte % self.n_byte_heads != 0 or (self.d_byte // self.n_byte_heads) % 2 != 0:
             raise ValueError(f"d_byte={self.d_byte} must be divisible by n_byte_heads={self.n_byte_heads} with even d_head")
         if self.d_model % self.n_heads != 0 or (self.d_model // self.n_heads) % 2 != 0:
@@ -140,6 +153,16 @@ class DCPAV5Config:
                 raise ValueError(f"swa_layer_indices entry {idx} out of range [0, {self.n_layers})")
         if not (1 <= self.top_k_experts <= self.num_experts):
             raise ValueError(f"top_k_experts ({self.top_k_experts}) must be in [1, {self.num_experts}]")
+        if not (1 <= self.top_k_surprise <= self.num_experts):
+            raise ValueError(f"top_k_surprise ({self.top_k_surprise}) must be in [1, {self.num_experts}]")
+
+    @property
+    def uses_reflex_surprise(self) -> bool:
+        return (
+            self.patcher_mode in ("surprise", "surprise_hybrid")
+            or self.use_surprise_memory
+            or self.use_surprise_adaptive_moe
+        )
 
     @property
     def d_head(self) -> int:
@@ -272,6 +295,51 @@ class DCPAV5Config:
             lr=4e-4,
         )
 
+    @classmethod
+    def v5_micro_surprise(cls) -> DCPAV5Config:
+        """Tiny fast Surprise-enabled preset for unit tests and parity verification."""
+        base = cls.v5_micro().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base.update(
+            patcher_mode="surprise_hybrid",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.0,
+        )
+        return cls(**base)
+
+    @classmethod
+    def v5_22m_surprise(cls) -> DCPAV5Config:
+        """DCPA v5 22M Unified Surprise preset."""
+        base = cls.v5_22m().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base.update(
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.0,
+        )
+        return cls(**base)
+
+    @classmethod
+    def v5_48m_surprise(cls) -> DCPAV5Config:
+        """DCPA v5 48M Flagship Unified Surprise preset (Surprise Patching + Memory + Adaptive MoE)."""
+        base = cls.v5_48m().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base.update(
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.0,
+        )
+        return cls(**base)
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["swa_layer_indices"] = list(self.swa_layer_indices)
@@ -385,6 +453,7 @@ class PatcherStreamState:
     prev_h_enc: torch.Tensor        # [B, d_byte]
     has_prev: torch.Tensor          # [B] bool
     patch_sum: torch.Tensor         # [B, d_byte] float32
+    patch_surp_sum: torch.Tensor    # [B] float32 (accumulated causal reflex surprise in current patch)
     patch_count: torch.Tensor       # [B] int32
     doc_pos: torch.Tensor           # [B] int32
     steps_since_raw_fire: torch.Tensor  # [B] int32
@@ -399,6 +468,7 @@ class PatcherStreamState:
                 self.prev_h_enc,
                 self.has_prev,
                 self.patch_sum,
+                self.patch_surp_sum,
                 self.patch_count,
                 self.doc_pos,
                 self.steps_since_raw_fire,

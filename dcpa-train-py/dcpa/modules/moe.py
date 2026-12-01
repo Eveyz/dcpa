@@ -65,6 +65,9 @@ class DecoupledMoE(nn.Module):
         router_logit_min: float = -4.0,
         plugin_top_k: int = 2,
         plugin_tau_min: float = 0.35,
+        use_surprise_adaptive: bool = False,
+        top_k_surprise: int = 2,
+        surprise_threshold: float = 1.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -77,6 +80,9 @@ class DecoupledMoE(nn.Module):
         self.router_logit_min = float(router_logit_min)
         self.plugin_top_k = int(plugin_top_k)
         self.plugin_tau_min = float(plugin_tau_min)
+        self.use_surprise_adaptive = bool(use_surprise_adaptive)
+        self.top_k_surprise = min(int(top_k_surprise), self.num_experts)
+        self.surprise_threshold = float(surprise_threshold)
         self.eps = float(eps)
 
         self.norm = RMSNorm(self.d_model, eps=self.eps)
@@ -168,8 +174,14 @@ class DecoupledMoE(nn.Module):
         self,
         x: torch.Tensor,
         sample_mask: Optional[torch.Tensor] = None,
+        surprise: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`x [..., D]` -> `(y [..., D], expert_counts [E] fp32)`."""
+        """`x [..., D]` -> `(y [..., D], expert_counts [E] fp32)`.
+
+        When `use_surprise_adaptive=True` and `surprise [...]` is provided, tokens with
+        `surprise > surprise_threshold` dynamically upgrade from `top_k` to `top_k_surprise`
+        routed experts with zero wasted FLOPs on normal low-surprise tokens.
+        """
         orig_shape = x.shape
         D = orig_shape[-1]
         x_flat = x.reshape(-1, D)
@@ -177,6 +189,8 @@ class DecoupledMoE(nn.Module):
         dev = x_flat.device
         E = self.num_experts
         top_k = self.top_k
+        adaptive_on = bool(self.use_surprise_adaptive and surprise is not None and self.top_k_surprise > top_k)
+        k_max = self.top_k_surprise if adaptive_on else top_k
 
         x_n = self.norm(x_flat)
 
@@ -184,7 +198,8 @@ class DecoupledMoE(nn.Module):
         gs, us = self.shared_w_gu(x_n).chunk(2, dim=-1)
         y_shared = self.shared_w_d(F.silu(gs) * us)
 
-        # 2. Aux-loss-free Router (FP32)
+        # 2. Aux-loss-free Router (FP32) + Optional Surprise-Adaptive Top-K Upgrade
+        slot_active: Optional[torch.Tensor] = None
         with fp32_island(dev):
             raw_logits = F.linear(
                 x_n.float(),
@@ -193,11 +208,34 @@ class DecoupledMoE(nn.Module):
             )
             logits = raw_logits.clamp_min(self.router_logit_min)
             sel_scores = logits + self.b_bal.float().unsqueeze(0)
-            top_idx = torch.topk(sel_scores, k=top_k, dim=-1).indices  # [N, top_k]
+            top_idx = torch.topk(sel_scores, k=k_max, dim=-1).indices  # [N, k_max]
             sel_logits = logits.gather(1, top_idx)
-            g_base = torch.sigmoid(sel_logits) if top_k == 1 else F.softmax(sel_logits, dim=-1)
 
-            oh = F.one_hot(top_idx, num_classes=E).float().sum(dim=1)
+            if adaptive_on:
+                assert surprise is not None
+                is_high = surprise.reshape(N).float() > self.surprise_threshold  # [N] bool
+                g_lo_head = (
+                    torch.sigmoid(sel_logits[:, :top_k])
+                    if top_k == 1
+                    else F.softmax(sel_logits[:, :top_k], dim=-1)
+                )
+                g_lo = torch.cat(
+                    [g_lo_head, torch.zeros((N, k_max - top_k), device=dev, dtype=torch.float32)], dim=-1
+                )
+                g_hi = F.softmax(sel_logits, dim=-1)
+                g_base = torch.where(is_high.unsqueeze(-1), g_hi, g_lo)  # [N, k_max]
+                slot_active = torch.cat(
+                    [
+                        torch.ones((N, top_k), device=dev, dtype=torch.bool),
+                        is_high.unsqueeze(-1).expand(N, k_max - top_k),
+                    ],
+                    dim=-1,
+                )
+                oh = (F.one_hot(top_idx, num_classes=E).float() * slot_active.float().unsqueeze(-1)).sum(dim=1)
+            else:
+                g_base = torch.sigmoid(sel_logits) if top_k == 1 else F.softmax(sel_logits, dim=-1)
+                oh = F.one_hot(top_idx, num_classes=E).float().sum(dim=1)
+
             if sample_mask is not None:
                 m_flat = sample_mask.reshape(N).float().unsqueeze(-1)
                 counts = (oh * m_flat).sum(dim=0)
@@ -205,67 +243,121 @@ class DecoupledMoE(nn.Module):
                 counts = oh.sum(dim=0)
 
         # 3. Routed SwiGLU Experts:
-        #    (a) SM80+ BF16 native `F.grouped_mm`
-        #    (b) Tiny streaming inference fast path (N <= 32)
-        #    (c) True Top-K sparse per-expert GEMMs (T4 FP16/FP32, MPS, CPU -> eliminates E-x wasted FLOPs!)
+        #    (a) SM80+ BF16 native `F.grouped_mm` (skipping inactive adaptive slots!)
+        #    (b) Tiny streaming inference fast path (N <= 32, skipping k>=top_k when low-surprise!)
+        #    (c) True sparse per-expert GEMMs (T4 FP16/FP32, MPS, CPU -> zero wasted FLOPs!)
         #    (d) Static dense BMM fallback only when `torch.compile` traces non-SM80 graphs
         if x_n.dtype == torch.bfloat16 and E >= 4 and E > top_k and _supports_grouped_mm(dev):
             w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)  # [E, D, 2*H]
             w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)    # [E, H, D]
-            M = N * top_k
-            flat_e = top_idx.reshape(M)
-            perm = torch.argsort(flat_e)
-            e_sorted = flat_e[perm]
-            tok_sorted = perm if top_k == 1 else torch.div(perm, top_k, rounding_mode="floor")
-            x_sorted = x_n.index_select(0, tok_sorted).contiguous()
-            cnt = torch.zeros((E,), device=dev, dtype=torch.int32).scatter_add(
-                0, e_sorted, torch.ones_like(e_sorted, dtype=torch.int32)
-            )
-            offs = torch.cumsum(cnt, dim=0, dtype=torch.int32)
-            gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
-            gr, ur = gu_out.chunk(2, dim=-1)
-            y_sorted = _GROUPED_MM_OP(F.silu(gr) * ur, w_d_t, offs=offs)
-            inv_perm = torch.empty_like(perm)
-            inv_perm.scatter_(0, perm, torch.arange(M, device=dev, dtype=perm.dtype))
-            y_pairs = y_sorted.index_select(0, inv_perm).view(N, top_k, D)
-            y_routed = (y_pairs.float() * g_base.unsqueeze(-1)).sum(dim=1).to(x_flat.dtype)
+            if adaptive_on and slot_active is not None:
+                flat_e = top_idx.reshape(-1)
+                flat_tok = torch.arange(N, device=dev, dtype=torch.long).repeat_interleave(k_max)
+                flat_g = g_base.reshape(-1)
+                act_mask = slot_active.reshape(-1)
+                act_e = flat_e[act_mask]
+                act_tok = flat_tok[act_mask]
+                act_g = flat_g[act_mask]
+                perm = torch.argsort(act_e)
+                e_sorted = act_e[perm]
+                tok_sorted = act_tok[perm]
+                g_sorted = act_g[perm]
+                x_sorted = x_n.index_select(0, tok_sorted).contiguous()
+                cnt = torch.zeros((E,), device=dev, dtype=torch.int32).scatter_add(
+                    0, e_sorted, torch.ones_like(e_sorted, dtype=torch.int32)
+                )
+                offs = torch.cumsum(cnt, dim=0, dtype=torch.int32)
+                gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
+                gr, ur = gu_out.chunk(2, dim=-1)
+                y_sorted = _GROUPED_MM_OP(F.silu(gr) * ur, w_d_t, offs=offs)
+                y_routed = torch.zeros((N, D), device=dev, dtype=torch.float32).index_add(
+                    0, tok_sorted, y_sorted.float() * g_sorted.unsqueeze(-1)
+                ).to(x_flat.dtype)
+            else:
+                M = N * top_k
+                flat_e = top_idx.reshape(M)
+                perm = torch.argsort(flat_e)
+                e_sorted = flat_e[perm]
+                tok_sorted = perm if top_k == 1 else torch.div(perm, top_k, rounding_mode="floor")
+                x_sorted = x_n.index_select(0, tok_sorted).contiguous()
+                cnt = torch.zeros((E,), device=dev, dtype=torch.int32).scatter_add(
+                    0, e_sorted, torch.ones_like(e_sorted, dtype=torch.int32)
+                )
+                offs = torch.cumsum(cnt, dim=0, dtype=torch.int32)
+                gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
+                gr, ur = gu_out.chunk(2, dim=-1)
+                y_sorted = _GROUPED_MM_OP(F.silu(gr) * ur, w_d_t, offs=offs)
+                inv_perm = torch.empty_like(perm)
+                inv_perm.scatter_(0, perm, torch.arange(M, device=dev, dtype=perm.dtype))
+                y_pairs = y_sorted.index_select(0, inv_perm).view(N, top_k, D)
+                y_routed = (y_pairs.float() * g_base.unsqueeze(-1)).sum(dim=1).to(x_flat.dtype)
         elif not self.training and not torch.is_grad_enabled() and N <= 32:
-            # Tiny streaming fast path (avoids expanding across all E experts for B=1!)
+            # Tiny streaming fast path (at B=1, skips extra expert GEMM completely on low-surprise patches!)
             w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)
             w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)
             y_routed_f = torch.zeros((N, D), device=dev, dtype=torch.float32)
-            for k_i in range(top_k):
+            for k_i in range(k_max):
+                if adaptive_on and slot_active is not None and k_i >= top_k:
+                    if not bool(slot_active[:, k_i].any()):
+                        continue
                 e_ids = top_idx[:, k_i]
                 gk, uk = torch.bmm(x_n.unsqueeze(1), w_gu_t[e_ids]).squeeze(1).chunk(2, dim=-1)
                 yk = torch.bmm((F.silu(gk) * uk).unsqueeze(1), w_d_t[e_ids]).squeeze(1)
                 y_routed_f = y_routed_f + g_base[:, k_i : k_i + 1] * yk.float()
             y_routed = y_routed_f.to(x_flat.dtype)
-        elif E > top_k and not torch.compiler.is_compiling():
-            # Sparse Top-K bucketed cuBLAS/MPS GEMMs: each token computes ONLY its `top_k` experts!
-            M = N * top_k
-            flat_e = top_idx.reshape(M)
-            perm = torch.argsort(flat_e)
-            e_sorted = flat_e[perm]
-            tok_sorted = perm if top_k == 1 else torch.div(perm, top_k, rounding_mode="floor")
-            x_sorted = x_n.index_select(0, tok_sorted)
-            counts_list = torch.bincount(e_sorted, minlength=E).tolist()
-
+        elif (E > top_k or adaptive_on) and not torch.compiler.is_compiling():
+            # Sparse bucketed cuBLAS/MPS GEMMs: each token computes ONLY its active experts!
             w_gu_c = self.w_gu.to(dtype=x_n.dtype)
             w_d_c = self.w_d.to(dtype=x_n.dtype)
-            out_chunks: list[torch.Tensor] = []
-            offset = 0
-            for e_idx, c_e in enumerate(counts_list):
-                if c_e <= 0:
-                    continue
-                x_e = x_sorted[offset : offset + c_e]
-                offset += c_e
-                gr, ur = F.linear(x_e, w_gu_c[e_idx]).chunk(2, dim=-1)
-                out_chunks.append(F.linear(F.silu(gr) * ur, w_d_c[e_idx]))
-            y_sorted = torch.cat(out_chunks, dim=0) if out_chunks else x_sorted.new_empty((0, D))
-            inv_perm = torch.empty_like(perm)
-            inv_perm.scatter_(0, perm, torch.arange(M, device=dev, dtype=perm.dtype))
-            y_pairs = y_sorted.index_select(0, inv_perm).view(N, top_k, D)
-            y_routed = (y_pairs.float() * g_base.unsqueeze(-1)).sum(dim=1).to(x_flat.dtype)
+            if adaptive_on and slot_active is not None:
+                flat_e = top_idx.reshape(-1)
+                flat_tok = torch.arange(N, device=dev, dtype=torch.long).repeat_interleave(k_max)
+                flat_g = g_base.reshape(-1)
+                act_mask = slot_active.reshape(-1)
+                act_e = flat_e[act_mask]
+                act_tok = flat_tok[act_mask]
+                act_g = flat_g[act_mask]
+                perm = torch.argsort(act_e)
+                e_sorted = act_e[perm]
+                tok_sorted = act_tok[perm]
+                g_sorted = act_g[perm]
+                x_sorted = x_n.index_select(0, tok_sorted)
+                counts_list = torch.bincount(e_sorted, minlength=E).tolist()
+                out_chunks: list[torch.Tensor] = []
+                offset = 0
+                for e_idx, c_e in enumerate(counts_list):
+                    if c_e <= 0:
+                        continue
+                    x_e = x_sorted[offset : offset + c_e]
+                    offset += c_e
+                    gr, ur = F.linear(x_e, w_gu_c[e_idx]).chunk(2, dim=-1)
+                    out_chunks.append(F.linear(F.silu(gr) * ur, w_d_c[e_idx]))
+                y_sorted = torch.cat(out_chunks, dim=0) if out_chunks else x_sorted.new_empty((0, D))
+                y_routed = torch.zeros((N, D), device=dev, dtype=torch.float32).index_add(
+                    0, tok_sorted, y_sorted.float() * g_sorted.unsqueeze(-1)
+                ).to(x_flat.dtype)
+            else:
+                M = N * top_k
+                flat_e = top_idx.reshape(M)
+                perm = torch.argsort(flat_e)
+                e_sorted = flat_e[perm]
+                tok_sorted = perm if top_k == 1 else torch.div(perm, top_k, rounding_mode="floor")
+                x_sorted = x_n.index_select(0, tok_sorted)
+                counts_list = torch.bincount(e_sorted, minlength=E).tolist()
+                out_chunks = []
+                offset = 0
+                for e_idx, c_e in enumerate(counts_list):
+                    if c_e <= 0:
+                        continue
+                    x_e = x_sorted[offset : offset + c_e]
+                    offset += c_e
+                    gr, ur = F.linear(x_e, w_gu_c[e_idx]).chunk(2, dim=-1)
+                    out_chunks.append(F.linear(F.silu(gr) * ur, w_d_c[e_idx]))
+                y_sorted = torch.cat(out_chunks, dim=0) if out_chunks else x_sorted.new_empty((0, D))
+                inv_perm = torch.empty_like(perm)
+                inv_perm.scatter_(0, perm, torch.arange(M, device=dev, dtype=perm.dtype))
+                y_pairs = y_sorted.index_select(0, inv_perm).view(N, top_k, D)
+                y_routed = (y_pairs.float() * g_base.unsqueeze(-1)).sum(dim=1).to(x_flat.dtype)
         else:
             w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)
             w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)

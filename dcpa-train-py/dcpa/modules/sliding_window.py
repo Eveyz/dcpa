@@ -277,6 +277,9 @@ class SlidingWindowBackboneLayer(nn.Module):
             router_logit_min=cfg.router_logit_min,
             plugin_top_k=cfg.plugin_top_k,
             plugin_tau_min=cfg.plugin_tau_min,
+            use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
+            top_k_surprise=cfg.top_k_surprise,
+            surprise_threshold=cfg.surprise_moe_threshold,
             eps=cfg.eps,
         )
 
@@ -297,10 +300,11 @@ class SlidingWindowBackboneLayer(nn.Module):
         seg_doc_id: torch.Tensor,
         seg_reset: torch.Tensor,
         seg_valid: torch.Tensor,
+        patch_surp: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         _ = seg_reset
         h = self.attn(x, seg_doc_id, seg_valid)
-        y, counts = self.moe(h, sample_mask=seg_valid)
+        y, counts = self.moe(h, sample_mask=seg_valid, surprise=patch_surp)
         y = torch.where(seg_valid.unsqueeze(-1), y, torch.zeros_like(y))
         return y, counts
 
@@ -311,10 +315,11 @@ class SlidingWindowBackboneLayer(nn.Module):
         doc_id: torch.Tensor,
         doc_reset: torch.Tensor,
         state: SlidingWindowState,
+        patch_surp: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, SlidingWindowState]:
         _ = doc_id
         h, next_state = self.attn.step_streaming(x_step, doc_reset, state)
-        y, _ = self.moe(h)
+        y, _ = self.moe(h, surprise=patch_surp)
         return y, next_state
 
 

@@ -39,7 +39,12 @@ class DCPAV5ForwardOutput:
     loss_total: torch.Tensor
     loss_lang: torch.Tensor
     loss_ratio: torch.Tensor
+    loss_fast_ce: torch.Tensor
     byte_logits: torch.Tensor
+    byte_surprise: torch.Tensor
+    patch_surp: torch.Tensor
+    surp_mean_batch: torch.Tensor
+    surp_std_batch: torch.Tensor
     seg_map: StaticSegmentMap
     expert_counts: list[torch.Tensor] = field(default_factory=list)
     metrics_tensors: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -53,19 +58,19 @@ class DCPAV5ForwardOutput:
 
 
 class DCPAModelV5(nn.Module):
-    """DCPA v5 Minimalist Parallel: Byte-Native Dynamic Patching + O(1) DeltaNet/SWA Hybrid MoE."""
+    """DCPA v5 Minimalist Parallel & Unified Predictive-Surprise ("Surprise Is All You Need")."""
 
     def __init__(self, cfg: DCPAV5Config) -> None:
         super().__init__()
         self.cfg = cfg
 
-        # Shared raw UTF-8 byte embedding (tied with LocalByteDecoder output head)
+        # Shared raw UTF-8 byte embedding (tied with LocalByteDecoder & Fast Reflex Surprise head)
         self.embed = nn.Embedding(cfg.vocab_size, cfg.d_byte)
         nn.init.normal_(self.embed.weight, std=1.0 / (cfg.d_byte ** 0.5))
 
-        # 1. Local Byte Encoder + Dynamic Byte Patcher
+        # 1. Local Byte Encoder + Dynamic Byte Patcher (Fixed / H-Net Cosine / Causal Reflex Surprise)
         self.byte_encoder = LocalByteEncoder(cfg, shared_embed=self.embed)
-        self.patcher = DynamicBytePatcher(cfg)
+        self.patcher = DynamicBytePatcher(cfg, shared_embed=self.embed)
 
         # Strictly causal document-start patch seed
         self.bos_patch = nn.Parameter(torch.zeros(cfg.d_model))
@@ -101,6 +106,8 @@ class DCPAModelV5(nn.Module):
         out: DCPAV5ForwardOutput,
         expert_counts_override: Optional[list[torch.Tensor]] = None,
         boundary_rate_override: Optional[torch.Tensor] = None,
+        surp_mean_override: Optional[torch.Tensor] = None,
+        surp_std_override: Optional[torch.Tensor] = None,
     ) -> None:
         counts = out.expert_counts if expert_counts_override is None else expert_counts_override
         for layer, c in zip(self.layers, counts):
@@ -112,6 +119,10 @@ class DCPAModelV5(nn.Module):
         )
         if b_rate is not None:
             self.patcher.update_rate_bias(b_rate)
+        if self.cfg.uses_reflex_surprise:
+            sm = out.surp_mean_batch if surp_mean_override is None else surp_mean_override
+            ss = out.surp_std_batch if surp_std_override is None else surp_std_override
+            self.patcher.update_surprise_stats(sm, ss)
 
     # ------------------------------------------------------------------
     # Parameter Accounting & Optimizer Groups
@@ -121,7 +132,7 @@ class DCPAModelV5(nn.Module):
         tied_id = id(self.embed.weight)
         emb_n = self.embed.weight.numel()
         enc_n = sum(p.numel() for p in self.byte_encoder.parameters() if id(p) != tied_id)
-        patch_n = sum(p.numel() for p in self.patcher.parameters()) + self.bos_patch.numel()
+        patch_n = sum(p.numel() for p in self.patcher.parameters() if id(p) != tied_id) + self.bos_patch.numel()
         dec_n = sum(p.numel() for p in self.byte_decoder.parameters() if id(p) != tied_id)
 
         delta_n = 0
@@ -135,7 +146,11 @@ class DCPAModelV5(nn.Module):
                 delta_n += ln
             moe = layer.moe  # type: ignore[union-attr]
             routed_n = moe.w_gu.numel() + moe.w_d.numel()
-            inactive_routed += routed_n * (1.0 - float(moe.top_k) / max(moe.num_experts, 1))
+            eff_k = float(moe.top_k)
+            if moe.use_surprise_adaptive and moe.top_k_surprise > moe.top_k:
+                # Expected ~23% high-surprise patches upgrade to top_k_surprise
+                eff_k = eff_k + 0.23 * float(moe.top_k_surprise - moe.top_k)
+            inactive_routed += routed_n * max(0.0, 1.0 - eff_k / max(moe.num_experts, 1))
 
         total = sum(p.numel() for p in self.parameters())
         active_avg = int(round(total - inactive_routed))
@@ -156,7 +171,11 @@ class DCPAModelV5(nn.Module):
         no_decay: list[nn.Parameter] = []
         patch_router: list[nn.Parameter] = []
         no_decay_ids = {id(self.embed.weight), id(self.byte_decoder.intra_pos_embed.weight)}
-        router_ids = {id(self.patcher.w_q_b.weight), id(self.patcher.w_k_b.weight)}
+        router_ids: set[int] = set()
+        if self.patcher.w_q_b is not None:
+            router_ids.add(id(self.patcher.w_q_b.weight))
+        if self.patcher.w_k_b is not None:
+            router_ids.add(id(self.patcher.w_k_b.weight))
         for p in self.parameters():
             if not p.requires_grad:
                 continue
@@ -205,23 +224,33 @@ class DCPAModelV5(nn.Module):
         )
         seg_map = p_out.seg_map
 
-        # 3. Strictly causal 1-patch shift before backbone:
-        #    x_in[s] = bos_patch on doc start else patch_h[s - 1]
+        # 3. Strictly causal 1-patch shift before backbone (BOTH patch_h AND patch_surp!):
+        #    x_in[s]    = bos_patch on doc start else patch_h[s - 1]
+        #    surp_in[s] = 0.0       on doc start else patch_surp[s - 1]
         patch_prev = torch.cat([torch.zeros_like(p_out.patch_h[:, :1]), p_out.patch_h[:, :-1]], dim=1)
         bos = self.bos_patch.to(device=p_out.patch_h.device, dtype=p_out.patch_h.dtype).view(1, 1, cfg.d_model)
         x = torch.where(seg_map.seg_reset.unsqueeze(-1), bos.expand(P, S, -1), patch_prev)
         x = torch.where(seg_map.seg_valid.unsqueeze(-1), x, torch.zeros_like(x))
+
+        surp_prev = torch.cat([torch.zeros_like(p_out.patch_surp[:, :1]), p_out.patch_surp[:, :-1]], dim=1)
+        surp_in = torch.where(seg_map.seg_reset | (~seg_map.seg_valid), torch.zeros_like(surp_prev), surp_prev)
+        surp_arg = surp_in if (cfg.use_surprise_memory or cfg.use_surprise_adaptive_moe) else None
 
         # 4. Uniform Hybrid Parallel Backbone (6 DeltaNet + 2 SWA, each with DecoupledMoE)
         expert_counts: list[torch.Tensor] = []
         do_ckpt = bool(use_checkpoint and torch.is_grad_enabled())
         for layer in self.layers:
             if do_ckpt:
-                x, c_l = torch_checkpoint(
-                    layer, x, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, use_reentrant=False
-                )
+                if surp_arg is not None:
+                    x, c_l = torch_checkpoint(
+                        layer, x, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, surp_arg, use_reentrant=False
+                    )
+                else:
+                    x, c_l = torch_checkpoint(
+                        layer, x, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, use_reentrant=False
+                    )
             else:
-                x, c_l = layer(x, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid)
+                x, c_l = layer(x, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, surp_arg)
             expert_counts.append(c_l)
 
         z_hat = torch.where(seg_map.seg_valid.unsqueeze(-1), self.norm_out(x), torch.zeros_like(x))
@@ -238,20 +267,36 @@ class DCPAModelV5(nn.Module):
         )
 
         loss_total = loss_lang + float(cfg.lambda_ratio) * p_out.loss_ratio
+        if cfg.uses_reflex_surprise and float(cfg.lambda_fast_ce) > 0.0:
+            loss_total = loss_total + float(cfg.lambda_fast_ce) * p_out.loss_fast_ce
         overflow_ratio = seg_map.byte_overflow.float().mean()
+        seg_val_f = seg_map.seg_valid.float()
+        high_surp_ratio = (
+            ((surp_in > float(cfg.surprise_moe_threshold)).float() * seg_val_f).sum() / seg_val_f.sum().clamp_min(1.0)
+            if cfg.use_surprise_adaptive_moe
+            else torch.zeros((), device=x.device, dtype=torch.float32)
+        )
         metrics = {
             "loss_total": loss_total,
             "loss_lang": loss_lang,
             "loss_ratio": p_out.loss_ratio,
+            "loss_fast_ce": p_out.loss_fast_ce,
             "bpb": loss_lang / 0.6931471805599453,
+            "fast_bpb": p_out.loss_fast_ce / 0.6931471805599453,
             "boundary_rate": p_out.boundary_rate,
             "overflow_byte_ratio": overflow_ratio,
+            "high_surp_ratio": high_surp_ratio,
         }
         return DCPAV5ForwardOutput(
             loss_total=loss_total,
             loss_lang=loss_lang,
             loss_ratio=p_out.loss_ratio,
+            loss_fast_ce=p_out.loss_fast_ce,
             byte_logits=byte_logits,
+            byte_surprise=p_out.byte_surprise,
+            patch_surp=surp_in.detach(),
+            surp_mean_batch=p_out.surp_mean_batch,
+            surp_std_batch=p_out.surp_std_batch,
             seg_map=seg_map,
             expert_counts=expert_counts,
             metrics_tensors=metrics,
@@ -268,11 +313,13 @@ class DCPAModelV5(nn.Module):
         doc_id: torch.Tensor,
         doc_reset: torch.Tensor,
         states: list[Any],
+        patch_surp: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, list[Any]]:
         h = x_step
+        surp_arg = patch_surp if (self.cfg.use_surprise_memory or self.cfg.use_surprise_adaptive_moe) else None
         next_states: list[Any] = []
         for layer, st in zip(self.layers, states):
-            h, nst = layer.step_streaming(h, doc_id, doc_reset, st)  # type: ignore[union-attr]
+            h, nst = layer.step_streaming(h, doc_id, doc_reset, st, patch_surp=surp_arg)  # type: ignore[union-attr]
             next_states.append(nst)
         return self.norm_out(h), next_states
 
@@ -294,12 +341,14 @@ class DCPAModelV5(nn.Module):
         bb_states = [layer.init_state(batch_size, device=dev, dtype=dt) for layer in self.layers]  # type: ignore[union-attr]
 
         bos = self.bos_patch.to(device=dev, dtype=dt).unsqueeze(0).expand(batch_size, -1)
-        z_hat_0, bb_states = self._step_backbone(bos, doc_id, rst_true, bb_states)
+        zero_surp = torch.zeros((batch_size,), device=dev, dtype=torch.float32)
+        z_hat_0, bb_states = self._step_backbone(bos, doc_id, rst_true, bb_states, patch_surp=zero_surp)
 
         patcher_state = PatcherStreamState(
             prev_h_enc=torch.zeros((batch_size, self.cfg.d_byte), device=dev, dtype=dt),
             has_prev=torch.zeros((batch_size,), device=dev, dtype=torch.bool),
             patch_sum=torch.zeros((batch_size, self.cfg.d_byte), device=dev, dtype=torch.float32),
+            patch_surp_sum=torch.zeros((batch_size,), device=dev, dtype=torch.float32),
             patch_count=torch.zeros((batch_size,), device=dev, dtype=torch.int32),
             doc_pos=torch.zeros((batch_size,), device=dev, dtype=torch.int32),
             steps_since_raw_fire=torch.zeros((batch_size,), device=dev, dtype=torch.int32),
@@ -353,11 +402,15 @@ class DCPAModelV5(nn.Module):
         B = observed_byte.shape[0]
         rst_false = torch.zeros((B,), device=observed_byte.device, dtype=torch.bool)
         h_enc_t, next_enc = self.byte_encoder.step_streaming(observed_byte, rst_false, state.enc_states)
-        is_boundary, patch_h, next_patcher = self.patcher.step_streaming(h_enc_t, observed_byte, rst_false, state.patcher)
+        is_boundary, patch_h, patch_surp, _, next_patcher = self.patcher.step_streaming(
+            h_enc_t, observed_byte, rst_false, state.patcher
+        )
 
         # Only step the heavyweight backbone on lanes that emitted a patch boundary!
         if bool(is_boundary.any()):
-            z_new, bb_cand = self._step_backbone(patch_h, state.doc_id, rst_false, state.backbone_states)
+            z_new, bb_cand = self._step_backbone(
+                patch_h, state.doc_id, rst_false, state.backbone_states, patch_surp=patch_surp
+            )
             if bool(is_boundary.all()):
                 next_bb = bb_cand
                 next_z = z_new
@@ -389,6 +442,7 @@ class DCPAModelV5(nn.Module):
                 prev_h_enc=next_patcher.prev_h_enc,
                 has_prev=next_patcher.has_prev,
                 patch_sum=next_patcher.patch_sum,
+                patch_surp_sum=next_patcher.patch_surp_sum,
                 patch_count=next_patcher.patch_count,
                 doc_pos=next_patcher.doc_pos,
                 steps_since_raw_fire=next_patcher.steps_since_raw_fire,
@@ -407,6 +461,54 @@ class DCPAModelV5(nn.Module):
             prev_byte=observed_byte.to(torch.long),
             doc_id=state.doc_id,
         )
+
+    @torch.no_grad()
+    def inspect_surprise_patches(self, text_bytes: bytes) -> dict[str, Any]:
+        """Inspect causal per-byte Shannon surprise (nats), patch splits, and high-surprise MoE triggers."""
+        dev = self.embed.weight.device
+        T = len(text_bytes)
+        if T == 0:
+            return {"patches": [], "byte_surprises": [], "patch_surprises": [], "high_surp_flags": []}
+        x = torch.tensor(list(text_bytes), dtype=torch.uint8, device=dev).unsqueeze(0)
+        doc_id = torch.zeros((1, T), dtype=torch.int32, device=dev)
+        ds = torch.zeros((1, T), dtype=torch.bool, device=dev)
+        ds[:, 0] = True
+        de = torch.zeros((1, T), dtype=torch.bool, device=dev)
+        de[:, -1] = True
+        lw = torch.ones((1, T), dtype=torch.float32, device=dev)
+        batch = StaticGridBatch(x, doc_id, ds, de, lw, torch.zeros((1, 3), dtype=torch.int32, device=dev))
+        was_train = self.training
+        self.eval()
+        h_enc = self.byte_encoder(batch.x_bytes, batch.doc_id_byte, batch.doc_id_byte >= 0)
+        S = max(T, self.cfg.grid_segs)
+        p_out = self.patcher(h_enc, batch.x_bytes, batch.doc_id_byte, batch.doc_start_byte, batch.doc_end_byte, grid_segs=S)
+        if was_train:
+            self.train()
+
+        bounds = p_out.boundaries[0].to("cpu").tolist()
+        b_surp = p_out.byte_surprise[0].to("cpu").tolist()
+        p_surp_all = p_out.patch_surp[0].to("cpu").tolist()
+
+        patches: list[bytes] = []
+        p_surps: list[float] = []
+        high_flags: list[bool] = []
+        start = 0
+        seg_idx = 0
+        for i, is_b in enumerate(bounds):
+            if is_b or i == T - 1:
+                patches.append(text_bytes[start : i + 1])
+                sp = float(p_surp_all[seg_idx]) if seg_idx < len(p_surp_all) else 0.0
+                p_surps.append(sp)
+                high_flags.append(sp > float(self.cfg.surprise_moe_threshold))
+                start = i + 1
+                seg_idx += 1
+        return {
+            "patches": patches,
+            "byte_surprises": [float(v) for v in b_surp],
+            "patch_surprises": p_surps,
+            "high_surp_flags": high_flags,
+            "boundary_rate": float(len(patches)) / float(T),
+        }
 
     @torch.no_grad()
     def generate(

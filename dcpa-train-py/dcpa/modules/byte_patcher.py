@@ -74,12 +74,17 @@ def _causal_utf8_incomplete_step(
 
 @dataclass(frozen=True)
 class PatcherOutput:
-    patch_h: torch.Tensor       # [P, S, D] pooled patch vectors
-    seg_map: StaticSegmentMap   # static byte <-> patch routing map
-    p_boundary: torch.Tensor    # [P, T] fp32 boundary probabilities
-    boundaries: torch.Tensor    # [P, T] bool hard boundaries (end of patch)
-    loss_ratio: torch.Tensor    # scalar fp32 H-Net exact ratio load-balancing loss
-    boundary_rate: torch.Tensor # scalar fp32 empirical hard boundary rate
+    patch_h: torch.Tensor        # [P, S, D] pooled patch vectors
+    patch_surp: torch.Tensor     # [P, S] fp32 standardized causal patch surprise
+    byte_surprise: torch.Tensor  # [P, T] fp32 raw Shannon reflex surprise in nats
+    seg_map: StaticSegmentMap    # static byte <-> patch routing map
+    p_boundary: torch.Tensor     # [P, T] fp32 boundary probabilities
+    boundaries: torch.Tensor     # [P, T] bool hard boundaries (end of patch)
+    loss_ratio: torch.Tensor     # scalar fp32 ratio balance loss
+    loss_fast_ce: torch.Tensor   # scalar fp32 honest reflex next-byte CE loss
+    boundary_rate: torch.Tensor  # scalar fp32 empirical hard boundary rate
+    surp_mean_batch: torch.Tensor  # scalar fp32 batch mean of raw reflex surprise
+    surp_std_batch: torch.Tensor   # scalar fp32 batch std of raw reflex surprise
 
 
 class LocalByteEncoder(nn.Module):
@@ -137,24 +142,51 @@ class LocalByteEncoder(nn.Module):
 
 
 class DynamicBytePatcher(nn.Module):
-    """100% Parallel, Strictly Causal, UTF-8-Safe Dynamic Byte Patcher (H-Net style).
+    """100% Parallel, Strictly Causal, UTF-8-Safe Dynamic Byte Patcher.
 
-    Zero serial 2048-step LIF loop, zero holographic RoPE, zero AST counters!
+    Supports 4 clean ablation modes sharing the exact same O(1) parallel & streaming infrastructure:
+      - `"fixed"`: UTF-8-safe fixed stride (`round(1 / target_patch_rate)` bytes per patch)
+      - `"cosine"`: H-Net cosine dissimilarity + zero-momentum `b_rate`
+      - `"surprise"`: Pure causal Shannon reflex surprise `s_t = -log p_fast(x_t | x_{<t})` + `b_rate`
+      - `"surprise_hybrid"`: Causal Shannon reflex surprise + H-Net cosine dissimilarity + `b_rate`
     """
 
-    def __init__(self, cfg: DCPAV5Config) -> None:
+    def __init__(self, cfg: DCPAV5Config, shared_embed: Optional[nn.Embedding] = None) -> None:
         super().__init__()
         self.cfg = cfg
         d_b = int(cfg.d_byte)
         D = int(cfg.d_model)
         self.max_patch_len = int(cfg.max_patch_len)
         self.target_rate = float(cfg.target_patch_rate)
+        self.mode = str(cfg.patcher_mode)
+        self.fixed_stride = max(1, int(round(1.0 / max(self.target_rate, 1e-4))))
+        self.uses_cosine = self.mode in ("cosine", "surprise_hybrid")
+        self.uses_reflex = bool(cfg.uses_reflex_surprise)
 
-        # Pure H-Net causal cosine boundary predictor (zero scalar bias resonator!)
-        self.w_q_b = nn.Linear(d_b, d_b, bias=False)
-        self.w_k_b = nn.Linear(d_b, d_b, bias=False)
+        # Optional H-Net cosine projections (only allocated when cosine routing is active)
+        if self.uses_cosine:
+            self.w_q_b: Optional[nn.Linear] = nn.Linear(d_b, d_b, bias=False)
+            self.w_k_b: Optional[nn.Linear] = nn.Linear(d_b, d_b, bias=False)
+        else:
+            self.w_q_b = None
+            self.w_k_b = None
+
+        # Optional 0-extra-embedding reflex surprise head (weight-tied with `shared_embed`)
+        self.embed: Optional[nn.Embedding] = shared_embed if self.uses_reflex else None
+        if self.uses_reflex:
+            if shared_embed is None:
+                raise ValueError("DynamicBytePatcher requires `shared_embed` when reflex surprise is enabled.")
+            self.w_fast_pred: Optional[nn.Linear] = nn.Linear(d_b, d_b, bias=False)
+            self.register_buffer("s_ema", torch.tensor(math.log(float(cfg.vocab_size)), dtype=torch.float32))
+            self.register_buffer("s_std_ema", torch.tensor(1.5, dtype=torch.float32))
+        else:
+            self.w_fast_pred = None
+            self.register_buffer("s_ema", torch.tensor(0.0, dtype=torch.float32))
+            self.register_buffer("s_std_ema", torch.tensor(1.0, dtype=torch.float32))
+
         # Non-grad overdamped proportional threshold buffer (DeepSeek b_bal style; zero Adam momentum!)
-        self.register_buffer("b_rate", torch.tensor(-0.3, dtype=torch.float32))
+        init_b = -1.9 if self.mode == "surprise" else (-1.2 if self.mode == "surprise_hybrid" else -0.3)
+        self.register_buffer("b_rate", torch.tensor(init_b, dtype=torch.float32))
 
         # Patch upscaling: combine patch-end state + patch-mean state -> D
         self.w_end = nn.Linear(d_b, D, bias=False)
@@ -164,30 +196,87 @@ class DynamicBytePatcher(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -> None:
-        # Align W_q and W_k at init so adjacent bytes start positively correlated (zero step-1 overflow)
-        nn.init.orthogonal_(self.w_q_b.weight)
-        self.w_k_b.weight.data.copy_(self.w_q_b.weight.data)
+        if self.w_q_b is not None and self.w_k_b is not None:
+            # Align W_q and W_k at init so adjacent bytes start positively correlated (zero step-1 overflow)
+            nn.init.orthogonal_(self.w_q_b.weight)
+            self.w_k_b.weight.data.copy_(self.w_q_b.weight.data)
+        if self.w_fast_pred is not None:
+            # Small init -> step-1 fast reflex entropy starts cleanly near exact log(256) = 5.545 nats
+            nn.init.normal_(self.w_fast_pred.weight, std=0.02)
         nn.init.xavier_uniform_(self.w_end.weight)
         nn.init.xavier_uniform_(self.w_mean.weight)
 
     @torch.no_grad()
     def update_rate_bias(self, empirical_rate: torch.Tensor, lr: float = 0.40) -> None:
         """Zero-momentum overdamped proportional controller for `b_rate` (prevents bang-bang oscillation)."""
+        if self.mode == "fixed":
+            return
         r_emp = empirical_rate.detach().to(device=self.b_rate.device, dtype=torch.float32).reshape(())
         err = (float(self.target_rate) - r_emp).clamp(-0.15, 0.15)
         self.b_rate.add_(float(lr) * err).clamp_(-6.0, 6.0)
+
+    @torch.no_grad()
+    def update_surprise_stats(
+        self,
+        surp_mean: torch.Tensor,
+        surp_std: torch.Tensor,
+        decay: float = 0.95,
+    ) -> None:
+        """Update running EMA mean/std of raw Shannon reflex surprise (synced across DDP ranks)."""
+        if not self.uses_reflex:
+            return
+        m = surp_mean.detach().to(device=self.s_ema.device, dtype=torch.float32).reshape(())
+        s = surp_std.detach().to(device=self.s_std_ema.device, dtype=torch.float32).reshape(()).clamp_min(0.25)
+        if bool(torch.isfinite(m) and torch.isfinite(s)):
+            self.s_ema.mul_(decay).add_(m * (1.0 - decay))
+            self.s_std_ema.mul_(decay).add_(s * (1.0 - decay)).clamp_(0.25, 10.0)
+
+    def _compute_reflex_surprise(
+        self,
+        h_prev: torch.Tensor,    # [..., d_b]
+        x_bytes: torch.Tensor,   # [...] uint8 or int64
+        has_prev: torch.Tensor,  # [...] bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Strictly causal Shannon surprise `s_t = -log p_fast(x_t | x_{<t})` (nats) + detached z-score."""
+        if not self.uses_reflex:
+            z = torch.zeros(x_bytes.shape, device=h_prev.device, dtype=torch.float32)
+            return z, z
+        assert self.w_fast_pred is not None and self.embed is not None
+        with fp32_island(h_prev.device):
+            pred_h = F.linear(h_prev.float(), self.w_fast_pred.weight.float())
+            logits = F.linear(pred_h, self.embed.weight.float())  # [..., 256]
+            s_raw = F.cross_entropy(
+                logits.reshape(-1, self.cfg.vocab_size),
+                x_bytes.to(torch.long).reshape(-1),
+                reduction="none",
+            ).view(x_bytes.shape)
+            s_raw = torch.where(has_prev, s_raw, torch.zeros_like(s_raw))
+            # Strictly detach standardized surprise so boundary/memory/MoE gates NEVER sabotage fast prediction!
+            s_rel = ((s_raw.detach() - self.s_ema.float()) / self.s_std_ema.float().clamp_min(0.25)).clamp(-4.0, 4.0)
+            s_rel = torch.where(has_prev, s_rel, torch.zeros_like(s_rel))
+            return s_raw, s_rel
 
     def _boundary_prob_from_pair(
         self,
         h_cur: torch.Tensor,     # [..., d_b]
         h_prev: torch.Tensor,    # [..., d_b]
         has_prev: torch.Tensor,  # [...] bool
+        s_rel: torch.Tensor,     # [...] fp32 detached standardized surprise
     ) -> torch.Tensor:
+        if self.mode == "fixed":
+            return torch.zeros(has_prev.shape, device=h_cur.device, dtype=torch.float32)
         with fp32_island(h_cur.device):
+            if self.mode == "surprise":
+                prob = torch.sigmoid(2.0 * s_rel.float() + self.b_rate.float())
+                return torch.where(has_prev, prob, torch.zeros_like(prob))
+            assert self.w_q_b is not None and self.w_k_b is not None
             q = F.normalize(F.linear(h_cur.float(), self.w_q_b.weight.float()), dim=-1, eps=1e-6)
             k = F.normalize(F.linear(h_prev.float(), self.w_k_b.weight.float()), dim=-1, eps=1e-6)
             neg_cos = -(q * k).sum(dim=-1)
-            prob = torch.sigmoid(4.0 * neg_cos + self.b_rate.float())
+            if self.mode == "surprise_hybrid":
+                prob = torch.sigmoid(2.0 * s_rel.float() + 2.5 * neg_cos + self.b_rate.float())
+            else:
+                prob = torch.sigmoid(4.0 * neg_cos + self.b_rate.float())
             return torch.where(has_prev, prob, torch.zeros_like(prob))
 
     def forward(
@@ -213,18 +302,40 @@ class DynamicBytePatcher(nn.Module):
             else torch.zeros_like(h_enc)
         )
         has_prev = (~eff_doc_start) & byte_valid
-        p_t = self._boundary_prob_from_pair(h_enc, h_prev, has_prev) * byte_valid.float()  # [P, T] fp32
+
+        # 1. Causal Reflex Shannon Surprise (0 extra embedding params, 100% parallel)
+        s_raw, s_rel = self._compute_reflex_surprise(h_prev, x_bytes, has_prev)
+        with fp32_island(dev):
+            if self.uses_reflex:
+                m_f = has_prev.float()
+                cnt_f = m_f.sum().clamp_min(1.0)
+                loss_fast_ce = (s_raw * m_f).sum() / cnt_f
+                surp_mean_b = (s_raw.detach() * m_f).sum() / cnt_f
+                surp_var_b = (((s_raw.detach() - surp_mean_b) ** 2) * m_f).sum() / cnt_f
+                surp_std_b = torch.sqrt(surp_var_b.clamp_min(1e-4))
+            else:
+                zero_s = torch.zeros((), device=dev, dtype=torch.float32)
+                loss_fast_ce = zero_s
+                surp_mean_b = zero_s
+                surp_std_b = torch.ones((), device=dev, dtype=torch.float32)
+
+        # 2. Boundary probabilities & UTF-8-safe parallel boundaries
+        p_t = self._boundary_prob_from_pair(h_enc, h_prev, has_prev, s_rel) * byte_valid.float()  # [P, T] fp32
 
         if forced_boundaries is not None:
             boundaries = (forced_boundaries.bool() | eff_doc_end) & byte_valid
         else:
             utf8_inc = _causal_utf8_incomplete_parallel(x_bytes, eff_doc_start)
-            raw_fire = (p_t >= 0.5) & (~utf8_inc) & byte_valid
-
-            # O(1) parallel bounded max_patch_len fallback (100% causal, MPS/CUDA native, streaming bit-exact!)
             t_idx = torch.arange(T, device=dev, dtype=torch.int32).unsqueeze(0).expand(P, T)
             doc_start_pos = last_true_pos(eff_doc_start).clamp_min(0)
             doc_pos = t_idx - doc_start_pos  # 0-indexed within each doc
+
+            if self.mode == "fixed":
+                raw_fire = (((doc_pos + 1) % self.fixed_stride) == 0) & (~utf8_inc) & byte_valid
+            else:
+                raw_fire = (p_t >= 0.5) & (~utf8_inc) & byte_valid
+
+            # O(1) parallel bounded max_patch_len fallback (100% causal, MPS/CUDA native, streaming bit-exact!)
             last_fire = last_true_pos(raw_fire)
             anchor = torch.maximum(last_fire, doc_start_pos - 1)
             steps_since_raw = t_idx - anchor
@@ -235,6 +346,8 @@ class DynamicBytePatcher(nn.Module):
                 & byte_valid
             )
             boundaries = (raw_fire | force_cap | eff_doc_end) & byte_valid
+            if self.mode == "fixed":
+                p_t = boundaries.float()
 
         seg_map = build_static_segment_map(
             boundaries=boundaries,
@@ -245,35 +358,51 @@ class DynamicBytePatcher(nn.Module):
             max_patch_len=self.max_patch_len,
         )
 
-        # Static S+1 scatter pooling + H-Net STE gradient bridge into boundary probabilities
+        # 3. Static S+1 scatter pooling (+ H-Net STE when cosine router is active)
         h_end = static_segment_scatter_at_mask(h_enc, seg_map.is_seg_end, seg_map.byte_to_seg, S)
         h_mean = static_segment_mean(h_enc, seg_map.byte_to_seg, seg_map.seg_lens, S)
-        p_end = static_segment_scatter_at_mask(p_t, seg_map.is_seg_end, seg_map.byte_to_seg, S)  # [P, S] fp32
-        ste_scale = ((1.0 - p_end).detach() + p_end).unsqueeze(-1).to(h_enc.dtype)
-
-        patch_raw = self.norm_patch(self.w_end(h_end) + self.w_mean(h_mean)) * ste_scale
+        patch_raw = self.norm_patch(self.w_end(h_end) + self.w_mean(h_mean))
+        if self.uses_cosine:
+            p_end = static_segment_scatter_at_mask(p_t, seg_map.is_seg_end, seg_map.byte_to_seg, S)  # [P, S] fp32
+            ste_scale = ((1.0 - p_end).detach() + p_end).unsqueeze(-1).to(h_enc.dtype)
+            patch_raw = patch_raw * ste_scale
         patch_h = torch.where(seg_map.seg_valid.unsqueeze(-1), patch_raw, torch.zeros_like(patch_raw))
 
-        # Gentle H-Net ratio loss (strictly >= 0, zero gradient at F == target_rate,
-        # 100% sign-aligned with the zero-momentum overdamped `b_rate` controller!)
+        # 4. Causal per-patch surprise summary [P, S] fp32 (0.5 * end_spike + 0.5 * mean_patch_surprise)
+        if self.uses_reflex:
+            s_end = static_segment_scatter_at_mask(s_rel, seg_map.is_seg_end, seg_map.byte_to_seg, S)
+            s_mean = static_segment_mean(s_rel.unsqueeze(-1), seg_map.byte_to_seg, seg_map.seg_lens, S).squeeze(-1)
+            patch_surp = torch.where(seg_map.seg_valid, 0.5 * s_end + 0.5 * s_mean, torch.zeros_like(s_end))
+        else:
+            patch_surp = torch.zeros((P, S), device=dev, dtype=torch.float32)
+
+        # 5. Ratio load-balancing loss (active only for differentiable cosine modes; pure surprise uses b_rate)
         with fp32_island(dev):
             valid_f = (byte_valid & (~seg_map.byte_overflow)).float()
             denom = valid_f.sum().clamp_min(1.0)
             f_hard = (boundaries.float() * valid_f).sum() / denom
-            g_soft = (p_t * valid_f).sum() / denom
-            r = self.target_rate
-            loss_ratio = 0.25 * (
-                ((1.0 - f_hard.detach()) * (1.0 - g_soft)) / max(1.0 - r, 1e-4)
-                + (f_hard.detach() * g_soft) / max(r, 1e-4)
-            )
+            if self.uses_cosine:
+                g_soft = (p_t * valid_f).sum() / denom
+                r = self.target_rate
+                loss_ratio = 0.25 * (
+                    ((1.0 - f_hard.detach()) * (1.0 - g_soft)) / max(1.0 - r, 1e-4)
+                    + (f_hard.detach() * g_soft) / max(r, 1e-4)
+                )
+            else:
+                loss_ratio = torch.zeros((), device=dev, dtype=torch.float32)
 
         return PatcherOutput(
             patch_h=patch_h,
+            patch_surp=patch_surp,
+            byte_surprise=s_raw.detach(),
             seg_map=seg_map,
             p_boundary=p_t,
             boundaries=boundaries,
             loss_ratio=loss_ratio,
+            loss_fast_ce=loss_fast_ce,
             boundary_rate=f_hard,
+            surp_mean_batch=surp_mean_b,
+            surp_std_batch=surp_std_b,
         )
 
     @torch.no_grad()
@@ -283,10 +412,11 @@ class DynamicBytePatcher(nn.Module):
         byte_t: torch.Tensor,     # [B] int64
         doc_reset: torch.Tensor,  # [B] bool
         state: PatcherStreamState,
-    ) -> tuple[torch.Tensor, torch.Tensor, PatcherStreamState]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PatcherStreamState]:
         """Single-byte streaming boundary check & patch finalizer (bit-exact with `forward`).
 
-        Returns `(is_boundary [B] bool, finalized_patch_h [B, D], next_state)`.
+        Returns `(is_boundary [B] bool, finalized_patch_h [B, D], finalized_patch_surp [B] fp32,
+                  byte_surp_raw [B] fp32, next_state)`.
         """
         B = h_enc_t.shape[0]
         rst = doc_reset.bool()
@@ -297,23 +427,37 @@ class DynamicBytePatcher(nn.Module):
         doc_pos = torch.where(rst, torch.zeros_like(state.doc_pos), state.doc_pos)
         steps_since = torch.where(rst, torch.zeros_like(state.steps_since_raw_fire), state.steps_since_raw_fire)
         p_sum = torch.where(rst.unsqueeze(-1), torch.zeros_like(state.patch_sum), state.patch_sum)
+        p_surp_sum = torch.where(rst, torch.zeros_like(state.patch_surp_sum), state.patch_surp_sum)
         p_cnt = torch.where(rst, torch.zeros_like(state.patch_count), state.patch_count)
 
-        p_t = self._boundary_prob_from_pair(h_enc_t, prev_h, has_prev)  # [B]
+        s_raw, s_rel = self._compute_reflex_surprise(prev_h, byte_t, has_prev)
         b0 = byte_t.to(torch.int32)
         utf8_inc = _causal_utf8_incomplete_step(b0, prev2)
-        raw_fire = (p_t >= 0.5) & (~utf8_inc)
+
+        if self.mode == "fixed":
+            raw_fire = (((doc_pos + 1) % self.fixed_stride) == 0) & (~utf8_inc)
+        else:
+            p_t = self._boundary_prob_from_pair(h_enc_t, prev_h, has_prev, s_rel)  # [B]
+            raw_fire = (p_t >= 0.5) & (~utf8_inc)
+
         steps_now = torch.where(raw_fire, torch.zeros_like(steps_since), steps_since + 1)
         force_cap = (steps_now >= self.max_patch_len) & (((doc_pos + 1) % self.max_patch_len) == 0) & (~utf8_inc)
         is_boundary = raw_fire | force_cap
 
         p_sum_new = p_sum + h_enc_t.float()
+        p_surp_new = p_surp_sum + s_rel.float()
         p_cnt_new = p_cnt + 1
         h_mean = (p_sum_new / p_cnt_new.float().clamp_min(1.0).unsqueeze(-1)).to(h_enc_t.dtype)
         patch_h = self.norm_patch(self.w_end(h_enc_t) + self.w_mean(h_mean))
+        if self.uses_reflex:
+            s_mean = p_surp_new / p_cnt_new.float().clamp_min(1.0)
+            patch_surp = 0.5 * s_rel.float() + 0.5 * s_mean
+        else:
+            patch_surp = torch.zeros((B,), device=h_enc_t.device, dtype=torch.float32)
 
         # Reset patch accumulators on boundary for next byte
         next_p_sum = torch.where(is_boundary.unsqueeze(-1), torch.zeros_like(p_sum_new), p_sum_new)
+        next_p_surp_sum = torch.where(is_boundary, torch.zeros_like(p_surp_new), p_surp_new)
         next_p_cnt = torch.where(is_boundary, torch.zeros_like(p_cnt_new), p_cnt_new)
         next_prev2 = torch.stack([b0, prev2[:, 0]], dim=-1)
 
@@ -321,6 +465,7 @@ class DynamicBytePatcher(nn.Module):
             prev_h_enc=h_enc_t,
             has_prev=torch.ones((B,), device=h_enc_t.device, dtype=torch.bool),
             patch_sum=next_p_sum,
+            patch_surp_sum=next_p_surp_sum,
             patch_count=next_p_cnt,
             doc_pos=doc_pos + 1,
             steps_since_raw_fire=steps_now,
@@ -328,7 +473,7 @@ class DynamicBytePatcher(nn.Module):
             intra_pos=torch.where(is_boundary, torch.zeros_like(state.intra_pos), (state.intra_pos + 1).clamp_max(self.max_patch_len)),
             cur_z_hat=state.cur_z_hat,
         )
-        return is_boundary, patch_h, next_state
+        return is_boundary, patch_h, patch_surp, s_raw, next_state
 
 
 class LocalByteDecoder(nn.Module):

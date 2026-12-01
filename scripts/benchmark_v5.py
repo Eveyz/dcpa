@@ -38,7 +38,11 @@ def _make_batch(P: int, T: int, device: torch.device) -> StaticGridBatch:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Benchmark DCPA v5 Minimalist Parallel")
-    ap.add_argument("--preset", choices=("v5_micro", "v5_22m", "v5_48m", "v5_200m"), default="v5_22m")
+    ap.add_argument(
+        "--preset",
+        choices=("v5_micro", "v5_micro_surprise", "v5_22m", "v5_22m_surprise", "v5_48m", "v5_48m_surprise", "v5_200m"),
+        default="v5_48m_surprise",
+    )
     ap.add_argument("--lanes", type=int, default=None)
     ap.add_argument("--bytes", type=int, default=None)
     ap.add_argument("--segs", type=int, default=None)
@@ -50,8 +54,11 @@ def main() -> None:
 
     presets = {
         "v5_micro": DCPAV5Config.v5_micro,
+        "v5_micro_surprise": DCPAV5Config.v5_micro_surprise,
         "v5_22m": DCPAV5Config.v5_22m,
+        "v5_22m_surprise": DCPAV5Config.v5_22m_surprise,
         "v5_48m": DCPAV5Config.v5_48m,
+        "v5_48m_surprise": DCPAV5Config.v5_48m_surprise,
         "v5_200m": DCPAV5Config.v5_200m,
     }
     cfg = presets[args.preset]()

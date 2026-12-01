@@ -62,8 +62,11 @@ def load_v5_config_from_yaml(path: str | Path, preset_override: Optional[str] = 
     preset_name = (preset_override or str(raw.get("preset", "v5_48m"))).strip()
     presets = {
         "v5_micro": DCPAV5Config.v5_micro,
+        "v5_micro_surprise": DCPAV5Config.v5_micro_surprise,
         "v5_22m": DCPAV5Config.v5_22m,
+        "v5_22m_surprise": DCPAV5Config.v5_22m_surprise,
         "v5_48m": DCPAV5Config.v5_48m,
+        "v5_48m_surprise": DCPAV5Config.v5_48m_surprise,
         "v5_200m": DCPAV5Config.v5_200m,
     }
     if preset_name not in presets:
@@ -135,6 +138,20 @@ def save_checkpoint(
     torch.save(payload, tmp_path)
     os.replace(tmp_path, ckpt_path)
     cfg.save_json(out_dir / "config.json")
+    # Also export lightweight ~106 MB FP16 weights_only safetensors for easy Kaggle download/backup
+    try:
+        from safetensors.torch import save_file as st_save_file
+
+        st_tensors = {
+            k: (v.detach().to("cpu", dtype=torch.float16).contiguous().clone() if v.is_floating_point() else v.detach().cpu().contiguous().clone())
+            for k, v in payload["model"].items()
+        }
+        st_tmp = out_dir / f".weights_{tag}_fp16.safetensors.tmp"
+        st_dst = out_dir / f"weights_{tag}_fp16.safetensors"
+        st_save_file(st_tensors, str(st_tmp))
+        os.replace(st_tmp, st_dst)
+    except Exception:
+        pass
     return ckpt_path
 
 
@@ -176,15 +193,30 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     else:
         cfg, raw = load_v5_config_from_yaml(args.config, preset_override=args.preset)
 
-    grid_ov = {}
+    cfg_ov: dict[str, Any] = {}
     if args.grid_lanes is not None:
-        grid_ov["grid_lanes"] = args.grid_lanes
+        cfg_ov["grid_lanes"] = args.grid_lanes
     if args.grid_bytes is not None:
-        grid_ov["grid_bytes"] = args.grid_bytes
+        cfg_ov["grid_bytes"] = args.grid_bytes
     if args.grid_segs is not None:
-        grid_ov["grid_segs"] = args.grid_segs
-    if grid_ov:
-        cfg = DCPAV5Config(**{**cfg.to_dict(), **grid_ov})
+        cfg_ov["grid_segs"] = args.grid_segs
+    if args.patcher_mode is not None:
+        cfg_ov["patcher_mode"] = args.patcher_mode
+    if args.surprise_memory is not None:
+        cfg_ov["use_surprise_memory"] = bool(args.surprise_memory)
+    if args.surprise_adaptive_moe is not None:
+        cfg_ov["use_surprise_adaptive_moe"] = bool(args.surprise_adaptive_moe)
+    if args.top_k_surprise is not None:
+        cfg_ov["top_k_surprise"] = int(args.top_k_surprise)
+    if args.surprise_moe_threshold is not None:
+        cfg_ov["surprise_moe_threshold"] = float(args.surprise_moe_threshold)
+    if args.lambda_fast_ce is not None:
+        cfg_ov["lambda_fast_ce"] = float(args.lambda_fast_ce)
+    if cfg_ov:
+        merged = {**cfg.to_dict(), **cfg_ov}
+        if isinstance(merged.get("swa_layer_indices"), list):
+            merged["swa_layer_indices"] = tuple(int(x) for x in merged["swa_layer_indices"])
+        cfg = DCPAV5Config(**merged)
 
     hw_cfg = raw.get("hardware") or {}
     tr_cfg = raw.get("training") or {}
@@ -250,8 +282,13 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     p_stats = model.count_parameters()
     state_kb = model.init_stream_state(1, device=device).state_bytes() / 1024.0
     if dist_ctx.is_primary:
+        surp_desc = (
+            f"mode={cfg.patcher_mode}"
+            + (" +surp_mem" if cfg.use_surprise_memory else "")
+            + (f" +surp_moe({cfg.top_k_experts}->{cfg.top_k_surprise}@tau={cfg.surprise_moe_threshold:g})" if cfg.use_surprise_adaptive_moe else "")
+        )
         print(
-            f"[DCPA v5] {raw.get('experiment_name', 'v5')} | device={device} | world={dist_ctx.world_size} | "
+            f"[DCPA v5] {raw.get('experiment_name', 'v5')} | {surp_desc} | device={device} | world={dist_ctx.world_size} | "
             f"amp={amp_dtype or 'fp32'} | grid=[P={cfg.grid_lanes},T={cfg.grid_bytes},S={cfg.grid_segs}] | "
             f"params={p_stats['trainable_total']:,} (active={p_stats['active_avg_per_patch']:,}) | "
             f"O(1) state={state_kb:.1f} KB/stream",
@@ -352,6 +389,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         optimizer.zero_grad(set_to_none=True)
         accum_counts: Optional[list[torch.Tensor]] = None
         accum_rate: Optional[torch.Tensor] = None
+        accum_surp_mean: Optional[torch.Tensor] = None
+        accum_surp_std: Optional[torch.Tensor] = None
         last_out = None
 
         for micro in range(grad_accum):
@@ -379,6 +418,12 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 br_val = br.detach().float() / float(grad_accum)
                 accum_rate = br_val.clone() if accum_rate is None else (accum_rate + br_val)
 
+            if cfg.uses_reflex_surprise:
+                sm_val = out.surp_mean_batch.detach().float() / float(grad_accum)
+                ss_val = out.surp_std_batch.detach().float() / float(grad_accum)
+                accum_surp_mean = sm_val.clone() if accum_surp_mean is None else (accum_surp_mean + sm_val)
+                accum_surp_std = ss_val.clone() if accum_surp_std is None else (accum_surp_std + ss_val)
+
         if dist_ctx.world_size > 1:
             all_reduce_gradients_coalesced(
                 list(model.parameters()),
@@ -390,6 +435,10 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     sync_tensor_avg_(c, dist_ctx)
             if accum_rate is not None:
                 sync_tensor_avg_(accum_rate, dist_ctx)
+            if accum_surp_mean is not None:
+                sync_tensor_avg_(accum_surp_mean, dist_ctx)
+            if accum_surp_std is not None:
+                sync_tensor_avg_(accum_surp_std, dist_ctx)
 
         if use_fp16:
             scaler.unscale_(optimizer)
@@ -411,6 +460,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 last_out,
                 expert_counts_override=accum_counts,
                 boundary_rate_override=accum_rate,
+                surp_mean_override=accum_surp_mean,
+                surp_std_override=accum_surp_std,
             )
 
         steps_since_log += 1
@@ -427,9 +478,14 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             metrics["lr"] = optimizer.param_groups[0]["lr"]
             metrics["kb_per_sec"] = kb_s
             if dist_ctx.is_primary:
+                surp_log = ""
+                if cfg.uses_reflex_surprise:
+                    surp_log += f" fast={metrics['fast_bpb']:.2f}"
+                if cfg.use_surprise_adaptive_moe:
+                    surp_log += f" top2={metrics['high_surp_ratio']:.2f}"
                 print(
                     f"step {step + 1:5d}/{total_steps} | loss={metrics['loss_total']:.4f} "
-                    f"bpb={metrics['bpb']:.3f} rate={metrics['boundary_rate']:.3f} "
+                    f"bpb={metrics['bpb']:.3f}{surp_log} rate={metrics['boundary_rate']:.3f} "
                     f"ovf={metrics['overflow_byte_ratio']:.4f} gnorm={grad_norm:.2f} | {kb_s:.1f} KB/s",
                     flush=True,
                 )
@@ -502,6 +558,14 @@ def main() -> None:
     ap.add_argument("--grid-lanes", type=int, default=None)
     ap.add_argument("--grid-bytes", type=int, default=None)
     ap.add_argument("--grid-segs", type=int, default=None)
+    ap.add_argument("--patcher-mode", type=str, default=None, choices=("fixed", "cosine", "surprise", "surprise_hybrid"))
+    ap.add_argument("--surprise-memory", dest="surprise_memory", action="store_true", default=None)
+    ap.add_argument("--no-surprise-memory", dest="surprise_memory", action="store_false")
+    ap.add_argument("--surprise-adaptive-moe", dest="surprise_adaptive_moe", action="store_true", default=None)
+    ap.add_argument("--no-surprise-adaptive-moe", dest="surprise_adaptive_moe", action="store_false")
+    ap.add_argument("--top-k-surprise", type=int, default=None)
+    ap.add_argument("--surprise-moe-threshold", type=float, default=None)
+    ap.add_argument("--lambda-fast-ce", type=float, default=None)
     ap.add_argument("--max-wall-hours", type=float, default=0.0, help="Graceful checkpoint & exit before timeout (e.g. 10.5 on Kaggle)")
     ap.add_argument("--wandb", dest="wandb", action="store_true", default=None)
     ap.add_argument("--no-wandb", dest="wandb", action="store_false")

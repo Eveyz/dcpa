@@ -340,3 +340,161 @@ def test_train_v5_two_rank_gloo_ddp(tmp_path):
     assert (out_dir / "ckpt_final.pt").is_file()
     assert "world=2" in res.stdout
     assert "[eval @ 4]" in res.stdout
+
+
+def test_surprise_strict_causality_and_multi_doc_isolation():
+    """Reflex surprise, surprise-gated DeltaNet, and adaptive Top-2 MoE must have 0 future/cross-doc leak."""
+    for mode in ("surprise", "surprise_hybrid"):
+        torch.manual_seed(11)
+        base = DCPAV5Config.v5_micro_surprise().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base["patcher_mode"] = mode
+        # Set threshold low enough that high-surprise patches genuinely trigger Top-2 in both docs!
+        base["surprise_moe_threshold"] = -0.5
+        m = DCPAModelV5(DCPAV5Config(**base)).eval()
+
+        # 1. Zero future-byte leak
+        x1 = torch.randint(32, 122, (1, 128), dtype=torch.uint8)
+        x2 = x1.clone()
+        x2[:, 64:] = torch.randint(32, 122, (1, 64), dtype=torch.uint8)
+        with torch.no_grad():
+            o1 = m(_make_batch(x1))
+            o2 = m(_make_batch(x2))
+        diff_logits = (o1.byte_logits[:, :64] - o2.byte_logits[:, :64]).abs().max().item()
+        diff_surp = (o1.byte_surprise[:, :64] - o2.byte_surprise[:, :64]).abs().max().item()
+        assert diff_logits < 1e-5, f"[{mode}] Future leak in logits: {diff_logits:.2e}"
+        assert diff_surp < 1e-5, f"[{mode}] Future leak in byte_surprise: {diff_surp:.2e}"
+
+        # 2. Strict multi-doc isolation
+        x_a = torch.randint(32, 122, (1, 128), dtype=torch.uint8)
+        x_b = x_a.clone()
+        x_b[:, :64] = torch.randint(32, 122, (1, 64), dtype=torch.uint8)
+        doc_id = torch.zeros((1, 128), dtype=torch.int32)
+        doc_id[:, 64:] = 1
+        ds = torch.zeros((1, 128), dtype=torch.bool)
+        ds[:, 0] = True
+        ds[:, 64] = True
+        de = torch.zeros((1, 128), dtype=torch.bool)
+        de[:, 63] = True
+        de[:, 127] = True
+        with torch.no_grad():
+            oa = m(_make_batch(x_a, doc_id=doc_id, doc_start=ds, doc_end=de))
+            ob = m(_make_batch(x_b, doc_id=doc_id, doc_start=ds, doc_end=de))
+        diff_doc1 = (oa.byte_logits[:, 64:] - ob.byte_logits[:, 64:]).abs().max().item()
+        assert diff_doc1 < 1e-5, f"[{mode}] Cross-doc leak into doc 1: {diff_doc1:.2e}"
+
+
+def test_surprise_all_modes_streaming_parity():
+    """Parallel vs O(1) single-byte streaming parity (< 1e-4) for fixed, surprise, and surprise_hybrid."""
+    text = "Surprise is all you need! 惊讶度驱动动态切块与自适应MoE 🚀 def f(x): return x * 2\n"
+    raw = text.encode("utf-8")
+    T = len(raw)
+
+    for mode in ("fixed", "surprise", "surprise_hybrid"):
+        torch.manual_seed(12)
+        base = DCPAV5Config.v5_micro_surprise().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base["patcher_mode"] = mode
+        # Threshold around 0.0 exercises BOTH Top-1 and Top-2 adaptive MoE branches inside one sequence!
+        base["surprise_moe_threshold"] = 0.0
+        cfg = DCPAV5Config(**base)
+        m = DCPAModelV5(cfg).eval()
+        # Simulate warmed-up fast head so surprise varies across bytes
+        torch.nn.init.normal_(m.patcher.w_fast_pred.weight, std=0.3)
+
+        x = torch.tensor(list(raw), dtype=torch.uint8).unsqueeze(0)
+        with torch.no_grad():
+            out_par = m(_make_batch(x))
+            st = m.init_stream_state(batch_size=1)
+            stream_logits = []
+            for t in range(T):
+                lg, st = m.step_streaming_predict(st)
+                stream_logits.append(lg)
+                _, st = m.step_streaming_absorb(x[:, t].to(torch.long), st)
+            lg_str = torch.stack(stream_logits, dim=1)
+
+        diff = (out_par.byte_logits - lg_str).abs().max().item()
+        assert diff < 1e-4, f"[{mode}] Parallel vs O(1) streaming mismatch: {diff:.2e}"
+
+
+def test_surprise_gradients_checkpoint_and_adaptive_moe():
+    """Verify finite gradients (incl. reflex head & surprise memory gates) and checkpoint parity."""
+    torch.manual_seed(13)
+    cfg = DCPAV5Config.v5_micro_surprise()
+    cfg = DCPAV5Config(**{**cfg.to_dict(), "swa_layer_indices": tuple(cfg.swa_layer_indices), "surprise_moe_threshold": -0.2})
+    m = DCPAModelV5(cfg).train()
+    torch.nn.init.normal_(m.patcher.w_fast_pred.weight, std=0.2)
+    x = torch.randint(32, 122, (2, 128), dtype=torch.uint8)
+    batch = _make_batch(x)
+
+    m.zero_grad(set_to_none=True)
+    out = m(batch, use_checkpoint=False)
+    out.loss_total.backward()
+    grads_ref = {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
+
+    for key_sub in ("patcher.w_fast_pred.weight", "layers.0.w_beta_surp", "layers.0.w_gamma_surp", "layers.0.moe.w_gu"):
+        assert key_sub in grads_ref, f"Missing gradient for {key_sub}"
+        assert torch.isfinite(grads_ref[key_sub]).all(), f"Non-finite gradient in {key_sub}"
+
+    m.zero_grad(set_to_none=True)
+    out_ck = m(batch, use_checkpoint=True)
+    out_ck.loss_total.backward()
+    for n, g_ref in grads_ref.items():
+        g_ck = dict(m.named_parameters())[n].grad
+        assert g_ck is not None and torch.allclose(g_ref, g_ck, atol=1e-4, rtol=1e-3), f"Ckpt grad mismatch on {n}"
+
+    m.post_optimizer_step(out)
+    assert out.metrics_tensors["high_surp_ratio"].item() > 0.0, "Adaptive Top-2 MoE should trigger at tau=-0.2"
+
+
+def test_surprise_visualizer_and_inspect():
+    from dcpa.visualize_surprise import render_surprise_ansi, render_surprise_html
+
+    torch.manual_seed(14)
+    m = DCPAModelV5(DCPAV5Config.v5_micro_surprise()).eval()
+    sample = b"def add(a, b):\n    return a + b\nThe quick brown fox."
+    info = m.inspect_surprise_patches(sample)
+    assert b"".join(info["patches"]) == sample
+    assert len(info["byte_surprises"]) == len(sample)
+    assert "Top-2" in render_surprise_ansi(m, sample)
+    assert "<div" in render_surprise_html(m, sample)
+
+
+def test_train_v5_two_rank_gloo_ddp_surprise(tmp_path):
+    """Verify full Unified Surprise (patching + memory + adaptive Top-2 MoE) over real 2-rank Gloo DDP."""
+    import subprocess
+    import sys
+
+    train_script = Path(__file__).resolve().parents[1] / "train" / "train_v5.py"
+    out_dir = tmp_path / "ddp_surprise_run"
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nproc_per_node=2",
+        str(train_script),
+        "--device",
+        "cpu",
+        "--preset",
+        "v5_micro_surprise",
+        "--patcher-mode",
+        "surprise",
+        "--surprise-memory",
+        "--surprise-adaptive-moe",
+        "--top-k-surprise",
+        "2",
+        "--surprise-moe-threshold",
+        "0.5",
+        "--out-dir",
+        str(out_dir),
+        "--smoke",
+        "--grad-checkpoint",
+        "--no-wandb",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, f"2-rank Surprise DDP failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert (out_dir / "ckpt_latest.pt").is_file()
+    assert (out_dir / "ckpt_final.pt").is_file()
+    assert "mode=surprise +surp_mem +surp_moe(1->2@tau=0.5)" in res.stdout
+    assert "fast=" in res.stdout and "top2=" in res.stdout

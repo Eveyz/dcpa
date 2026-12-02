@@ -1,13 +1,13 @@
-"""HTML and ANSI visualizers for DCPA v5 Unified Predictive-Surprise patching and adaptive Top-2 MoE."""
+"""HTML and ANSI visualizers for DCPA v6 Unified Predictive-Surprise patching and adaptive Top-2 MoE."""
 
 from __future__ import annotations
 
 import html
 
-from dcpa.model_v5 import DCPAModelV5
+from dcpa.model_v6 import DCPAModelV6
 
 
-def render_surprise_ansi(model: DCPAModelV5, text_bytes: bytes) -> str:
+def render_surprise_ansi(model: DCPAModelV6, text_bytes: bytes) -> str:
     """Format byte-level Shannon surprise + `|` patch boundaries + `[2x]` MoE markers for terminal."""
     info = model.inspect_surprise_patches(text_bytes)
     patches: list[bytes] = info["patches"]
@@ -43,7 +43,7 @@ def render_surprise_ansi(model: DCPAModelV5, text_bytes: bytes) -> str:
     return header + "\n" + sep.join(parts)
 
 
-def render_surprise_html(model: DCPAModelV5, text_bytes: bytes) -> str:
+def render_surprise_html(model: DCPAModelV6, text_bytes: bytes) -> str:
     """Render clean HTML heatmap with per-byte Shannon surprise shading, patch boundaries, and Top-2 tags."""
     info = model.inspect_surprise_patches(text_bytes)
     patches: list[bytes] = info["patches"]

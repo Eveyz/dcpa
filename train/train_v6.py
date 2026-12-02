@@ -1,11 +1,14 @@
-"""Minimal 1-Stage End-to-End Trainer for DCPA v5 (`DCPAModelV5`).
+"""Minimal 1-Stage End-to-End Trainer for DCPA v6 (Loop Hybrid + EpisodicSlotBank + Unified Surprise).
 
 Features:
-  - Single end-to-end training stage (zero 5-stage freeze/unfreeze choreography!).
-  - Two clean losses: Next-Byte CE (`loss_lang`) + H-Net Ratio Balance (`loss_ratio`).
-  - Reuses existing `.bin` / `.idx` / `.loss_mask.bin` datasets via `StaticGridByteDataset`.
-  - WSD learning rate schedule, gradient accumulation, AMP (`utils/device.py`), optional `torch.compile`,
-    distributed DDP (`utils/distributed.py`), W&B logging, and safetensors checkpoint export.
+  - 1 end-to-end training stage, zero custom Triton kernels, zero Transformer-grafting baggage.
+  - DDP-synchronized random loop depth `R in [loop_min_steps..loop_max_steps]` with last-k TBPTT.
+  - Optional online long-range binding & overwrite-correction mixer (`--episodic-mix-prob`) to keep
+    `EpisodicSlotBank` sharp against `b_sink` collapse.
+  - Multi-depth validation (`--eval-loop-depths 1,2,4,6`) to directly track Gate 2 monotonic test-time
+    thinking gain, plus Gate 3 episodic overwrite recall probe!
+  - Layer-level `torch.compile` (zero recompilation across varying `R`!), WSD LR schedule, AMP, DDP,
+    W&B logging, auto-resume, and safetensors export.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import random as _py_random
 import sys
 import time
 from pathlib import Path
@@ -28,10 +32,11 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from data.ragged_dataloader import StaticGridByteDataset, build_static_grid_dataloader
+from data.episodic_mixer import make_episodic_batch
+from data.ragged_dataloader import build_static_grid_dataloader
 from dcpa.compile_utils import get_clean_state_dict
-from dcpa.interfaces import DCPAV5Config, StaticGridBatch
-from dcpa.model_v5 import DCPAModelV5
+from dcpa.interfaces import DCPAV6Config, StaticGridBatch
+from dcpa.model_v6 import DCPAModelV6, sample_loop_steps_for_step
 from utils.device import (
     AsyncBatchPrefetcher,
     amp_autocast,
@@ -53,43 +58,32 @@ from utils.distributed import (
 )
 from utils.wandb_tracker import WandbTracker, resolve_wandb_settings
 
+V6_PRESETS = {
+    "v6_micro": DCPAV6Config.v6_micro,
+    "v6_22m": DCPAV6Config.v6_22m,
+    "v6_48m_flat": DCPAV6Config.v6_48m_flat,
+    "v6_48m_loop": DCPAV6Config.v6_48m_loop,
+    "v6_48m": DCPAV6Config.v6_48m,
+    "v6_200m": DCPAV6Config.v6_200m,
+    "v6_500m": DCPAV6Config.v6_500m,
+}
 
-def load_v5_config_from_yaml(path: str | Path, preset_override: Optional[str] = None) -> tuple[DCPAV5Config, dict[str, Any]]:
+
+def load_v6_config_from_yaml(path: str | Path, preset_override: Optional[str] = None) -> tuple[DCPAV6Config, dict[str, Any]]:
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Expected YAML mapping in {path}")
 
-    preset_name = (preset_override or str(raw.get("preset", "v5_48m"))).strip()
-    presets = {
-        "v5_micro": DCPAV5Config.v5_micro,
-        "v5_micro_surprise": DCPAV5Config.v5_micro_surprise,
-        "v5_22m": DCPAV5Config.v5_22m,
-        "v5_22m_surprise": DCPAV5Config.v5_22m_surprise,
-        "v5_48m": DCPAV5Config.v5_48m,
-        "v5_48m_surprise": DCPAV5Config.v5_48m_surprise,
-        "v5_200m": DCPAV5Config.v5_200m,
-        "v5_200m_surprise": DCPAV5Config.v5_200m_surprise,
-        "v5_500m": DCPAV5Config.v5_500m,
-        "v5_500m_surprise": DCPAV5Config.v5_500m_surprise,
-        "v5_smollm2_1p7b_dense": DCPAV5Config.v5_smollm2_1p7b_dense,
-        "v5_smollm2_1p7b_moe": DCPAV5Config.v5_smollm2_1p7b_moe,
-        "v5_llama32_1b_dense": DCPAV5Config.v5_llama32_1b_dense,
-        "v5_smollm3_3b_dense": DCPAV5Config.v5_smollm3_3b_dense,
-        "v5_smollm3_3b_moe": DCPAV5Config.v5_smollm3_3b_moe,
-        "v5_qwen3_8b_dense": DCPAV5Config.v5_qwen3_8b_dense,
-        "v5_qwen3_8b_moe": DCPAV5Config.v5_qwen3_8b_moe,
-    }
-    if preset_name not in presets:
-        raise ValueError(f"Unknown DCPA v5 preset: {preset_name!r}")
+    preset_name = (preset_override or str(raw.get("preset", "v6_48m"))).strip()
+    if preset_name not in V6_PRESETS:
+        raise ValueError(f"Unknown DCPA v6 preset: {preset_name!r}; expected one of {tuple(V6_PRESETS)}")
 
-    cfg_dict = presets[preset_name]().to_dict()
+    cfg_dict = V6_PRESETS[preset_name]().to_dict()
     if preset_override is None or preset_override.strip() == str(raw.get("preset", "")).strip():
         for k, v in (raw.get("model") or {}).items():
             if k in cfg_dict:
                 cfg_dict[k] = v
-    if isinstance(cfg_dict.get("swa_layer_indices"), list):
-        cfg_dict["swa_layer_indices"] = tuple(int(x) for x in cfg_dict["swa_layer_indices"])
-    return DCPAV5Config(**cfg_dict), raw
+    return DCPAV6Config(**cfg_dict), raw
 
 
 def wsd_lr_multiplier(step: int, total_steps: int, warmup_steps: int, decay_frac: float, min_ratio: float) -> float:
@@ -125,12 +119,26 @@ def make_synthetic_batch(P: int, T: int, seed: int) -> StaticGridBatch:
     return StaticGridBatch(x, doc_id, doc_start, doc_end, lw, meta)
 
 
+def compile_v6_submodules(model: DCPAModelV6) -> None:
+    """Compile static-shape submodules so varying loop depth `R` triggers ZERO recompilation."""
+    if not hasattr(torch, "compile"):
+        return
+    model.byte_encoder = torch.compile(model.byte_encoder, dynamic=False)  # type: ignore[assignment]
+    model.byte_decoder = torch.compile(model.byte_decoder, dynamic=False)  # type: ignore[assignment]
+    for i in range(len(model.prelude)):
+        model.prelude[i] = torch.compile(model.prelude[i], dynamic=False)  # type: ignore[assignment]
+    for i in range(len(model.core)):
+        model.core[i] = torch.compile(model.core[i], dynamic=False)  # type: ignore[assignment]
+    for i in range(len(model.coda)):
+        model.coda[i] = torch.compile(model.coda[i], dynamic=False)  # type: ignore[assignment]
+
+
 def save_checkpoint(
     out_dir: Path,
-    model: DCPAModelV5,
+    model: DCPAModelV6,
     optimizer: torch.optim.Optimizer,
     step: int,
-    cfg: DCPAV5Config,
+    cfg: DCPAV6Config,
     tag: str = "latest",
     scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Path:
@@ -148,12 +156,15 @@ def save_checkpoint(
     torch.save(payload, tmp_path)
     os.replace(tmp_path, ckpt_path)
     cfg.save_json(out_dir / "config.json")
-    # Also export lightweight ~106 MB FP16 weights_only safetensors for easy Kaggle download/backup
     try:
         from safetensors.torch import save_file as st_save_file
 
         st_tensors = {
-            k: (v.detach().to("cpu", dtype=torch.float16).contiguous().clone() if v.is_floating_point() else v.detach().cpu().contiguous().clone())
+            k: (
+                v.detach().to("cpu", dtype=torch.float16).contiguous().clone()
+                if v.is_floating_point()
+                else v.detach().cpu().contiguous().clone()
+            )
             for k, v in payload["model"].items()
         }
         st_tmp = out_dir / f".weights_{tag}_fp16.safetensors.tmp"
@@ -166,28 +177,63 @@ def save_checkpoint(
 
 
 @torch.no_grad()
-def evaluate_bpb(
-    model: DCPAModelV5,
+def evaluate_v6(
+    model: DCPAModelV6,
     val_iter_fn,
     device: torch.device,
     amp_dtype: Optional[torch.dtype],
+    *,
     num_batches: int = 8,
+    eval_loop_depths: tuple[int, ...] = (1, 2, 4, 6),
+    run_episodic_probe: bool = True,
+    seed: int = 999,
 ) -> dict[str, float]:
+    """Evaluate default val BPB, Gate 2 multi-depth scaling (`val_bpb@R*`), and Gate 3 episodic probe."""
     model.eval()
-    totals: dict[str, float] = {}
-    n = 0
-    for batch in val_iter_fn():
-        if n >= num_batches:
+    cfg = model.cfg
+
+    # Cache validation batches on CPU so multi-depth comparisons use IDENTICAL data!
+    cached_batches: list[StaticGridBatch] = []
+    for b in val_iter_fn():
+        cached_batches.append(b)
+        if len(cached_batches) >= num_batches:
             break
-        batch_dev = batch.to(device, non_blocking=(device.type == "cuda"))
+
+    totals: dict[str, float] = {}
+    for b in cached_batches:
+        b_dev = b.to(device, non_blocking=(device.type == "cuda"))
         with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
-            out = model(batch_dev, use_checkpoint=False)
+            out = model(b_dev, use_checkpoint=False)
         m = out.materialize_metrics()
         for k, v in m.items():
             totals[k] = totals.get(k, 0.0) + v
-        n += 1
+    n = max(len(cached_batches), 1)
+    res = {f"val_{k}": v / n for k, v in totals.items()}
+
+    # Gate 2: Multi-depth test-time loop scaling check (same weights, same batches, varying R!)
+    if cfg.has_loop_core and eval_loop_depths:
+        for r_val in eval_loop_depths:
+            bpb_sum = 0.0
+            for b in cached_batches:
+                b_dev = b.to(device, non_blocking=(device.type == "cuda"))
+                with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
+                    out_r = model(b_dev, use_checkpoint=False, loop_steps=int(r_val))
+                bpb_sum += float((out_r.loss_lang / 0.6931471805599453).detach().float().item())
+            res[f"val_bpb_R{int(r_val)}"] = bpb_sum / n
+
+    # Gate 3: Long-range binding & overwrite-correction episodic recall probe
+    if run_episodic_probe:
+        ep_batch = make_episodic_batch(
+            min(cfg.grid_lanes, 16), cfg.grid_bytes, seed=seed + 777, force_overwrite=True
+        ).to(device)
+        with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
+            ep_out = model(ep_batch, use_checkpoint=False)
+        ep_m = ep_out.materialize_metrics()
+        res["val_ep_ow_bpb"] = ep_m["bpb"]
+        res["val_ep_ow_mass"] = ep_m["ep_attn_mass"]
+
     model.train()
-    return {f"val_{k}": v / max(n, 1) for k, v in totals.items()}
+    return res
 
 
 def _run_training(args: argparse.Namespace, dist_ctx) -> None:
@@ -198,10 +244,10 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     seed_everything(args.seed + dist_ctx.rank)
 
     if args.smoke and args.preset is None:
-        cfg = DCPAV5Config.v5_micro()
+        cfg = DCPAV6Config.v6_micro()
         raw = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) if Path(args.config).exists() else {}
     else:
-        cfg, raw = load_v5_config_from_yaml(args.config, preset_override=args.preset)
+        cfg, raw = load_v6_config_from_yaml(args.config, preset_override=args.preset)
 
     cfg_ov: dict[str, Any] = {}
     if args.grid_lanes is not None:
@@ -212,23 +258,15 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         cfg_ov["grid_segs"] = args.grid_segs
     if args.patcher_mode is not None:
         cfg_ov["patcher_mode"] = args.patcher_mode
-    if args.surprise_memory is not None:
-        cfg_ov["use_surprise_memory"] = bool(args.surprise_memory)
-    if args.surprise_adaptive_moe is not None:
-        cfg_ov["use_surprise_adaptive_moe"] = bool(args.surprise_adaptive_moe)
-    if args.top_k_surprise is not None:
-        cfg_ov["top_k_surprise"] = int(args.top_k_surprise)
-    if args.surprise_moe_threshold is not None:
-        cfg_ov["surprise_moe_threshold"] = float(args.surprise_moe_threshold)
-    if args.lambda_fast_ce is not None:
-        cfg_ov["lambda_fast_ce"] = float(args.lambda_fast_ce)
+    if args.use_episodic_bank is not None:
+        cfg_ov["use_episodic_bank"] = bool(args.use_episodic_bank)
+    if args.loop_deep_top0 is not None:
+        cfg_ov["loop_deep_top0_moe"] = bool(args.loop_deep_top0)
     if args.lr is not None:
         cfg_ov["lr"] = float(args.lr)
     if cfg_ov:
         merged = {**cfg.to_dict(), **cfg_ov}
-        if isinstance(merged.get("swa_layer_indices"), list):
-            merged["swa_layer_indices"] = tuple(int(x) for x in merged["swa_layer_indices"])
-        cfg = DCPAV5Config(**merged)
+        cfg = DCPAV6Config(**merged)
 
     hw_cfg = raw.get("hardware") or {}
     tr_cfg = raw.get("training") or {}
@@ -253,25 +291,20 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     eval_every = 2 if args.smoke else int(tr_cfg.get("eval_every_steps", 500))
     save_every = 4 if args.smoke else int(tr_cfg.get("save_every_steps", 1000))
     log_every = max(1, int((raw.get("wandb") or {}).get("log_every_steps", 10)))
-
-    model = DCPAModelV5(cfg).to(device)
-    train_scope = str(args.train_scope or tr_cfg.get("train_scope", "all")).strip()
+    episodic_mix_prob = float(
+        data_cfg.get("episodic_mix_prob", 0.0) if args.episodic_mix_prob is None else args.episodic_mix_prob
+    )
     freeze_patcher_stats = bool(
         tr_cfg.get("freeze_patcher_stats", False) if args.freeze_patcher_stats is None else args.freeze_patcher_stats
     )
-    trainable_n, total_n = model.apply_train_scope(train_scope)
-    if dist_ctx.is_primary and train_scope != "all":
-        print(
-            f"[Scope] train_scope={train_scope} -> trainable={trainable_n:,} / {total_n:,} "
-            f"({100.0 * trainable_n / max(total_n, 1):.2f}%)",
-            flush=True,
-        )
+    eval_depths = tuple(int(x.strip()) for x in args.eval_loop_depths.split(",") if x.strip())
+
+    model = DCPAModelV6(cfg).to(device)
     opt_kw: dict[str, Any] = {"betas": (0.9, 0.95), "eps": 1e-8}
     if device.type == "cuda":
         opt_kw["fused"] = True
     optimizer = torch.optim.AdamW(model.parameter_groups(), **opt_kw)
 
-    # Auto-resume from existing v5 checkpoint when available
     out_dir = Path(args.out_dir)
     start_step = 0
     resume_path: Optional[Path] = None
@@ -297,7 +330,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     print(f"[Resume][WARN] GradScaler state skipped ({sc_exc})", flush=True)
         start_step = int(ck.get("step", 0))
         if dist_ctx.is_primary:
-            print(f"[Resume] Loaded v5 checkpoint {resume_path} at step {start_step}", flush=True)
+            print(f"[Resume] Loaded v6 checkpoint {resume_path} at step {start_step}", flush=True)
     elif (not args.smoke) and args.init_from:
         init_path = Path(args.init_from)
         if not init_path.is_file():
@@ -310,12 +343,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             ck = torch.load(init_path, map_location="cpu", weights_only=False)
             sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
         model.load_state_dict(sd, strict=True)
-        start_step = 0
         if dist_ctx.is_primary:
-            print(
-                f"[InitFrom] Loaded weights-only {init_path} -> step=0 (lr={cfg.lr:g}, fresh AdamW)",
-                flush=True,
-            )
+            print(f"[InitFrom] Loaded weights-only {init_path} -> step=0 (lr={cfg.lr:g})", flush=True)
 
     if dist_ctx.world_size > 1:
         broadcast_model_state(model, dist_ctx)
@@ -323,23 +352,30 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     p_stats = model.count_parameters()
     state_kb = model.init_stream_state(1, device=device).state_bytes() / 1024.0
     if dist_ctx.is_primary:
-        surp_desc = (
-            f"mode={cfg.patcher_mode}"
-            + (" +surp_mem" if cfg.use_surprise_memory else "")
-            + (f" +surp_moe({cfg.top_k_experts}->{cfg.top_k_surprise}@tau={cfg.surprise_moe_threshold:g})" if cfg.use_surprise_adaptive_moe else "")
+        loop_desc = (
+            f"Loop({len(cfg.prelude_layers)}+{len(cfg.core_layers)}xR{list(cfg.loop_step_choices)}, "
+            f"mean={cfg.mean_train_loop_steps:.2f}, tbptt={cfg.loop_bptt_steps}, deep_top0={cfg.loop_deep_top0_moe})"
+            if cfg.has_loop_core
+            else f"Flat({len(cfg.prelude_layers)}L)"
+        )
+        ep_desc = (
+            f"Episodic({cfg.ep_num_slots}x{cfg.ep_dv}, C={cfg.ep_chunk_size}, m={cfg.ep_writes_per_chunk}, mix={episodic_mix_prob:.2f})"
+            if cfg.use_episodic_bank
+            else "Episodic=OFF"
         )
         print(
-            f"[DCPA v5] {raw.get('experiment_name', 'v5')} | {surp_desc} | device={device} | world={dist_ctx.world_size} | "
-            f"amp={amp_dtype or 'fp32'} | grid=[P={cfg.grid_lanes},T={cfg.grid_bytes},S={cfg.grid_segs}] | "
+            f"[DCPA v6] {raw.get('experiment_name', 'v6')} | {loop_desc} | {ep_desc} | "
+            f"device={device} | world={dist_ctx.world_size} | amp={amp_dtype or 'fp32'} | "
+            f"grid=[P={cfg.grid_lanes},T={cfg.grid_bytes},S={cfg.grid_segs},W={cfg.swa_window}] | "
             f"params={p_stats['trainable_total']:,} (active={p_stats['active_avg_per_patch']:,}) | "
             f"O(1) state={state_kb:.1f} KB/stream",
             flush=True,
         )
 
-    if use_compile and device.type == "cuda" and hasattr(torch, "compile"):
-        model = torch.compile(model, dynamic=False)  # type: ignore[assignment]
+    if use_compile and device.type == "cuda":
+        compile_v6_submodules(model)
 
-    # DataLoader (real .bin/.idx/.loss_mask.bin shards + optional pretrain replay mix for SFT)
+    # DataLoader + optional online episodic binding/overwrite mixer + optional replay
     data_dir = Path(args.data_dir)
     bin_prefix = args.bin_prefix if args.bin_prefix is not None else str(data_cfg.get("bin_prefix", ""))
     train_bin = data_dir / f"{bin_prefix}train.bin"
@@ -347,17 +383,21 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     val_bin = data_dir / f"{bin_prefix}val.bin"
     val_idx = data_dir / f"{bin_prefix}val.idx"
     use_real_data = (not args.smoke) and train_bin.exists() and train_idx.exists()
+
+    ep_seed_counter = [0]
+    mix_rng = _py_random.Random(args.seed + 7777 + dist_ctx.rank * 997)
+
     if use_real_data:
         if args.domain_weights:
             dom_w = {}
             for pair in args.domain_weights.split(","):
                 pair = pair.strip()
-                if not pair:
-                    continue
-                k_s, v_s = pair.split(":", 1)
-                dom_w[int(k_s.strip())] = float(v_s.strip())
+                if pair:
+                    k_s, v_s = pair.split(":", 1)
+                    dom_w[int(k_s.strip())] = float(v_s.strip())
         else:
             dom_w = {int(k): float(v) for k, v in (data_cfg.get("domain_weights") or {}).items()}
+
         train_loader = build_static_grid_dataloader(
             bin_path=train_bin,
             idx_path=train_idx,
@@ -368,9 +408,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         )
         train_iter: Iterator[StaticGridBatch] = iter(train_loader)
 
-        replay_prob = float(
-            args.replay_prob if args.replay_prob is not None else data_cfg.get("replay_prob", 0.0)
-        )
+        replay_prob = float(args.replay_prob if args.replay_prob is not None else data_cfg.get("replay_prob", 0.0))
         replay_loader = None
         replay_iter: Optional[Iterator[StaticGridBatch]] = None
         if args.replay_data_dir and replay_prob > 0.0:
@@ -386,19 +424,18 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     seed=args.seed + 54321 + dist_ctx.rank * 997,
                 )
                 replay_iter = iter(replay_loader)
-                if dist_ctx.is_primary:
-                    print(
-                        f"[Data] Primary={train_bin.name} + Replay={r_dir / 'train.bin'} (replay_prob={replay_prob:.2f})",
-                        flush=True,
-                    )
-
-        import random as _py_random
-
-        mix_rng = _py_random.Random(args.seed + 7777 + dist_ctx.rank * 997)
 
         def next_batch_cpu() -> StaticGridBatch:
             nonlocal train_iter, replay_iter
-            if replay_iter is not None and replay_loader is not None and mix_rng.random() < replay_prob:
+            r_draw = mix_rng.random()
+            if episodic_mix_prob > 0.0 and r_draw < episodic_mix_prob:
+                ep_seed_counter[0] += 1
+                return make_episodic_batch(
+                    cfg.grid_lanes,
+                    cfg.grid_bytes,
+                    seed=args.seed + 31337 + dist_ctx.rank * 10007 + ep_seed_counter[0],
+                )
+            if replay_iter is not None and replay_loader is not None and r_draw < (episodic_mix_prob + replay_prob):
                 try:
                     return next(replay_iter)
                 except StopIteration:
@@ -431,19 +468,17 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
         def next_batch_cpu() -> StaticGridBatch:
             step_counter[0] += 1
+            if episodic_mix_prob > 0.0 and mix_rng.random() < episodic_mix_prob:
+                return make_episodic_batch(
+                    cfg.grid_lanes, cfg.grid_bytes, args.seed + dist_ctx.rank * 100003 + step_counter[0]
+                )
             return make_synthetic_batch(
-                cfg.grid_lanes,
-                cfg.grid_bytes,
-                args.seed + dist_ctx.rank * 100003 + step_counter[0],
+                cfg.grid_lanes, cfg.grid_bytes, args.seed + dist_ctx.rank * 100003 + step_counter[0]
             )
 
         def val_iter_fn():
             for i in range(2):
-                yield make_synthetic_batch(
-                    cfg.grid_lanes,
-                    cfg.grid_bytes,
-                    args.seed + 10000 + dist_ctx.rank * 997 + i,
-                )
+                yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 10000 + dist_ctx.rank * 997 + i)
 
     prefetcher = AsyncBatchPrefetcher(device=device, enabled=(device.type == "cuda"))
     prefetcher.prefetch(next_batch_cpu)
@@ -480,6 +515,11 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         accum_rate: Optional[torch.Tensor] = None
         accum_surp_mean: Optional[torch.Tensor] = None
         accum_surp_std: Optional[torch.Tensor] = None
+        accum_churn_mean: Optional[torch.Tensor] = None
+        accum_churn_std: Optional[torch.Tensor] = None
+        last_deep_arousal: Optional[list[Optional[torch.Tensor]]] = None
+        last_deep_mask: Optional[torch.Tensor] = None
+        churn_micros = 0
         last_out = None
 
         for micro in range(grad_accum):
@@ -487,14 +527,20 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             if micro + 1 < grad_accum or step + 1 < total_steps:
                 prefetcher.prefetch(next_batch_cpu)
 
+            # DDP-synchronized random loop depth R (identical across all ranks!)
+            r_step = sample_loop_steps_for_step(cfg, args.seed, step, micro) if cfg.has_loop_core else None
+
             with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
-                out = model(batch_dev, use_checkpoint=use_ckpt)
+                out = model(batch_dev, use_checkpoint=use_ckpt, loop_steps=r_step)
                 scaled_loss = out.loss_total / float(grad_accum)
             if use_fp16:
                 scaler.scale(scaled_loss).backward()
             else:
                 scaled_loss.backward()
             last_out = out
+            if any(a is not None for a in out.arousal_deep):
+                last_deep_arousal = out.arousal_deep
+                last_deep_mask = out.seg_map.seg_valid
 
             if accum_counts is None:
                 accum_counts = [c.detach().clone() for c in out.expert_counts]
@@ -512,6 +558,16 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 ss_val = out.surp_std_batch.detach().float() / float(grad_accum)
                 accum_surp_mean = sm_val.clone() if accum_surp_mean is None else (accum_surp_mean + sm_val)
                 accum_surp_std = ss_val.clone() if accum_surp_std is None else (accum_surp_std + ss_val)
+            if out.has_churn_stats:
+                cm_val = out.churn_mean_batch.detach().float()
+                cs_val = out.churn_std_batch.detach().float()
+                accum_churn_mean = cm_val.clone() if accum_churn_mean is None else (accum_churn_mean + cm_val)
+                accum_churn_std = cs_val.clone() if accum_churn_std is None else (accum_churn_std + cs_val)
+                churn_micros += 1
+
+        if churn_micros > 0 and accum_churn_mean is not None and accum_churn_std is not None:
+            accum_churn_mean = accum_churn_mean / float(churn_micros)
+            accum_churn_std = accum_churn_std / float(churn_micros)
 
         if dist_ctx.world_size > 1:
             all_reduce_gradients_coalesced(
@@ -529,6 +585,9 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 sync_tensor_avg_(accum_surp_mean, dist_ctx)
             if accum_surp_std is not None:
                 sync_tensor_avg_(accum_surp_std, dist_ctx)
+            if accum_churn_mean is not None and accum_churn_std is not None:
+                sync_tensor_avg_(accum_churn_mean, dist_ctx)
+                sync_tensor_avg_(accum_churn_std, dist_ctx)
 
         if use_fp16:
             scaler.unscale_(optimizer)
@@ -549,16 +608,24 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             opt_stepped = True
 
         assert last_out is not None
-        raw_model = getattr(model, "_orig_mod", model)
         if opt_stepped:
-            raw_model.post_optimizer_step(
+            model.post_optimizer_step(
                 last_out,
                 expert_counts_override=accum_counts,
                 boundary_rate_override=accum_rate,
                 surp_mean_override=accum_surp_mean,
                 surp_std_override=accum_surp_std,
+                churn_mean_override=accum_churn_mean,
+                churn_std_override=accum_churn_std,
+                arousal_deep_override=last_deep_arousal,
+                arousal_deep_mask_override=last_deep_mask,
                 freeze_patcher_stats=freeze_patcher_stats,
             )
+            if dist_ctx.world_size > 1 and not freeze_patcher_stats:
+                for layer in model.all_unique_layers:
+                    sync_tensor_avg_(layer.moe.tau_base_top2, dist_ctx)
+                    sync_tensor_avg_(layer.moe.tau_deep_skip, dist_ctx)
+                    sync_tensor_avg_(layer.moe.tau_deep_top2, dist_ctx)
 
         steps_since_log += 1
         last_completed_step = step + 1
@@ -574,14 +641,21 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             metrics["lr"] = optimizer.param_groups[0]["lr"]
             metrics["kb_per_sec"] = kb_s
             if dist_ctx.is_primary:
-                surp_log = ""
-                if cfg.uses_reflex_surprise:
-                    surp_log += f" fast={metrics['fast_bpb']:.2f}"
-                if cfg.use_surprise_adaptive_moe:
-                    surp_log += f" top2={metrics['high_surp_ratio']:.2f}"
+                ep_log = ""
+                if cfg.use_episodic_bank:
+                    ep_log = (
+                        f" ep(m={metrics['ep_attn_mass']:.2f},ow={metrics['ep_overwrite_rate']:.2f},"
+                        f"sal={metrics['ep_mean_sal']:.2f})"
+                    )
+                r_log = (
+                    f" R={int(round(metrics['loop_steps']))}(top0={metrics['deep_top0_ratio']:.2f})"
+                    if cfg.has_loop_core
+                    else ""
+                )
                 print(
                     f"step {step + 1:5d}/{total_steps} | loss={metrics['loss_total']:.4f} "
-                    f"bpb={metrics['bpb']:.3f}{surp_log} rate={metrics['boundary_rate']:.3f} "
+                    f"bpb={metrics['bpb']:.3f} fast={metrics['fast_bpb']:.2f}{r_log} "
+                    f"top2={metrics['high_surp_ratio']:.2f}{ep_log} rate={metrics['boundary_rate']:.3f} "
                     f"ovf={metrics['overflow_byte_ratio']:.4f} gnorm={grad_norm:.2f} | {kb_s:.1f} KB/s",
                     flush=True,
                 )
@@ -595,7 +669,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                         "spike_rate": metrics["boundary_rate"],
                         "grad_norm": grad_norm,
                     },
-                    applied_lrs={"v5": optimizer.param_groups[0]["lr"]},
+                    applied_lrs={"v6": optimizer.param_groups[0]["lr"]},
                     kb_per_sec=kb_s,
                     total_steps=total_steps,
                 )
@@ -603,17 +677,27 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             steps_since_log = 0
 
         if (step + 1) % eval_every == 0 or (step + 1) == total_steps:
-            val_m = evaluate_bpb(raw_model, val_iter_fn, device, amp_dtype, num_batches=2 if args.smoke else 8)
+            val_m = evaluate_v6(
+                model,
+                val_iter_fn,
+                device,
+                amp_dtype,
+                num_batches=2 if args.smoke else 8,
+                eval_loop_depths=(1, 2, 4) if args.smoke else eval_depths,
+                run_episodic_probe=True,
+                seed=args.seed + step,
+            )
             if dist_ctx.world_size > 1:
                 val_m = all_reduce_metrics_dict(val_m, dist_ctx, device)
             if dist_ctx.is_primary:
-                print(
-                    f"  [eval @ {step + 1}] " + " ".join(f"{k}={v:.4f}" for k, v in val_m.items()),
-                    flush=True,
-                )
+                keys_show = ["val_bpb", "val_fast_bpb", "val_boundary_rate", "val_overflow_byte_ratio"]
+                keys_show += [k for k in val_m if k.startswith("val_bpb_R")]
+                keys_show += ["val_ep_ow_bpb", "val_ep_ow_mass", "val_ep_attn_mass"]
+                shown = [f"{k}={val_m[k]:.4f}" for k in keys_show if k in val_m]
+                print(f"  [eval @ {step + 1}] " + " ".join(shown), flush=True)
 
         if dist_ctx.is_primary and (step + 1) % save_every == 0:
-            ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
+            ckpt = save_checkpoint(out_dir, model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
             print(f"  [saved] {ckpt}", flush=True)
 
         if max_wall_sec > 0.0:
@@ -621,19 +705,15 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             hit = sync_bool_any(local_hit, dist_ctx, device) if dist_ctx.world_size > 1 else local_hit
             if hit:
                 if dist_ctx.is_primary:
-                    ckpt = save_checkpoint(out_dir, raw_model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
-                    print(
-                        f"[WallClock] Reached {args.max_wall_hours:.2f}h limit at step {step + 1}; saved {ckpt} and exiting cleanly.",
-                        flush=True,
-                    )
+                    ckpt = save_checkpoint(out_dir, model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
+                    print(f"[WallClock] Reached {args.max_wall_hours:.2f}h limit at step {step + 1}; saved {ckpt}.", flush=True)
                 break
 
     final_step = min(total_steps, last_completed_step)
     if dist_ctx.is_primary:
-        raw_model = getattr(model, "_orig_mod", model)
-        save_checkpoint(out_dir, raw_model, optimizer, final_step, cfg, tag="latest", scaler=scaler)
+        save_checkpoint(out_dir, model, optimizer, final_step, cfg, tag="latest", scaler=scaler)
         if final_step >= total_steps:
-            save_checkpoint(out_dir, raw_model, optimizer, final_step, cfg, tag="final", scaler=scaler)
+            save_checkpoint(out_dir, model, optimizer, final_step, cfg, tag="final", scaler=scaler)
         (out_dir / "summary.json").write_text(json.dumps(p_stats, indent=2), encoding="utf-8")
     tracker.finish()
     if dist_ctx.world_size > 1:
@@ -641,22 +721,22 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="DCPA v5 Minimalist Parallel 1-Stage Trainer")
-    ap.add_argument("--config", type=str, default="configs/v5/dcpa_v5_48m.yaml")
-    ap.add_argument("--preset", type=str, default=None)
+    ap = argparse.ArgumentParser(description="DCPA v6 Brain-Native 1-Stage Trainer")
+    ap.add_argument("--config", type=str, default="configs/v6/dcpa_v6_48m.yaml")
+    ap.add_argument("--preset", type=str, default=None, choices=tuple(V6_PRESETS))
     ap.add_argument("--device", type=str, default="auto", help="auto | cuda | cuda:N | mps | cpu")
     ap.add_argument("--data-dir", type=str, default="artifacts/data")
-    ap.add_argument("--bin-prefix", type=str, default=None, help="Shard filename prefix, e.g. 'sft_' for sft_train.bin")
-    ap.add_argument("--domain-weights", type=str, default=None, help="Optional override e.g. '0:0.78,2:0.10,3:0.12'")
-    ap.add_argument("--replay-data-dir", type=str, default=None, help="Optional pretrain data dir mixed in during SFT")
-    ap.add_argument("--replay-prob", type=float, default=None, help="Fraction of batches drawn from --replay-data-dir (e.g. 0.15)")
-    ap.add_argument("--out-dir", type=str, default="artifacts/v5_run")
-    ap.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or path to checkpoint .pt")
-    ap.add_argument("--init-from", type=str, default=None, help="Load pretrained weights only (.pt or .safetensors) at step=0 for SFT/Graft")
-    ap.add_argument("--train-scope", type=str, default=None, choices=("all", "codec_only", "deltanet_only"), help="Freeze scope for 3-stage Route-2 grafting")
-    ap.add_argument("--freeze-patcher-stats", dest="freeze_patcher_stats", action="store_true", default=None, help="Freeze patcher b_rate/s_ema stats (recommended for SFT)")
+    ap.add_argument("--bin-prefix", type=str, default=None)
+    ap.add_argument("--domain-weights", type=str, default=None)
+    ap.add_argument("--replay-data-dir", type=str, default=None)
+    ap.add_argument("--replay-prob", type=float, default=None)
+    ap.add_argument("--episodic-mix-prob", type=float, default=None, help="Online long-range binding/overwrite episode fraction (e.g. 0.08)")
+    ap.add_argument("--out-dir", type=str, default="artifacts/v6_run")
+    ap.add_argument("--resume", type=str, default="auto")
+    ap.add_argument("--init-from", type=str, default=None)
+    ap.add_argument("--freeze-patcher-stats", dest="freeze_patcher_stats", action="store_true", default=None)
     ap.add_argument("--no-freeze-patcher-stats", dest="freeze_patcher_stats", action="store_false")
-    ap.add_argument("--lr", type=float, default=None, help="Override base learning rate (e.g. 6e-5 for SFT)")
+    ap.add_argument("--lr", type=float, default=None)
     ap.add_argument("--total-steps", type=int, default=None)
     ap.add_argument("--grad-accum", type=int, default=None)
     ap.add_argument("--amp", type=str, default=None, choices=("auto", "fp32", "bf16", "fp16"))
@@ -664,14 +744,12 @@ def main() -> None:
     ap.add_argument("--grid-bytes", type=int, default=None)
     ap.add_argument("--grid-segs", type=int, default=None)
     ap.add_argument("--patcher-mode", type=str, default=None, choices=("fixed", "cosine", "surprise", "surprise_hybrid"))
-    ap.add_argument("--surprise-memory", dest="surprise_memory", action="store_true", default=None)
-    ap.add_argument("--no-surprise-memory", dest="surprise_memory", action="store_false")
-    ap.add_argument("--surprise-adaptive-moe", dest="surprise_adaptive_moe", action="store_true", default=None)
-    ap.add_argument("--no-surprise-adaptive-moe", dest="surprise_adaptive_moe", action="store_false")
-    ap.add_argument("--top-k-surprise", type=int, default=None)
-    ap.add_argument("--surprise-moe-threshold", type=float, default=None)
-    ap.add_argument("--lambda-fast-ce", type=float, default=None)
-    ap.add_argument("--max-wall-hours", type=float, default=0.0, help="Graceful checkpoint & exit before timeout (e.g. 10.5 on Kaggle)")
+    ap.add_argument("--episodic-bank", dest="use_episodic_bank", action="store_true", default=None)
+    ap.add_argument("--no-episodic-bank", dest="use_episodic_bank", action="store_false")
+    ap.add_argument("--loop-deep-top0", dest="loop_deep_top0", action="store_true", default=None)
+    ap.add_argument("--no-loop-deep-top0", dest="loop_deep_top0", action="store_false")
+    ap.add_argument("--eval-loop-depths", type=str, default="1,2,4,6,8", help="Comma-separated R values for Gate 2 test-time scaling eval")
+    ap.add_argument("--max-wall-hours", type=float, default=0.0)
     ap.add_argument("--wandb", dest="wandb", action="store_true", default=None)
     ap.add_argument("--no-wandb", dest="wandb", action="store_false")
     ap.add_argument("--wandb-project", type=str, default=None)

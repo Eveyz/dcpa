@@ -1,9 +1,7 @@
 """CLI entrypoint to visualize Causal Reflex Shannon Surprise, Dynamic Patch Cuts, and Top-2 MoE Triggers.
 
 Usage:
-  PYTHONPATH=.:dcpa-train-py python scripts/visualize_surprise.py \
-      --ckpt /kaggle/working/dcpa_v5_surprise/ckpt_latest.pt \
-      --text "def fibonacci(n):\n    return n if n <= 1 else fibonacci(n-1) + fibonacci(n-2)\n"
+  PYTHONPATH=.:dcpa-train-py python scripts/visualize_surprise.py --preset v6_micro
 """
 
 from __future__ import annotations
@@ -19,15 +17,16 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "dcpa-train-py")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from dcpa.interfaces import DCPAV5Config
-from dcpa.model_v5 import DCPAModelV5
+from dcpa.interfaces import DCPAV6Config
+from dcpa.model_v6 import DCPAModelV6
 from dcpa.visualize_surprise import render_surprise_ansi, render_surprise_html
+from train.train_v6 import V6_PRESETS
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Visualize DCPA v5 Surprise patching and adaptive MoE triggers")
+    ap = argparse.ArgumentParser(description="Visualize DCPA v6 Surprise patching and adaptive MoE triggers")
     ap.add_argument("--ckpt", type=str, default=None, help="Path to ckpt_latest.pt / ckpt_final.pt")
-    ap.add_argument("--preset", type=str, default="v5_micro_surprise")
+    ap.add_argument("--preset", type=str, default="v6_micro", choices=tuple(V6_PRESETS))
     ap.add_argument(
         "--text",
         type=str,
@@ -37,19 +36,10 @@ def main() -> None:
 
     if args.ckpt is not None:
         ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-        cfg_d = dict(ck["config"])
-        if isinstance(cfg_d.get("swa_layer_indices"), list):
-            cfg_d["swa_layer_indices"] = tuple(int(x) for x in cfg_d["swa_layer_indices"])
-        model = DCPAModelV5(DCPAV5Config(**cfg_d)).eval()
+        model = DCPAModelV6(DCPAV6Config(**dict(ck["config"]))).eval()
         model.load_state_dict(ck["model"])
     else:
-        presets = {
-            "v5_micro": DCPAV5Config.v5_micro,
-            "v5_micro_surprise": DCPAV5Config.v5_micro_surprise,
-            "v5_22m_surprise": DCPAV5Config.v5_22m_surprise,
-            "v5_48m_surprise": DCPAV5Config.v5_48m_surprise,
-        }
-        model = DCPAModelV5(presets[args.preset]()).eval()
+        model = DCPAModelV6(V6_PRESETS[args.preset]()).eval()
 
     print(render_surprise_ansi(model, args.text.encode("utf-8")))
 

@@ -1,4 +1,4 @@
-"""Core modules for DCPA v5 Minimalist Parallel."""
+"""Core modules for DCPA v6 (Brain-Native Loop Hybrid + EpisodicSlotBank + Deep Top-0 MoE)."""
 
 from dcpa.modules.byte_patcher import (
     DynamicBytePatcher,
@@ -6,6 +6,7 @@ from dcpa.modules.byte_patcher import (
     LocalByteEncoder,
     PatcherOutput,
 )
+from dcpa.modules.episodic_bank import EpisodicBankTrace, EpisodicSlotBank
 from dcpa.modules.gated_deltanet import GatedDeltaNetLayer
 from dcpa.modules.moe import DecoupledMoE, SwiGLUFFN
 from dcpa.modules.sliding_window import (
@@ -21,6 +22,8 @@ __all__ = [
     "LocalTransformerBlock",
     "SlidingWindowBackboneLayer",
     "GatedDeltaNetLayer",
+    "EpisodicBankTrace",
+    "EpisodicSlotBank",
     "PatcherOutput",
     "LocalByteEncoder",
     "DynamicBytePatcher",

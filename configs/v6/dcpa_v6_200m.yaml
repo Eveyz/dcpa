@@ -1,0 +1,95 @@
+# DCPA v6 200M Scale-Up (SM80+ BF16 F.grouped_mm, E=16 Fine-Grained MoE)
+# Exact footprint: 210.15M total | 53.34M active/patch (25.4%!) | O(1) ~4.33 MB fp32 (~2.2 MB bf16) state
+schema_version: 6
+architecture: dcpa_v6_brain
+experiment_name: dcpa_v6_200m
+preset: v6_200m
+
+model:
+  vocab_size: 256
+  grid_lanes: 32
+  grid_bytes: 4096
+  grid_segs: 768
+  max_patch_len: 16
+  target_patch_rate: 0.1666667
+  d_byte: 256
+  n_byte_heads: 4
+  byte_window: 32
+  n_enc_layers: 2
+  n_dec_layers: 2
+  byte_ffn_hidden: 768
+  d_model: 768
+  n_heads: 12
+  prelude_layers: [delta, delta, swa]
+  core_layers: [delta, delta, swa]
+  coda_layers: [delta, delta, swa]
+  swa_window: 64
+  delta_heads: 12
+  delta_dk: 64
+  delta_dv: 64
+  delta_chunk_size: 64
+  delta_conv_kernel: 4
+  loop_step_choices: [1, 2, 3, 4, 6, 8]
+  loop_step_probs: [0.18, 0.32, 0.28, 0.14, 0.05, 0.03]
+  loop_default_eval_steps: 3
+  loop_bptt_steps: 2
+  loop_deep_top0_moe: true
+  deep_wake_threshold: 1.15
+  use_episodic_bank: true
+  ep_num_slots: 512
+  ep_dk: 64
+  ep_dv: 256
+  ep_chunk_size: 64
+  ep_writes_per_chunk: 2
+  ep_overwrite_sim: 0.82
+  ep_hit_sim: 0.65
+  ep_slot_decay: 0.995
+  ep_sink_max: 5.5
+  lambda_ep_ortho: 0.01
+  num_experts: 16
+  top_k_experts: 1
+  shared_hidden: 512
+  routed_hidden: 512
+  patcher_mode: surprise
+  lambda_fast_ce: 0.10
+  use_surprise_memory: true
+  use_surprise_adaptive_moe: true
+  top_k_surprise: 2
+  surprise_moe_threshold: 1.0
+  lr: 4.0e-4
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+
+data:
+  idx_format: "<QIBBBB"
+  corpus_profile: v5_200m_20g
+  episodic_mix_prob: 0.08
+  domain_weights:
+    0: 0.45
+    1: 0.20
+    2: 0.12
+    3: 0.15
+    4: 0.03
+    5: 0.05
+
+hardware:
+  amp: auto
+  bf16: true
+  allow_tf32: true
+  compile_model: true
+  grad_checkpoint: false
+  grad_accum_steps: 2
+
+wandb:
+  enabled: true
+  project: dcpa-v6-brain
+  mode: online
+  log_every_steps: 10
+
+training:
+  total_steps: 80000
+  warmup_steps: 2000
+  wsd_decay_fraction: 0.18
+  min_lr_ratio: 0.05
+  eval_every_steps: 1000
+  save_every_steps: 2000

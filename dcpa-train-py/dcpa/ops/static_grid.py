@@ -102,6 +102,28 @@ def static_segment_mean(
     return torch.where(valid, summed / denom, torch.zeros_like(summed)).to(values.dtype)
 
 
+def static_segment_weighted_mean(
+    values: torch.Tensor,
+    weights: torch.Tensor,
+    byte_to_seg: torch.Tensor,
+    seg_lens: torch.Tensor,
+    grid_segs: int,
+) -> torch.Tensor:
+    """Compute exact per-patch weighted mean `[P, S, ...]` safely (0 on empty/invalid patches)."""
+    w_f = weights.float()
+    w_b = w_f
+    while w_b.ndim < values.ndim:
+        w_b = w_b.unsqueeze(-1)
+    summed = static_segment_scatter_add(values.float() * w_b, byte_to_seg, grid_segs)
+    w_sum = static_segment_scatter_add(w_f, byte_to_seg, grid_segs).clamp_min(1e-6)
+    while w_sum.ndim < summed.ndim:
+        w_sum = w_sum.unsqueeze(-1)
+    valid = seg_lens > 0
+    while valid.ndim < summed.ndim:
+        valid = valid.unsqueeze(-1)
+    return torch.where(valid, summed / w_sum, torch.zeros_like(summed)).to(values.dtype)
+
+
 def gather_seg_to_byte(
     seg_values: torch.Tensor,
     byte_to_seg: torch.Tensor,
@@ -226,6 +248,7 @@ __all__ = [
     "static_segment_scatter_add",
     "static_segment_scatter_at_mask",
     "static_segment_mean",
+    "static_segment_weighted_mean",
     "gather_seg_to_byte",
     "last_true_pos",
     "build_static_segment_map",

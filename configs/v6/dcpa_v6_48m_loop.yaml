@@ -1,0 +1,81 @@
+# DCPA v6 Ablation Row B (Loop Hybrid Only) — Huginn Loop Core + Deep-Loop Top-0 MoE (Episodic OFF)
+# Exact footprint: 50.86M total | 18.92M active/patch | 2L Pre + 2L Core x R[1..4] + 2L Coda | 2.0 MB fp32 state
+schema_version: 6
+architecture: dcpa_v6_loop_only
+experiment_name: dcpa_v6_48m_loop
+preset: v6_48m_loop
+
+model:
+  vocab_size: 256
+  grid_lanes: 64
+  grid_bytes: 2048
+  grid_segs: 384
+  max_patch_len: 16
+  target_patch_rate: 0.1666667
+  d_byte: 192
+  n_byte_heads: 4
+  byte_window: 32
+  n_enc_layers: 2
+  n_dec_layers: 2
+  byte_ffn_hidden: 512
+  d_model: 512
+  n_heads: 8
+  prelude_layers: [delta, delta]
+  core_layers: [delta, swa]
+  coda_layers: [delta, swa]
+  swa_window: 64
+  delta_heads: 8
+  delta_dk: 64
+  delta_dv: 64
+  delta_chunk_size: 64
+  delta_conv_kernel: 4
+  loop_step_choices: [1, 2, 3, 4, 6, 8]
+  loop_step_probs: [0.18, 0.32, 0.28, 0.14, 0.05, 0.03]
+  loop_default_eval_steps: 3
+  loop_bptt_steps: 2
+  loop_deep_top0_moe: true
+  deep_wake_threshold: 1.15
+  use_episodic_bank: false
+  num_experts: 8
+  top_k_experts: 1
+  shared_hidden: 384
+  routed_hidden: 512
+  patcher_mode: surprise
+  lambda_fast_ce: 0.10
+  use_surprise_memory: true
+  use_surprise_adaptive_moe: true
+  top_k_surprise: 2
+  surprise_moe_threshold: 1.0
+  lr: 5.0e-4
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+
+data:
+  idx_format: "<QIBBBB"
+  episodic_mix_prob: 0.0
+  domain_weights:
+    0: 0.78
+    2: 0.10
+    3: 0.12
+
+hardware:
+  amp: auto
+  bf16: true
+  allow_tf32: true
+  compile_model: true
+  grad_checkpoint: false
+  grad_accum_steps: 2
+
+wandb:
+  enabled: true
+  project: dcpa-v6-brain
+  mode: online
+  log_every_steps: 10
+
+training:
+  total_steps: 5000
+  warmup_steps: 400
+  wsd_decay_fraction: 0.18
+  min_lr_ratio: 0.05
+  eval_every_steps: 500
+  save_every_steps: 1000

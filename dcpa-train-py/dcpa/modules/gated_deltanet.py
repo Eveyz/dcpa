@@ -1,13 +1,12 @@
-"""Chunk-Parallel Gated DeltaNet Backbone Layer (100% Tensor-Core WY GEMMs, O(1) State).
+"""Chunk-Parallel Gated DeltaNet Backbone Layer for DCPA v6 (100% Tensor-Core WY GEMMs, O(1) State).
 
 Implements the exact inclusive-causal Gated Delta Rule:
     M_t = gamma_t M_{t-1} + beta_t k_t (v_t - gamma_t M_{t-1}^T k_t)^T
     o_t = M_t^T q_t
 
-with strict multi-document isolation (`seg_doc_id` / `seg_reset`), exact chunk-parallel WY / UT
-formulation (`C = delta_chunk_size`, batched `C x C` `solve_triangular` + pure GEMMs), Swish output
-gate (`SiLU(W_g x) * RMSNorm(o)`), and DecoupledMoE. Bit-equivalent (`< 1e-4` fp32) to single-step
-O(1) streaming `step_streaming(...)`.
+with strict multi-document isolation, 1-shot batched `solve_triangular` WY factorization,
+causal surprise memory gate modulation, Swish output gate, surprise-adaptive DecoupledMoE
+(including deep-loop `Top-0`), and read-only streaming deliberation support for `--auto-ponder`.
 """
 
 from __future__ import annotations
@@ -18,8 +17,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dcpa.interfaces import DCPAV5Config, DeltaNetState, PluginExpertPack
-from dcpa.modules.moe import DecoupledMoE, SwiGLUFFN
+from dcpa.interfaces import DCPAV6Config, DeltaNetState, PluginExpertPack
+from dcpa.modules.moe import DecoupledMoE
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 
@@ -36,7 +35,7 @@ class GatedDeltaNetLayer(nn.Module):
 
     is_swa: bool = False
 
-    def __init__(self, cfg: DCPAV5Config) -> None:
+    def __init__(self, cfg: DCPAV6Config) -> None:
         super().__init__()
         self.cfg = cfg
         self.D = int(cfg.d_model)
@@ -57,11 +56,11 @@ class GatedDeltaNetLayer(nn.Module):
         conv_init[:, 0] = 1.0
         self.conv_w = nn.Parameter(conv_init)
 
-        # Projections (all dense Tensor-Core GEMMs)
+        # Projections (100% dense Tensor-Core GEMMs)
         self.w_q = nn.Linear(self.D, hd_k, bias=False)
         self.w_k = nn.Linear(self.D, hd_k, bias=False)
         self.w_v = nn.Linear(self.D, hd_v, bias=False)
-        self.w_g = nn.Linear(self.D, hd_v, bias=False)  # Swish output gate
+        self.w_g = nn.Linear(self.D, hd_v, bias=False)
         self.w_o = nn.Linear(hd_v, self.D, bias=False)
         self.norm_o = RMSNorm(hd_v, eps=self.eps)
 
@@ -69,7 +68,7 @@ class GatedDeltaNetLayer(nn.Module):
         self.w_beta = nn.Linear(self.D, self.H, bias=True)
         self.w_gamma = nn.Linear(self.D, self.H, bias=True)
 
-        # Optional Surprise-Modulated Memory Consolidation gates (0 extra FLOPs, 100% chunk-parallel!)
+        # Surprise-Modulated Memory Consolidation gates
         self.use_surprise_memory = bool(cfg.use_surprise_memory)
         if self.use_surprise_memory:
             self.w_beta_surp: Optional[nn.Parameter] = nn.Parameter(torch.full((self.H,), 0.3, dtype=torch.float32))
@@ -78,26 +77,27 @@ class GatedDeltaNetLayer(nn.Module):
             self.w_beta_surp = None
             self.w_gamma_surp = None
 
-        if cfg.is_dense_backbone:
-            self.ffn: Optional[SwiGLUFFN] = SwiGLUFFN(cfg.d_model, cfg.dense_ffn_hidden, eps=cfg.eps)
-            self.moe: Optional[DecoupledMoE] = None
-        else:
-            self.ffn = None
-            self.moe = DecoupledMoE(
-                d_model=cfg.d_model,
-                shared_hidden=cfg.shared_hidden,
-                routed_hidden=cfg.routed_hidden,
-                num_experts=cfg.num_experts,
-                top_k=cfg.top_k_experts,
-                router_bias_lr=cfg.router_bias_lr,
-                router_logit_min=cfg.router_logit_min,
-                plugin_top_k=cfg.plugin_top_k,
-                plugin_tau_min=cfg.plugin_tau_min,
-                use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
-                top_k_surprise=cfg.top_k_surprise,
-                surprise_threshold=cfg.surprise_moe_threshold,
-                eps=cfg.eps,
-            )
+        self.moe = DecoupledMoE(
+            d_model=cfg.d_model,
+            shared_hidden=cfg.shared_hidden,
+            routed_hidden=cfg.routed_hidden,
+            num_experts=cfg.num_experts,
+            top_k=cfg.top_k_experts,
+            router_bias_lr=cfg.router_bias_lr,
+            router_logit_min=cfg.router_logit_min,
+            plugin_top_k=cfg.plugin_top_k,
+            plugin_tau_min=cfg.plugin_tau_min,
+            use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
+            top_k_surprise=cfg.top_k_surprise,
+            surprise_threshold=cfg.surprise_moe_threshold,
+            arousal_ramp_width=cfg.arousal_ramp_width,
+            arousal_base_top2_quantile=cfg.arousal_base_top2_quantile,
+            arousal_deep_skip_quantile=cfg.arousal_deep_skip_quantile,
+            arousal_deep_top2_quantile=cfg.arousal_deep_top2_quantile,
+            capacity_factor_base=cfg.moe_capacity_factor_base,
+            capacity_factor_deep=cfg.moe_capacity_factor_deep,
+            eps=cfg.eps,
+        )
 
         # Precomputed intra-chunk masks
         c = self.chunk_size
@@ -112,15 +112,13 @@ class GatedDeltaNetLayer(nn.Module):
         nn.init.normal_(self.w_beta.weight, std=0.02)
         nn.init.constant_(self.w_beta.bias, -0.5)
         nn.init.zeros_(self.w_gamma.weight)
-        # Slow retention init: softplus(-3.5) ~= 0.03 -> gamma ~= 0.97
         nn.init.constant_(self.w_gamma.bias, -3.5)
 
     def mount_expert_pack(self, pack: PluginExpertPack, layer_idx: int) -> None:
-        if self.moe is not None:
-            self.moe.mount_expert_pack(pack, layer_idx)
+        self.moe.mount_expert_pack(pack, layer_idx)
 
     def unmount_expert_pack(self, pack_id: str) -> bool:
-        return self.moe.unmount_expert_pack(pack_id) if self.moe is not None else False
+        return self.moe.unmount_expert_pack(pack_id)
 
     def init_state(
         self,
@@ -128,7 +126,7 @@ class GatedDeltaNetLayer(nn.Module):
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
     ) -> DeltaNetState:
-        _ = dtype  # Fast weights stay strictly fp32 for long-horizon stability
+        _ = dtype  # Fast associative weights stay strictly fp32 for long-horizon stability
         dev = self.conv_w.device if device is None else device
         return DeltaNetState(
             m=torch.zeros((batch_size, self.H, self.d_k, self.d_v), device=dev, dtype=torch.float32),
@@ -143,7 +141,7 @@ class GatedDeltaNetLayer(nn.Module):
         seg_valid: torch.Tensor,   # [P, S] bool
     ) -> torch.Tensor:
         P, S, D = x_n.shape
-        w = self.conv_w.to(device=x_n.device, dtype=x_n.dtype)  # [D, K]
+        w = self.conv_w.to(device=x_n.device, dtype=x_n.dtype)
         out = x_n * w[:, 0].view(1, 1, D)
         for lag in range(1, self.k_conv):
             if S > lag:
@@ -161,21 +159,16 @@ class GatedDeltaNetLayer(nn.Module):
 
     def _chunk_parallel_wy_forward(
         self,
-        q_ch: torch.Tensor,    # [P, N_c, H, C, d_k] fp32
-        k_ch: torch.Tensor,    # [P, N_c, H, C, d_k] fp32
-        v_ch: torch.Tensor,    # [P, N_c, H, C, d_v] fp32
-        b_ch: torch.Tensor,    # [P, N_c, H, C] fp32
-        g_ch: torch.Tensor,    # [P, N_c, H, C] fp32 <= 0
-        rst_ch: torch.Tensor,  # [P, N_c, C] bool
-        val_ch: torch.Tensor,  # [P, N_c, C] bool
-        doc_ch: torch.Tensor,  # [P, N_c, C] int32
+        q_ch: torch.Tensor,
+        k_ch: torch.Tensor,
+        v_ch: torch.Tensor,
+        b_ch: torch.Tensor,
+        g_ch: torch.Tensor,
+        rst_ch: torch.Tensor,
+        val_ch: torch.Tensor,
+        doc_ch: torch.Tensor,
     ) -> torch.Tensor:
-        """Exact inclusive-causal WY chunk-parallel DeltaNet with 1-shot batched `solve_triangular`.
-
-        Hoists `T = I + beta * decay * (K K^T)` and `solve_triangular(T, [beta*decay_base*K, beta*V])`
-        OUT of the `N_c`-chunk recurrence so all `P * N_c * H` chunks solve in ONE parallel BLAS call,
-        leaving only tiny inter-chunk state GEMMs inside the `N_c` loop.
-        """
+        """Exact inclusive-causal WY chunk-parallel DeltaNet with 1-shot batched `solve_triangular`."""
         P, N_c, H, C, _ = k_ch.shape
         dev = k_ch.device
 
@@ -185,10 +178,10 @@ class GatedDeltaNetLayer(nn.Module):
             lower = self._lower_c
         else:
             eye_c = torch.eye(C, device=dev, dtype=torch.float32)
-            strict_lower = torch.tril(torch.ones((C, C), device=dev, dtype=torch.bool), diagonal=-1)
-            lower = torch.tril(torch.ones((C, C), device=dev, dtype=torch.bool), diagonal=0)
+            strict_lower = torch.tril(torch.ones((C, C), dtype=torch.bool, device=dev), diagonal=-1)
+            lower = torch.tril(torch.ones((C, C), dtype=torch.bool, device=dev), diagonal=0)
 
-        # 1. Precompute active incoming document ID entering each chunk [P, N_c]
+        # 1. Active incoming document ID entering each chunk [P, N_c]
         pos_c = torch.arange(C, device=dev, dtype=torch.int64).unsqueeze(0)
         doc_cur = torch.full((P,), EMPTY_DOC_SENTINEL, device=dev, dtype=torch.int32)
         base_docs: list[torch.Tensor] = []
@@ -200,34 +193,30 @@ class GatedDeltaNetLayer(nn.Module):
             last_idx = torch.where(vc, pos_c, torch.zeros_like(pos_c)).max(dim=1).values
             last_doc = dc.gather(1, last_idx.unsqueeze(1)).squeeze(1)
             doc_cur = torch.where(any_v, last_doc, doc_cur)
-        base_doc_all = torch.stack(base_docs, dim=1)  # [P, N_c]
+        base_doc_all = torch.stack(base_docs, dim=1)
 
         # 2. All-chunk parallel masks, decays, and 1-shot WY triangular solve
-        doc_grp = rst_ch.to(torch.int32).cumsum(dim=-1)                                          # [P, N_c, C]
-        base_alive = (doc_grp == 0) & (doc_ch == base_doc_all.unsqueeze(-1)) & val_ch            # [P, N_c, C]
-        g_cum = g_ch.cumsum(dim=-1)                                                              # [P, N_c, H, C]
+        doc_grp = rst_ch.to(torch.int32).cumsum(dim=-1)
+        base_alive = (doc_grp == 0) & (doc_ch == base_doc_all.unsqueeze(-1)) & val_ch
+        g_cum = g_ch.cumsum(dim=-1)
 
-        same_doc = doc_grp.unsqueeze(-1) == doc_grp.unsqueeze(-2)                                # [P, N_c, C, C]
-        write_mask = (same_doc & strict_lower.view(1, 1, C, C)).unsqueeze(2)                     # [P, N_c, 1, C, C]
-        read_mask = (same_doc & lower.view(1, 1, C, C)).unsqueeze(2)                             # [P, N_c, 1, C, C]
-        log_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)                                     # [P, N_c, H, C, C]
+        same_doc = doc_grp.unsqueeze(-1) == doc_grp.unsqueeze(-2)
+        write_mask = (same_doc & strict_lower.view(1, 1, C, C)).unsqueeze(2)
+        read_mask = (same_doc & lower.view(1, 1, C, C)).unsqueeze(2)
+        log_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)
 
         safe_log_w = torch.where(write_mask, log_diff.clamp(-40.0, 0.0), torch.zeros_like(log_diff))
         decay_w = torch.exp(safe_log_w) * write_mask.to(torch.float32)
-        kk = torch.matmul(k_ch, k_ch.transpose(-1, -2))                                          # [P, N_c, H, C, C]
+        kk = torch.matmul(k_ch, k_ch.transpose(-1, -2))
         t_mat = eye_c.view(1, 1, 1, C, C) + b_ch.unsqueeze(-1) * decay_w * kk
 
-        base_alive_h = base_alive.unsqueeze(2)                                                   # [P, N_c, 1, C]
+        base_alive_h = base_alive.unsqueeze(2)
         safe_g_base = torch.where(base_alive_h, g_cum.clamp(-40.0, 0.0), torch.zeros_like(g_cum))
-        decay_base = torch.exp(safe_g_base) * base_alive_h.to(torch.float32)                     # [P, N_c, H, C]
+        decay_base = torch.exp(safe_g_base) * base_alive_h.to(torch.float32)
 
-        # Exact WY factorization: T @ u_c = beta*v - (beta*decay_base*k) @ M_base
-        #   => u_c = T^{-1}(beta*v) - T^{-1}(beta*decay_base*k) @ M_base = u_v - w @ M_base
-        # Flatten to canonical contiguous 3D [P*N_c*H, C, *] for optimal cuBLAS strsmBatched
-        # and to avoid PyTorch MPS 4D/5D solve_triangular corruption.
-        rhs_k = (b_ch * decay_base).unsqueeze(-1) * k_ch                                         # [P, N_c, H, C, d_k]
-        rhs_v = b_ch.unsqueeze(-1) * v_ch                                                        # [P, N_c, H, C, d_v]
-        rhs_cat = torch.cat([rhs_k, rhs_v], dim=-1)                                              # [P, N_c, H, C, d_k+d_v]
+        rhs_k = (b_ch * decay_base).unsqueeze(-1) * k_ch
+        rhs_v = b_ch.unsqueeze(-1) * v_ch
+        rhs_cat = torch.cat([rhs_k, rhs_v], dim=-1)
         B_tri = P * N_c * H
         wu_cat = torch.linalg.solve_triangular(
             t_mat.reshape(B_tri, C, C).contiguous(),
@@ -237,33 +226,33 @@ class GatedDeltaNetLayer(nn.Module):
         ).view(P, N_c, H, C, self.d_k + self.d_v)
         w_ch, u_v_ch = wu_cat.split([self.d_k, self.d_v], dim=-1)
 
-        # 3. Precompute all-chunk readout matrices and end-of-chunk decay weights in parallel
+        # 3. All-chunk readout & end-of-chunk decay weights
         safe_log_r = torch.where(read_mask, log_diff.clamp(-40.0, 0.0), torch.zeros_like(log_diff))
         decay_r = torch.exp(safe_log_r) * read_mask.to(torch.float32)
-        qk_eff = torch.matmul(q_ch, k_ch.transpose(-1, -2)) * decay_r                            # [P, N_c, H, C, C]
-        q_base = q_ch * decay_base.unsqueeze(-1)                                                 # [P, N_c, H, C, d_k]
+        qk_eff = torch.matmul(q_ch, k_ch.transpose(-1, -2)) * decay_r
+        q_base = q_ch * decay_base.unsqueeze(-1)
 
-        any_valid = val_ch.any(dim=-1)                                                           # [P, N_c]
-        final_grp = doc_grp[..., -1]                                                             # [P, N_c]
+        any_valid = val_ch.any(dim=-1)
+        final_grp = doc_grp[..., -1]
         base_survives = (any_valid & (final_grp == 0) & (doc_ch[..., 0] == base_doc_all)).unsqueeze(2)
-        g_end = g_cum[..., -1]                                                                   # [P, N_c, H]
+        g_end = g_cum[..., -1]
         safe_g_end = torch.where(base_survives, g_end.clamp(-40.0, 0.0), torch.zeros_like(g_end))
-        decay_base_end = torch.exp(safe_g_end) * base_survives.to(torch.float32)                 # [P, N_c, H]
+        decay_base_end = torch.exp(safe_g_end) * base_survives.to(torch.float32)
 
-        keep_j = ((doc_grp == final_grp.unsqueeze(-1)) & val_ch).unsqueeze(2)                    # [P, N_c, 1, C]
+        keep_j = ((doc_grp == final_grp.unsqueeze(-1)) & val_ch).unsqueeze(2)
         log_end_j = g_end.unsqueeze(-1) - g_cum
         safe_log_end_j = torch.where(keep_j, log_end_j.clamp(-40.0, 0.0), torch.zeros_like(log_end_j))
         decay_end_j = torch.exp(safe_log_end_j) * keep_j.to(torch.float32)
-        k_dec_t = (k_ch * decay_end_j.unsqueeze(-1)).transpose(-1, -2)                           # [P, N_c, H, d_k, C]
+        k_dec_t = (k_ch * decay_end_j.unsqueeze(-1)).transpose(-1, -2)
 
-        # 4. Tiny N_c-step inter-chunk state fold (pure GEMMs only; zero exp/solve/masks!)
+        # 4. Tiny N_c-step inter-chunk state fold (pure GEMMs)
         m_cur = torch.zeros((P, H, self.d_k, self.d_v), device=dev, dtype=torch.float32)
         u_chunks: list[torch.Tensor] = []
         o_inter_chunks: list[torch.Tensor] = []
         for c_idx in range(N_c):
-            u_c = u_v_ch[:, c_idx] - torch.matmul(w_ch[:, c_idx], m_cur)                         # [P, H, C, d_v]
+            u_c = u_v_ch[:, c_idx] - torch.matmul(w_ch[:, c_idx], m_cur)
             u_chunks.append(u_c)
-            o_inter_chunks.append(torch.matmul(q_base[:, c_idx], m_cur))                         # [P, H, C, d_v]
+            o_inter_chunks.append(torch.matmul(q_base[:, c_idx], m_cur))
             if c_idx + 1 < N_c:
                 m_folded = (
                     m_cur * decay_base_end[:, c_idx].unsqueeze(-1).unsqueeze(-1)
@@ -271,20 +260,21 @@ class GatedDeltaNetLayer(nn.Module):
                 )
                 m_cur = torch.where(any_valid[:, c_idx].view(P, 1, 1, 1), m_folded, m_cur)
 
-        u_all = torch.stack(u_chunks, dim=1)                                                     # [P, N_c, H, C, d_v]
-        o_inter = torch.stack(o_inter_chunks, dim=1)                                             # [P, N_c, H, C, d_v]
+        u_all = torch.stack(u_chunks, dim=1)
+        o_inter = torch.stack(o_inter_chunks, dim=1)
         return o_inter + torch.matmul(qk_eff, u_all)
 
-    def forward_attn_only(
+    def forward(
         self,
-        x: torch.Tensor,          # [P, S, D]
-        seg_doc_id: torch.Tensor, # [P, S] int32
-        seg_reset: torch.Tensor,  # [P, S] bool
-        seg_valid: torch.Tensor,  # [P, S] bool
-        patch_surp: Optional[torch.Tensor] = None,  # [P, S] fp32 causal standardized patch surprise
-    ) -> torch.Tensor:
-        """Compute only the Gated DeltaNet residual delta `w_o(norm_o(o) * silu(w_g(x_n)))` (used by MOHAWK MSE distill)."""
-        P, S, D = x.shape
+        x: torch.Tensor,
+        seg_doc_id: torch.Tensor,
+        seg_reset: torch.Tensor,
+        seg_valid: torch.Tensor,
+        patch_surp: Optional[torch.Tensor] = None,
+        churn: Optional[torch.Tensor] = None,
+        allow_top0: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        P, S, _ = x.shape
         device = x.device
         orig_dtype = x.dtype
 
@@ -310,8 +300,20 @@ class GatedDeltaNetLayer(nn.Module):
             val_f = seg_valid.to(torch.float32).unsqueeze(-1)
             b_log_f = beta_logits.float()
             g_log_f = gamma_logits.float()
-            if self.use_surprise_memory and patch_surp is not None and self.w_beta_surp is not None and self.w_gamma_surp is not None:
-                s_in = patch_surp.float().unsqueeze(-1)  # [P, S, 1]
+            if (
+                self.use_surprise_memory
+                and (patch_surp is not None or churn is not None)
+                and self.w_beta_surp is not None
+                and self.w_gamma_surp is not None
+            ):
+                if patch_surp is not None and churn is not None:
+                    s_mem = torch.maximum(patch_surp.float(), churn.float())
+                elif patch_surp is not None:
+                    s_mem = patch_surp.float()
+                else:
+                    assert churn is not None
+                    s_mem = churn.float()
+                s_in = s_mem.unsqueeze(-1)
                 b_log_f = b_log_f + s_in * self.w_beta_surp.float().view(1, 1, self.H)
                 g_log_f = g_log_f + s_in * self.w_gamma_surp.float().view(1, 1, self.H)
             beta_f = torch.sigmoid(b_log_f) * val_f
@@ -330,38 +332,26 @@ class GatedDeltaNetLayer(nn.Module):
             o_seq = o_all.permute(0, 1, 3, 2, 4).reshape(P, S, self.H * self.d_v)
 
         delta = self.w_o(self.norm_o(o_seq.to(orig_dtype)) * g_out)
-        return torch.where(seg_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
-
-    def forward(
-        self,
-        x: torch.Tensor,          # [P, S, D]
-        seg_doc_id: torch.Tensor, # [P, S] int32
-        seg_reset: torch.Tensor,  # [P, S] bool
-        seg_valid: torch.Tensor,  # [P, S] bool
-        patch_surp: Optional[torch.Tensor] = None,  # [P, S] fp32 causal standardized patch surprise
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        delta = self.forward_attn_only(x, seg_doc_id, seg_reset, seg_valid, patch_surp=patch_surp)
-        h = x + delta
-        if self.moe is not None:
-            y, counts = self.moe(h, sample_mask=seg_valid, surprise=patch_surp)
-        else:
-            assert self.ffn is not None
-            y = self.ffn(h)
-            counts = torch.zeros((0,), device=h.device, dtype=torch.float32)
+        h = x + torch.where(seg_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
+        y, counts, a_out = self.moe(
+            h, sample_mask=seg_valid, surprise=patch_surp, churn=churn, allow_top0=allow_top0
+        )
         y = torch.where(seg_valid.unsqueeze(-1), y, torch.zeros_like(y))
-        return y, counts
+        return y, counts, a_out
 
     @torch.no_grad()
     def step_streaming(
         self,
-        x_step: torch.Tensor,     # [B, D]
-        doc_id: torch.Tensor,     # [B] int32
-        doc_reset: torch.Tensor,  # [B] bool
+        x_step: torch.Tensor,
+        doc_id: torch.Tensor,
+        doc_reset: torch.Tensor,
         state: DeltaNetState,
-        patch_surp: Optional[torch.Tensor] = None,  # [B] fp32
+        patch_surp: Optional[torch.Tensor] = None,
+        churn: Optional[torch.Tensor] = None,
+        allow_top0: bool = False,
     ) -> tuple[torch.Tensor, DeltaNetState]:
         """Exact single-step O(1) Gated DeltaNet update + inclusive readout (matches chunk WY)."""
-        B, D = x_step.shape
+        B, _ = x_step.shape
         orig_dtype = x_step.dtype
         rst = doc_reset.bool()
 
@@ -382,8 +372,20 @@ class GatedDeltaNetLayer(nn.Module):
         g_out = F.silu(self.w_g(x_n))
         b_log_f = self.w_beta(x_n).float()
         g_log_f = self.w_gamma(x_n).float()
-        if self.use_surprise_memory and patch_surp is not None and self.w_beta_surp is not None and self.w_gamma_surp is not None:
-            s_in = patch_surp.float().view(B, 1)
+        if (
+            self.use_surprise_memory
+            and (patch_surp is not None or churn is not None)
+            and self.w_beta_surp is not None
+            and self.w_gamma_surp is not None
+        ):
+            if patch_surp is not None and churn is not None:
+                s_mem = torch.maximum(patch_surp.float(), churn.float())
+            elif patch_surp is not None:
+                s_mem = patch_surp.float()
+            else:
+                assert churn is not None
+                s_mem = churn.float()
+            s_in = s_mem.view(B, 1)
             b_log_f = b_log_f + s_in * self.w_beta_surp.float().view(1, self.H)
             g_log_f = g_log_f + s_in * self.w_gamma_surp.float().view(1, self.H)
         beta_f = torch.sigmoid(b_log_f)
@@ -397,14 +399,43 @@ class GatedDeltaNetLayer(nn.Module):
 
         o_step = torch.einsum("bhk,bhkv->bhv", q_f, m_new).reshape(B, self.H * self.d_v)
         h = x_step + self.w_o(self.norm_o(o_step.to(orig_dtype)) * g_out)
-        if self.moe is not None:
-            y, _ = self.moe(h, surprise=patch_surp)
-        else:
-            assert self.ffn is not None
-            y = self.ffn(h)
+        y, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
 
         next_state = DeltaNetState(m=m_new, conv_buf=new_cbuf, base_doc_id=doc_id.to(torch.int32))
         return y, next_state
+
+    @torch.no_grad()
+    def step_streaming_readonly(
+        self,
+        x_step: torch.Tensor,
+        doc_id: torch.Tensor,
+        state: DeltaNetState,
+        patch_surp: Optional[torch.Tensor] = None,
+        churn: Optional[torch.Tensor] = None,
+        allow_top0: bool = True,
+    ) -> torch.Tensor:
+        """Read-only deliberation step for `--auto-ponder` (queries `state.m` without mutating timeline!)."""
+        B, _ = x_step.shape
+        orig_dtype = x_step.dtype
+        x_n = self.norm(x_step)
+        w = self.conv_w.float()
+        alive = doc_id == state.base_doc_id
+        cbuf = torch.where(alive.view(B, 1, 1), state.conv_buf.float(), torch.zeros_like(state.conv_buf.float()))
+
+        # `state.conv_buf[:, 0]` holds the current patch's prior-pass norm; use lag>=1 from cbuf[:, 1:] safely
+        x_conv_f = x_n.float() * w[:, 0].unsqueeze(0)
+        for lag in range(1, self.k_conv):
+            if lag < cbuf.shape[1]:
+                x_conv_f = x_conv_f + cbuf[:, lag, :] * w[:, lag].unsqueeze(0)
+        x_conv = x_conv_f.to(orig_dtype)
+
+        q_f = _safe_l2_normalize(F.silu(self.w_q(x_conv).float()).view(B, self.H, self.d_k), eps=self.eps)
+        g_out = F.silu(self.w_g(x_n))
+        m_cur = torch.where(alive.view(B, 1, 1, 1), state.m.float(), torch.zeros_like(state.m.float()))
+        o_step = torch.einsum("bhk,bhkv->bhv", q_f, m_cur).reshape(B, self.H * self.d_v)
+        h = x_step + self.w_o(self.norm_o(o_step.to(orig_dtype)) * g_out)
+        y, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
+        return y
 
 
 __all__ = ["GatedDeltaNetLayer"]

@@ -1,33 +1,36 @@
-# DCPA v5 Unified Predictive-Surprise ("Surprise Is All You Need") — 22M PoC
-schema_version: 5
-architecture: dcpa_v5_surprise
-experiment_name: dcpa_v5_22m_surprise
-preset: v5_22m_surprise
+# DCPA v6 Ablation Row A (Flat Control) — Exact v5-surprise 53.12M Baseline inside v6 Engine
+# Exact footprint: 53.12M total | 21.17M active/patch | 8L Flat (6 DeltaNet + 2 SWA, W=128) | 2.0 MB fp32 state
+schema_version: 6
+architecture: dcpa_v6_flat_control
+experiment_name: dcpa_v6_48m_flat
+preset: v6_48m_flat
 
 model:
   vocab_size: 256
-  grid_lanes: 32
-  grid_bytes: 1024
-  grid_segs: 256
+  grid_lanes: 64
+  grid_bytes: 2048
+  grid_segs: 384
   max_patch_len: 16
   target_patch_rate: 0.1666667
-  d_byte: 128
+  d_byte: 192
   n_byte_heads: 4
   byte_window: 32
   n_enc_layers: 2
   n_dec_layers: 2
-  byte_ffn_hidden: 384
-  d_model: 384
-  n_layers: 8
-  n_heads: 6
-  swa_layer_indices: [3, 7]
+  byte_ffn_hidden: 512
+  d_model: 512
+  n_heads: 8
+  prelude_layers: [delta, delta, delta, swa, delta, delta, delta, swa]
+  core_layers: []
+  coda_layers: []
   swa_window: 128
-  delta_heads: 6
+  delta_heads: 8
   delta_dk: 64
   delta_dv: 64
   delta_chunk_size: 64
   delta_conv_kernel: 4
-  num_experts: 4
+  use_episodic_bank: false
+  num_experts: 8
   top_k_experts: 1
   shared_hidden: 256
   routed_hidden: 384
@@ -37,40 +40,36 @@ model:
   use_surprise_adaptive_moe: true
   top_k_surprise: 2
   surprise_moe_threshold: 1.0
-  lambda_ratio: 0.05
-  lr: 6.0e-4
-  weight_decay: 0.04
+  lr: 5.0e-4
+  weight_decay: 0.05
   grad_clip_norm: 1.0
 
 data:
   idx_format: "<QIBBBB"
+  episodic_mix_prob: 0.0
   domain_weights:
     0: 0.78
-    1: 0.00
     2: 0.10
     3: 0.12
-    4: 0.00
-    5: 0.00
 
 hardware:
   amp: auto
   bf16: true
   allow_tf32: true
-  compile_model: false
+  compile_model: true
   grad_checkpoint: false
   grad_accum_steps: 2
 
 wandb:
-  enabled: false
-  project: dcpa-v5-surprise
-  mode: offline
+  enabled: true
+  project: dcpa-v6-brain
+  mode: online
   log_every_steps: 10
 
 training:
-  total_steps: 8000
+  total_steps: 5000
   warmup_steps: 400
   wsd_decay_fraction: 0.18
   min_lr_ratio: 0.05
   eval_every_steps: 500
-  save_every_steps: 500
-  cap_mix_prob: 0.25
+  save_every_steps: 1000

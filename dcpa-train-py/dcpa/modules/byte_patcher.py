@@ -1,12 +1,4 @@
-"""Byte-Native Frontend & Backend for DCPA v5 (Zero Tokenizer, Zero Holographic RoPE, Zero Stack).
-
-Components:
-  1. `LocalByteEncoder`: `n_enc_layers` causal sliding-window (`W_byte=32`) Transformer blocks over raw bytes.
-  2. `DynamicBytePatcher`: 100% parallel, strictly causal, UTF-8-safe boundary predictor + H-Net STE pooling
-     & ratio load-balancing loss (zero serial 2048-step LIF loop!).
-  3. `LocalByteDecoder`: `n_dec_layers` causal sliding-window (`W_byte=32`) Transformer blocks conditioned on
-     strictly causal patch representations `z_hat` + `intra_patch_pos`, weight-tied with input byte embedding.
-"""
+"""Byte-Native Frontend & Backend for DCPA v6 (Zero Tokenizer, Unified Causal Reflex Surprise)."""
 
 from __future__ import annotations
 
@@ -18,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dcpa.interfaces import DCPAV5Config, PatcherStreamState, SlidingWindowState
+from dcpa.interfaces import DCPAV6Config, PatcherStreamState, SlidingWindowState
 from dcpa.modules.sliding_window import LocalTransformerBlock
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
@@ -30,6 +22,7 @@ from dcpa.ops.static_grid import (
     last_true_pos,
     static_segment_mean,
     static_segment_scatter_at_mask,
+    static_segment_weighted_mean,
 )
 
 
@@ -90,7 +83,7 @@ class PatcherOutput:
 class LocalByteEncoder(nn.Module):
     """Lightweight causal sliding-window (`W_byte=32`) byte encoder."""
 
-    def __init__(self, cfg: DCPAV5Config, shared_embed: nn.Embedding) -> None:
+    def __init__(self, cfg: DCPAV6Config, shared_embed: nn.Embedding) -> None:
         super().__init__()
         self.cfg = cfg
         self.embed = shared_embed
@@ -151,7 +144,7 @@ class DynamicBytePatcher(nn.Module):
       - `"surprise_hybrid"`: Causal Shannon reflex surprise + H-Net cosine dissimilarity + `b_rate`
     """
 
-    def __init__(self, cfg: DCPAV5Config, shared_embed: Optional[nn.Embedding] = None) -> None:
+    def __init__(self, cfg: DCPAV6Config, shared_embed: Optional[nn.Embedding] = None) -> None:
         super().__init__()
         self.cfg = cfg
         d_b = int(cfg.d_byte)
@@ -177,10 +170,15 @@ class DynamicBytePatcher(nn.Module):
             if shared_embed is None:
                 raise ValueError("DynamicBytePatcher requires `shared_embed` when reflex surprise is enabled.")
             self.w_fast_pred: Optional[nn.Linear] = nn.Linear(d_b, d_b, bias=False)
+            # Learnable surprise-weighted pool-in slope (softplus(beta) == 0.5 at init)
+            self.pool_surp_beta: Optional[nn.Parameter] = nn.Parameter(
+                torch.tensor(math.log(math.expm1(0.5)), dtype=torch.float32)
+            )
             self.register_buffer("s_ema", torch.tensor(math.log(float(cfg.vocab_size)), dtype=torch.float32))
             self.register_buffer("s_std_ema", torch.tensor(1.5, dtype=torch.float32))
         else:
             self.w_fast_pred = None
+            self.pool_surp_beta = None
             self.register_buffer("s_ema", torch.tensor(0.0, dtype=torch.float32))
             self.register_buffer("s_std_ema", torch.tensor(1.0, dtype=torch.float32))
 
@@ -244,7 +242,8 @@ class DynamicBytePatcher(nn.Module):
         assert self.w_fast_pred is not None and self.embed is not None
         with fp32_island(h_prev.device):
             pred_h = F.linear(h_prev.float(), self.w_fast_pred.weight.float())
-            logits = F.linear(pred_h, self.embed.weight.float())  # [..., 256]
+            # Detach shared 256-byte vocab weights so main LocalByteDecoder solely shapes vocab geometry!
+            logits = F.linear(pred_h, self.embed.weight.detach().float())  # [..., 256]
             s_raw = F.cross_entropy(
                 logits.reshape(-1, self.cfg.vocab_size),
                 x_bytes.to(torch.long).reshape(-1),
@@ -335,13 +334,13 @@ class DynamicBytePatcher(nn.Module):
             else:
                 raw_fire = (p_t >= 0.5) & (~utf8_inc) & byte_valid
 
-            # O(1) parallel bounded max_patch_len fallback (100% causal, MPS/CUDA native, streaming bit-exact!)
+            # O(1) parallel exact max_patch_len fallback (100% causal, MPS/CUDA native, streaming bit-exact!)
             last_fire = last_true_pos(raw_fire)
             anchor = torch.maximum(last_fire, doc_start_pos - 1)
             steps_since_raw = t_idx - anchor
             force_cap = (
                 (steps_since_raw >= self.max_patch_len)
-                & (((doc_pos + 1) % self.max_patch_len) == 0)
+                & ((steps_since_raw % self.max_patch_len) == 0)
                 & (~utf8_inc)
                 & byte_valid
             )
@@ -358,9 +357,15 @@ class DynamicBytePatcher(nn.Module):
             max_patch_len=self.max_patch_len,
         )
 
-        # 3. Static S+1 scatter pooling (+ H-Net STE when cosine router is active)
+        # 3. Static S+1 surprise-weighted scatter pooling + end-byte anchor (+ H-Net STE for cosine modes)
         h_end = static_segment_scatter_at_mask(h_enc, seg_map.is_seg_end, seg_map.byte_to_seg, S)
-        h_mean = static_segment_mean(h_enc, seg_map.byte_to_seg, seg_map.seg_lens, S)
+        if self.uses_reflex and self.pool_surp_beta is not None:
+            with fp32_island(dev):
+                beta_w = F.softplus(self.pool_surp_beta.float())
+                byte_w = (1.0 + beta_w * F.softplus(s_rel.float())) * byte_valid.float()
+            h_mean = static_segment_weighted_mean(h_enc, byte_w, seg_map.byte_to_seg, seg_map.seg_lens, S)
+        else:
+            h_mean = static_segment_mean(h_enc, seg_map.byte_to_seg, seg_map.seg_lens, S)
         patch_raw = self.norm_patch(self.w_end(h_end) + self.w_mean(h_mean))
         if self.uses_cosine:
             p_end = static_segment_scatter_at_mask(p_t, seg_map.is_seg_end, seg_map.byte_to_seg, S)  # [P, S] fp32
@@ -427,6 +432,7 @@ class DynamicBytePatcher(nn.Module):
         doc_pos = torch.where(rst, torch.zeros_like(state.doc_pos), state.doc_pos)
         steps_since = torch.where(rst, torch.zeros_like(state.steps_since_raw_fire), state.steps_since_raw_fire)
         p_sum = torch.where(rst.unsqueeze(-1), torch.zeros_like(state.patch_sum), state.patch_sum)
+        p_w_sum = torch.where(rst, torch.zeros_like(state.patch_w_sum), state.patch_w_sum)
         p_surp_sum = torch.where(rst, torch.zeros_like(state.patch_surp_sum), state.patch_surp_sum)
         p_cnt = torch.where(rst, torch.zeros_like(state.patch_count), state.patch_count)
 
@@ -441,13 +447,20 @@ class DynamicBytePatcher(nn.Module):
             raw_fire = (p_t >= 0.5) & (~utf8_inc)
 
         steps_now = torch.where(raw_fire, torch.zeros_like(steps_since), steps_since + 1)
-        force_cap = (steps_now >= self.max_patch_len) & (((doc_pos + 1) % self.max_patch_len) == 0) & (~utf8_inc)
+        force_cap = (steps_now >= self.max_patch_len) & ((steps_now % self.max_patch_len) == 0) & (~utf8_inc)
         is_boundary = raw_fire | force_cap
 
-        p_sum_new = p_sum + h_enc_t.float()
+        if self.uses_reflex and self.pool_surp_beta is not None:
+            beta_w = F.softplus(self.pool_surp_beta.float())
+            byte_w = 1.0 + beta_w * F.softplus(s_rel.float())
+        else:
+            byte_w = torch.ones((B,), device=h_enc_t.device, dtype=torch.float32)
+
+        p_sum_new = p_sum + h_enc_t.float() * byte_w.unsqueeze(-1)
+        p_w_sum_new = p_w_sum + byte_w
         p_surp_new = p_surp_sum + s_rel.float()
         p_cnt_new = p_cnt + 1
-        h_mean = (p_sum_new / p_cnt_new.float().clamp_min(1.0).unsqueeze(-1)).to(h_enc_t.dtype)
+        h_mean = (p_sum_new / p_w_sum_new.clamp_min(1e-6).unsqueeze(-1)).to(h_enc_t.dtype)
         patch_h = self.norm_patch(self.w_end(h_enc_t) + self.w_mean(h_mean))
         if self.uses_reflex:
             s_mean = p_surp_new / p_cnt_new.float().clamp_min(1.0)
@@ -457,6 +470,7 @@ class DynamicBytePatcher(nn.Module):
 
         # Reset patch accumulators on boundary for next byte
         next_p_sum = torch.where(is_boundary.unsqueeze(-1), torch.zeros_like(p_sum_new), p_sum_new)
+        next_p_w_sum = torch.where(is_boundary, torch.zeros_like(p_w_sum_new), p_w_sum_new)
         next_p_surp_sum = torch.where(is_boundary, torch.zeros_like(p_surp_new), p_surp_new)
         next_p_cnt = torch.where(is_boundary, torch.zeros_like(p_cnt_new), p_cnt_new)
         next_prev2 = torch.stack([b0, prev2[:, 0]], dim=-1)
@@ -465,6 +479,7 @@ class DynamicBytePatcher(nn.Module):
             prev_h_enc=h_enc_t,
             has_prev=torch.ones((B,), device=h_enc_t.device, dtype=torch.bool),
             patch_sum=next_p_sum,
+            patch_w_sum=next_p_w_sum,
             patch_surp_sum=next_p_surp_sum,
             patch_count=next_p_cnt,
             doc_pos=doc_pos + 1,
@@ -486,7 +501,7 @@ class LocalByteDecoder(nn.Module):
     Zero inverse RoPE, zero pushdown stack, zero motor charge depletion gate!
     """
 
-    def __init__(self, cfg: DCPAV5Config, shared_embed: nn.Embedding) -> None:
+    def __init__(self, cfg: DCPAV6Config, shared_embed: nn.Embedding) -> None:
         super().__init__()
         self.cfg = cfg
         self.embed = shared_embed

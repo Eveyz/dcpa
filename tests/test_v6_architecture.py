@@ -1,0 +1,553 @@
+"""Comprehensive Verification Suite for DCPA v6 (Brain-Native Loop Hybrid + EpisodicSlotBank).
+
+Covers:
+  1. All presets & YAML configs (`configs/v6/*.yaml`), parameter footprints & O(1) state bounds
+  2. Strict causality across `R=1,3,6` + `EpisodicSlotBank` (zero future leakage)
+  3. Strict multi-document isolation inside packed lanes (`0.0` cross-doc leak)
+  4. Bit-exact batched <-> O(1) streaming parity across multiple `C_ep` flushes & `SWA` wraps
+  5. Test-time loop depth extrapolation (`R=1..8`) & read-only `--auto-ponder` zero-mutation invariant
+  6. `EpisodicSlotBank` cosine conflict in-place overwrite & bounded `b_sink` anti-collapse
+  7. Deep-loop `Top-0` MoE (zero routed FLOPs on low-surprise, empty-active safety) & zero-drift plugins
+  8. Huginn Truncated BPTT gradient flow (verifying `Prelude`, `EpisodicSlotBank` write/read, `Core`, `Coda`)
+  9. Online `EpisodicBindingMixer` long-range distance & overwrite target weights
+  10. End-to-end `train/train_v6.py --smoke`, `O1ChatSession`, and real 2-rank Gloo DDP sync!
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_TRAIN_PY = _REPO_ROOT / "dcpa-train-py"
+for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from data.episodic_mixer import make_episodic_batch
+from dcpa import DCPAModelV6, DCPAV6Config, PluginExpertPack, StaticGridBatch, sample_loop_steps_for_step
+from dcpa.chat_v6 import O1ChatSession, load_v6_model
+from dcpa.modules.episodic_bank import EpisodicSlotBank
+from dcpa.modules.moe import DecoupledMoE
+from train.train_v6 import V6_PRESETS, load_v6_config_from_yaml
+
+
+def _make_batch(P: int, T: int, seed: int = 123, two_docs: bool = True) -> StaticGridBatch:
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randint(33, 122, (P, T), generator=g, dtype=torch.uint8)
+    doc_id = torch.zeros((P, T), dtype=torch.int32)
+    doc_start = torch.zeros((P, T), dtype=torch.bool)
+    doc_end = torch.zeros((P, T), dtype=torch.bool)
+    if two_docs and T >= 32:
+        mid = T // 2
+        doc_id[:, mid:] = 1
+        doc_start[:, 0] = True
+        doc_start[:, mid] = True
+        doc_end[:, mid - 1] = True
+        doc_end[:, -1] = True
+    else:
+        doc_start[:, 0] = True
+        doc_end[:, -1] = True
+    lw = torch.ones((P, T), dtype=torch.float32)
+    meta = torch.zeros((P * 2, 3), dtype=torch.int32)
+    return StaticGridBatch(x, doc_id, doc_start, doc_end, lw, meta)
+
+
+def test_v6_presets_and_yaml_configs():
+    yaml_files = sorted((_REPO_ROOT / "configs" / "v6").glob("*.yaml"))
+    assert len(yaml_files) == 6
+    for yf in yaml_files:
+        cfg, raw = load_v6_config_from_yaml(yf)
+        assert raw["schema_version"] == 6
+        assert cfg.grid_segs % cfg.swa_window == 0
+        assert cfg.grid_segs % cfg.delta_chunk_size == 0
+        if cfg.use_episodic_bank:
+            assert cfg.grid_segs % cfg.ep_chunk_size == 0
+
+    # Meta-device parameter verification across all presets (fast, zero RAM!)
+    with torch.device("meta"):
+        p_flat = DCPAModelV6(DCPAV6Config.v6_48m_flat()).count_parameters()["trainable_total"]
+        p_loop = DCPAModelV6(DCPAV6Config.v6_48m_loop()).count_parameters()["trainable_total"]
+        p_full = DCPAModelV6(DCPAV6Config.v6_48m()).count_parameters()["trainable_total"]
+        p_200 = DCPAModelV6(DCPAV6Config.v6_200m()).count_parameters()
+        p_500 = DCPAModelV6(DCPAV6Config.v6_500m()).count_parameters()
+
+    assert 52_000_000 <= p_flat <= 54_000_000
+    assert 49_500_000 <= p_loop <= 54_000_000
+    assert 50_000_000 <= p_full <= 54_000_000
+    assert 200_000_000 <= p_200["trainable_total"] <= 230_000_000
+    assert p_200["active_avg_per_patch"] / p_200["trainable_total"] < 0.30
+    assert 490_000_000 <= p_500["trainable_total"] <= 525_000_000
+    assert p_500["active_avg_per_patch"] / p_500["trainable_total"] < 0.30
+
+
+def test_strict_causality_full_model():
+    torch.manual_seed(7)
+    cfg = DCPAV6Config.v6_micro()
+    model = DCPAModelV6(cfg).eval()
+    b1 = _make_batch(P=2, T=cfg.grid_bytes, seed=11, two_docs=False)
+
+    t_cut = cfg.grid_bytes // 2
+    x2 = b1.x_bytes.clone()
+    x2[:, t_cut:] = (x2[:, t_cut:].to(torch.int32) ^ 0x1F).clamp(33, 122).to(torch.uint8)
+    b2 = StaticGridBatch(x2, b1.doc_id_byte, b1.doc_start_byte, b1.doc_end_byte, b1.loss_weight, b1.doc_meta)
+
+    for r_val in (1, 3, 5):
+        with torch.no_grad():
+            o1 = model(b1, loop_steps=r_val)
+            o2 = model(b2, loop_steps=r_val)
+        max_logit_diff = (o1.byte_logits[:, :t_cut] - o2.byte_logits[:, :t_cut]).abs().max().item()
+        max_surp_diff = (o1.byte_surprise[:, :t_cut] - o2.byte_surprise[:, :t_cut]).abs().max().item()
+        assert max_logit_diff < 1e-5, f"Future leakage at R={r_val}: {max_logit_diff}"
+        assert max_surp_diff < 1e-6, f"Surprise leakage at R={r_val}: {max_surp_diff}"
+
+    # Also prove strict causality in `model.train()` through Time-Major Static Capacity Bucket BMM
+    # EVEN under aggressive bucket overflow (`capacity_factor_base=0.5`, `capacity_factor_deep=0.25`)!
+    cfg_tight = DCPAV6Config(
+        **{**cfg.to_dict(), "moe_capacity_factor_base": 0.5, "moe_capacity_factor_deep": 0.25}
+    )
+    m_train = DCPAModelV6(cfg_tight).train()
+    for r_val in (1, 3):
+        with torch.no_grad():
+            o1_tr = m_train(b1, loop_steps=r_val)
+            o2_tr = m_train(b2, loop_steps=r_val)
+        tr_diff = (o1_tr.byte_logits[:, :t_cut] - o2_tr.byte_logits[:, :t_cut]).abs().max().item()
+        assert tr_diff < 1e-5, f"Static-bucket Time-Major training path leaked future at R={r_val}: {tr_diff}"
+
+
+def test_strict_multi_document_isolation():
+    torch.manual_seed(13)
+    cfg = DCPAV6Config.v6_micro()
+    model = DCPAModelV6(cfg).eval()
+    b1 = _make_batch(P=2, T=cfg.grid_bytes, seed=21, two_docs=True)
+    mid = cfg.grid_bytes // 2
+
+    # Mutate ONLY Document 0 (before `mid`)
+    x2 = b1.x_bytes.clone()
+    x2[:, :mid] = torch.randint(33, 122, (2, mid), dtype=torch.uint8)
+    b2 = StaticGridBatch(x2, b1.doc_id_byte, b1.doc_start_byte, b1.doc_end_byte, b1.loss_weight, b1.doc_meta)
+
+    with torch.no_grad():
+        o1 = model(b1, loop_steps=3)
+        o2 = model(b2, loop_steps=3)
+
+    # Document 1 logits must be 100% immune to Document 0 edits (across Prelude, EpisodicBank, Core x 3, Coda!)
+    doc1_diff = (o1.byte_logits[:, mid:] - o2.byte_logits[:, mid:]).abs().max().item()
+    assert doc1_diff < 1e-5, f"Cross-document leak detected: {doc1_diff}"
+
+
+@pytest.mark.parametrize("think_steps", [1, 3, 5])
+def test_batch_vs_streaming_bit_exact_parity(think_steps: int):
+    torch.manual_seed(42)
+    cfg = DCPAV6Config.v6_micro()
+    # Use a long single-doc sequence spanning multiple C_ep=16 episodic flushes AND SWA=16 wraps!
+    T = cfg.grid_bytes  # 256 bytes -> ~42 patches -> 2+ full C_ep=16 flushes!
+    model = DCPAModelV6(cfg).eval()
+    batch = _make_batch(P=1, T=T, seed=99, two_docs=False)
+
+    with torch.no_grad():
+        out_batch = model(batch, loop_steps=think_steps)
+        logits_batch = out_batch.byte_logits[0]  # [T, 256]
+
+        st = model.init_stream_state(batch_size=1, think_steps=think_steps)
+        stream_logits = []
+        for t in range(T):
+            lg, st = model.step_streaming_predict(st)
+            stream_logits.append(lg[0])
+            obs = batch.x_bytes[:, t].to(torch.long)
+            _, st = model.step_streaming_absorb(obs, st, think_steps=think_steps)
+        logits_stream = torch.stack(stream_logits, dim=0)
+
+    max_err = (logits_batch - logits_stream).abs().max().item()
+    assert max_err < 1e-4, f"Batch vs streaming mismatch at R={think_steps}: max_err={max_err:.3e}"
+
+    # Verify exact max_patch_len=16 cap on a low-surprise run (e.g. 48 spaces after an off-grid trigger)
+    if think_steps == 3:
+        raw_seq = b"Hi!   " + (b" " * 50) + b"end."
+        x_sp = torch.tensor(list(raw_seq), dtype=torch.uint8).unsqueeze(0)
+        T_sp = len(raw_seq)
+        b_sp = StaticGridBatch(
+            x_sp,
+            torch.zeros((1, T_sp), dtype=torch.int32),
+            torch.nn.functional.one_hot(torch.tensor([0]), T_sp).bool(),
+            torch.nn.functional.one_hot(torch.tensor([T_sp - 1]), T_sp).bool(),
+            torch.ones((1, T_sp), dtype=torch.float32),
+            torch.zeros((1, 3), dtype=torch.int32),
+        )
+        with torch.no_grad():
+            model.patcher.b_rate.fill_(-5.0)  # suppress natural fires during spaces -> exercises force_cap!
+            o_sp = model(b_sp, loop_steps=2)
+            lens = o_sp.seg_map.seg_lens[0][o_sp.seg_map.seg_valid[0]]
+            assert int(lens.max().item()) <= cfg.max_patch_len, f"Patch exceeded exact max_patch_len: {lens.tolist()}"
+            st_sp = model.init_stream_state(batch_size=1, think_steps=2)
+            lg_sp_s = []
+            for t in range(T_sp):
+                lg_t, st_sp = model.step_streaming_predict(st_sp)
+                lg_sp_s.append(lg_t[0])
+                _, st_sp = model.step_streaming_absorb(x_sp[:, t].to(torch.long), st_sp, think_steps=2)
+            sp_err = (o_sp.byte_logits[0] - torch.stack(lg_sp_s, dim=0)).abs().max().item()
+            assert sp_err < 1e-4, f"force_cap batch vs streaming mismatch: {sp_err:.3e}"
+
+
+def test_loop_extrapolation_and_auto_ponder_zero_state_mutation():
+    torch.manual_seed(77)
+    cfg = DCPAV6Config.v6_micro()
+    # Lower deep_wake_threshold so auto-ponder definitely triggers on test sequence
+    cfg = DCPAV6Config(**{**cfg.to_dict(), "surprise_moe_threshold": -0.5, "deep_wake_threshold": -0.5})
+    model = DCPAModelV6(cfg).eval()
+    batch = _make_batch(P=1, T=128, seed=55, two_docs=False)
+
+    # 1. Extrapolate R = 1, 2, 4, 6, 8 with bounded finite outputs
+    with torch.no_grad():
+        norms = []
+        for r_val in (1, 2, 4, 6, 8):
+            out = model(batch, loop_steps=r_val)
+            assert torch.isfinite(out.byte_logits).all()
+            norms.append(float(out.byte_logits.float().norm().item()))
+        assert max(norms) / max(min(norms), 1e-6) < 3.0, f"Unbounded norm growth across R=1..8: {norms}"
+
+    # 2. Verify semantic latent churn wakes deep-loop MoE even when lexical surprise is strictly <= 0!
+    cfg_def = DCPAV6Config.v6_micro()
+    m_churn = DCPAModelV6(cfg_def).eval()
+    with torch.no_grad():
+        m_churn.churn_ema.fill_(0.0)
+        m_churn.churn_std_ema.fill_(0.02)
+        m_churn.patcher.s_ema.fill_(50.0)  # Forces lexical s_rel = -4.0 (bos=0.0 <= tau=1.0 -> high_surp_ratio == 0!)
+        out_churn = m_churn(batch, loop_steps=3)
+        assert float(out_churn.metrics_tensors["high_surp_ratio"].item()) == 0.0
+        assert float(out_churn.metrics_tensors["deep_wake_ratio"].item()) > 0.8, (
+            "Latent churn must wake deep-loop MoE on lexically-plain semantically-active patches!"
+        )
+
+    # 2. Verify --auto-ponder leaves core_states & episodic_state 100% identical to base R=2!
+    with torch.no_grad():
+        st_base = model.init_stream_state(batch_size=1, think_steps=2)
+        st_pond = model.init_stream_state(batch_size=1, think_steps=2)
+        any_logit_change = False
+        for t in range(64):
+            lg_b, st_base = model.step_streaming_predict(st_base)
+            lg_p, st_pond = model.step_streaming_predict(st_pond)
+            if (lg_b - lg_p).abs().max().item() > 1e-5:
+                any_logit_change = True
+            obs = batch.x_bytes[:, t].to(torch.long)
+            _, st_base = model.step_streaming_absorb(obs, st_base, think_steps=2, auto_ponder=False)
+            _, st_pond = model.step_streaming_absorb(
+                obs, st_pond, think_steps=2, auto_ponder=True, ponder_max_steps=6, ponder_eps=0.0
+            )
+
+        assert any_logit_change, "Auto-ponder should refine predictions on high-surprise patches"
+        # Core timeline states MUST be bit-identical (read-only deliberation never corrupts timeline!)
+        for r_idx in range(2):
+            for s_b, s_p in zip(st_base.core_states[r_idx], st_pond.core_states[r_idx]):
+                if hasattr(s_b, "m"):
+                    assert torch.allclose(s_b.m, s_p.m, atol=1e-6)
+                else:
+                    assert torch.allclose(s_b.k_buf, s_p.k_buf, atol=1e-6)
+        assert st_base.episodic_state is not None and st_pond.episodic_state is not None
+        assert torch.allclose(st_base.episodic_state.slot_vals, st_pond.episodic_state.slot_vals, atol=1e-6)
+
+
+def test_episodic_slot_bank_conflict_overwrite_and_bounded_sink():
+    torch.manual_seed(5)
+    cfg = DCPAV6Config.v6_micro()
+    bank = EpisodicSlotBank(cfg).eval()
+
+    P, C, d_k, d_v = 1, 4, cfg.ep_dk, cfg.ep_dv
+    st = bank.init_state(P)
+
+    # Construct orthogonal unit keys k1, k2 and matching update k1_upd (cos > 0.99)
+    k1 = torch.zeros((1, d_k))
+    k1[0, 0] = 1.0
+    k2 = torch.zeros((1, d_k))
+    k2[0, 1] = 1.0
+    k1_upd = torch.zeros((1, d_k))
+    k1_upd[0, 0] = 0.995
+    k1_upd[0, 2] = (1.0 - 0.995**2) ** 0.5
+
+    v1_old = torch.ones((1, d_v)) * 2.0
+    v1_new = torch.ones((1, d_v)) * -3.0
+    v2 = torch.ones((1, d_v)) * 5.0
+
+    # Chunk 0: write k1->v1_old and k2->v2
+    cand_k0 = torch.stack([k1, k2, k1 * 0, k1 * 0], dim=1)
+    cand_v0 = torch.stack([v1_old, v2, v1_old * 0, v1_old * 0], dim=1)
+    sal0 = torch.tensor([[0.95, 0.90, 0.0, 0.0]])
+    val_c = torch.tensor([[True, True, False, False]])
+    doc_c = torch.zeros((1, C), dtype=torch.int32)
+
+    sk, sv, si, sval, sdoc, ow0 = bank._chunk_write_step(
+        cand_k0, cand_v0, sal0, val_c, doc_c, st.slot_keys, st.slot_vals, st.slot_imp, st.slot_valid, st.slot_doc_id
+    )
+    assert int(sval.sum().item()) == 2
+    assert float(ow0.item()) == 0.0
+
+    # Chunk 1: write k1_upd -> v1_new (must overwrite k1's slot IN PLACE, not allocate a 3rd slot!)
+    cand_k1 = torch.stack([k1_upd, k1 * 0, k1 * 0, k1 * 0], dim=1)
+    cand_v1 = torch.stack([v1_new, v1_old * 0, v1_old * 0, v1_old * 0], dim=1)
+    sal1 = torch.tensor([[0.98, 0.0, 0.0, 0.0]])
+    val_c1 = torch.tensor([[True, False, False, False]])
+
+    sk2, sv2, si2, sval2, sdoc2, ow1 = bank._chunk_write_step(
+        cand_k1, cand_v1, sal1, val_c1, doc_c, sk, sv, si, sval, sdoc
+    )
+    assert int(sval2.sum().item()) == 2, "Conflict overwrite should reuse existing slot instead of growing count"
+    assert float(ow1.item()) == 1.0, f"Expected 100% overwrite rate, got {ow1.item()}"
+    # Verify overwritten slot now holds negative v1_new value!
+    sims = (sk2[0] * k1[0]).sum(dim=-1)
+    slot_k1 = int(sims.argmax().item())
+    assert sv2[0, slot_k1].mean().item() < -2.0
+
+    # Access-Based LRU Hit Refresh: decay slot k2's importance to 0.05, then query k2 in q_hit_c ->
+    # must refresh slot k2's importance back to >= 0.90 so it survives eviction!
+    slot_k2 = int(((sk2[0] * k2[0]).sum(dim=-1)).argmax().item())
+    si_decayed = si2.clone()
+    si_decayed[0, slot_k2] = 0.05
+    q_hit = torch.stack([k2, k2 * 0, k2 * 0, k2 * 0], dim=1)
+    sal_empty = torch.zeros((1, C))
+    val_hit = torch.tensor([[True, False, False, False]])
+    _, _, si3, _, _, _ = bank._chunk_write_step(
+        cand_k1 * 0, cand_v1 * 0, sal_empty, val_hit, doc_c, sk2, sv2, si_decayed, sval2, sdoc2, q_hit_c=q_hit
+    )
+    assert float(si3[0, slot_k2].item()) >= 0.90, f"Access-based LRU refresh failed: imp={si3[0, slot_k2].item()}"
+
+    # Verify b_sink clamp prevents permanent bank death even if parameter drifts huge
+    with torch.no_grad():
+        bank.b_sink.fill_(50.0)
+        q_seq = torch.randn((1, cfg.grid_segs, cfg.d_model))
+        doc_seq = torch.zeros((1, cfg.grid_segs), dtype=torch.int32)
+        val_seq = torch.ones((1, cfg.grid_segs), dtype=torch.bool)
+        tr = bank.write_sequence(q_seq, torch.ones((1, cfg.grid_segs)) * 2.0, doc_seq, val_seq)
+        _, mass = bank.read_sequence(q_seq, doc_seq, val_seq, tr.slot_keys, tr.slot_vals, tr.slot_valid, tr.slot_doc_id)
+        assert float(mass.item()) > 0.01, f"Bounded sink should keep bank alive, got mass={mass.item()}"
+
+
+def test_deep_loop_top0_moe_and_zero_drift_plugins():
+    torch.manual_seed(19)
+    moe = DecoupledMoE(
+        d_model=64,
+        shared_hidden=32,
+        routed_hidden=48,
+        num_experts=4,
+        top_k=1,
+        use_surprise_adaptive=True,
+        top_k_surprise=2,
+        surprise_threshold=1.0,
+        capacity_factor_base=2.0,
+        capacity_factor_deep=2.0,
+    ).eval()
+
+    x = torch.randn((2, 8, 64))
+    # 1. All low-arousal under allow_top0=True -> MUST equal x + y_shared with ZERO routed contribution!
+    surp_all_lo = torch.full((2, 8), 0.2)
+    with torch.no_grad():
+        y_top0, counts_0, a_lo = moe(x, surprise=surp_all_lo, allow_top0=True)
+        x_n = moe.norm(x.reshape(-1, 64))
+        gs, us = moe.shared_w_gu(x_n).chunk(2, dim=-1)
+        y_expected = (x.reshape(-1, 64) + moe.shared_w_d(torch.nn.functional.silu(gs) * us)).view(2, 8, 64)
+    assert a_lo.shape == (2, 8)
+    assert torch.allclose(y_top0, y_expected, atol=1e-6), "Low-arousal Top-0 must skip all routed experts"
+    assert float(counts_0.sum().item()) == 0.0
+
+    # 2. Mixed low/high arousal -> low tokens get exact y_shared, high tokens get routed Top-2!
+    #    Also verify Zero-Sync Time-Major Static Bucket BMM (`train()`) matches exact streaming/eval (`< 1e-5`)!
+    surp_mix = torch.full((2, 8), 0.2)
+    surp_mix[0, 3] = 2.8
+    surp_mix[1, 6] = 3.2
+    moe.train()  # Forces `_routed_static_bucket_bmm`
+    with torch.no_grad():
+        y_mix_bmm, counts_m, _ = moe(x, surprise=surp_mix, allow_top0=True)
+    moe.eval()
+    with torch.no_grad():
+        y_mix_stream, _, _ = moe(x, surprise=surp_mix, allow_top0=True)
+        # Also verify batched eval `_routed_exact_eval_bucketed` (N > 32 triggers batched eval)
+        x_big = x.repeat(3, 1, 1)  # 6x8 = 48 > 32
+        s_big = surp_mix.repeat(3, 1)
+        y_big_eval, _, _ = moe(x_big, surprise=s_big, allow_top0=True)
+    assert torch.allclose(y_mix_bmm, y_mix_stream, atol=1e-5), "Static-bucket BMM must match streaming path"
+    assert torch.allclose(y_big_eval[:2], y_mix_stream, atol=1e-5), "Exact batched eval must match streaming path"
+    assert torch.allclose(y_mix_bmm[0, 0], y_expected[0, 0], atol=1e-6)
+    assert (y_mix_bmm[0, 3] - y_expected[0, 3]).abs().max().item() > 1e-4
+    assert float(counts_m.sum().item()) == pytest.approx(4.0)  # 2 high tokens x Top-2 = 4 dispatches
+
+    # 3. Soft-Ramp Gradient Flow: BOTH shallow (Top-1->2) and deep (Top-0->1->2) ramps must deliver
+    #    finite non-zero gradients to `arousal_u`, `arousal_w_surp`, `arousal_w_churn`, and `router.weight`!
+    moe.train()
+    moe.zero_grad(set_to_none=True)
+    # Shallow ramp hit: softplus(1.1) ~= 1.38 sits right inside [tau_base_top2=1.31, 1.81]
+    s_ramp_base = torch.full((2, 8), 1.1)
+    y_sb, _, _ = moe(x, surprise=s_ramp_base, allow_top0=False)
+    y_sb.pow(2).mean().backward()
+    assert moe.router.weight.grad is not None and moe.router.weight.grad.abs().sum().item() > 0.0
+    assert moe.arousal_u.grad is not None and moe.arousal_u.grad.abs().sum().item() > 0.0
+    assert moe.arousal_w_surp.grad is not None and moe.arousal_w_surp.grad.abs().item() > 0.0
+
+    moe.zero_grad(set_to_none=True)
+    # Deep ramp hit: softplus(0.6) + softplus(0.6) ~= 2.08 sits right inside [tau_deep_skip=1.86, 2.36]
+    s_ramp_deep = torch.full((2, 8), 0.6)
+    c_ramp_deep = torch.full((2, 8), 0.6)
+    y_sd, _, _ = moe(x, surprise=s_ramp_deep, churn=c_ramp_deep, allow_top0=True)
+    y_sd.pow(2).mean().backward()
+    for p_name in ("arousal_u", "arousal_w_surp", "arousal_w_churn"):
+        g = getattr(moe, p_name).grad
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0, f"Zero deep grad on {p_name}"
+    assert moe.router.weight.grad is not None and moe.router.weight.grad.abs().sum().item() > 0.0
+
+    # 4. Loss-Free Quantile Deadband Controller: locks deep_top0_ratio inside [0.66, 0.78] regardless of scale!
+    g_rng = torch.Generator().manual_seed(77)
+    a_base_shifted = torch.randn((512,), generator=g_rng) * 1.5 + 4.5
+    a_deep_shifted = torch.randn((512,), generator=g_rng) * 2.0 - 2.5
+    for _ in range(15):
+        moe.update_arousal_thresholds(base_arousal=a_base_shifted, deep_arousal=a_deep_shifted, ema=0.5)
+    top0_after = float((a_deep_shifted <= moe.tau_deep_skip).float().mean().item())
+    base_skip_after = float((a_base_shifted <= moe.tau_base_top2).float().mean().item())
+    assert 0.66 <= top0_after <= 0.78, f"Deep Top-0 ratio escaped golden corridor [0.66, 0.78]: {top0_after:.3f}"
+    assert 0.70 <= base_skip_after <= 0.80, f"Base Top-1 ratio escaped deadband [0.70, 0.80]: {base_skip_after:.3f}"
+    assert float(moe.tau_deep_top2.item()) >= float(moe.tau_deep_skip.item()) + 0.25 - 1e-6
+
+    # 5. Dead-zone Additive Plugin on full DCPAModelV6: exact 0.0 drift on orthogonal non-target inputs!
+    cfg = DCPAV6Config.v6_micro()
+    model = DCPAModelV6(cfg).eval()
+    batch = _make_batch(P=1, T=64, seed=31, two_docs=False)
+    with torch.no_grad():
+        lg_base = model(batch, loop_steps=2).byte_logits.clone()
+
+    # High tau=0.9999 ensures dead-zone stays strictly closed on random general input
+    pack = PluginExpertPack(
+        pack_id="sleep_test",
+        proto_keys=torch.randn((cfg.n_unique_layers, 2, cfg.d_model)),
+        tau=torch.full((cfg.n_unique_layers, 2), 0.9999),
+        alpha=torch.full((cfg.n_unique_layers, 2), 2.0),
+        w_gu=torch.randn((cfg.n_unique_layers, 2, 128, cfg.d_model)) * 0.1,
+        w_d=torch.randn((cfg.n_unique_layers, 2, cfg.d_model, 64)) * 0.1,
+    )
+    model.mount_expert_pack(pack)
+    with torch.no_grad():
+        lg_plug = model(batch, loop_steps=2).byte_logits
+    assert (lg_plug - lg_base).abs().max().item() == 0.0, "Dead-zone plugin must have exact 0.0 drift"
+    assert model.unmount_expert_pack("sleep_test") is True
+
+
+def test_huginn_truncated_bptt_gradient_flow():
+    torch.manual_seed(23)
+    cfg = DCPAV6Config.v6_micro()
+    model = DCPAModelV6(cfg).train()
+    batch = _make_batch(P=2, T=cfg.grid_bytes, seed=41, two_docs=False)
+
+    # R=4 with loop_bptt_steps=2 -> loops 0,1 run under no_grad; loops 2,3 get grad!
+    out = model(batch, loop_steps=4)
+    assert out.loop_steps_used == 4
+    out.loss_total.backward()
+
+    # Prelude MUST receive strong gradients via anchor injection x_pre & ep_trace!
+    pre_grad = sum(p.grad.abs().sum().item() for p in model.prelude.parameters() if p.grad is not None)
+    assert pre_grad > 0.0, "Prelude must receive gradients under Truncated BPTT via anchor injection!"
+
+    # EpisodicSlotBank write AND read paths must ALL receive finite non-zero gradients!
+    assert model.episodic_bank is not None
+    for name in ("w_k", "w_v", "w_q", "w_o", "w_sal"):
+        g = getattr(model.episodic_bank, name).weight.grad
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0, f"Missing grad on episodic.{name}"
+    assert model.episodic_bank.gate_out.grad is not None and torch.isfinite(model.episodic_bank.gate_out.grad)
+
+    # Core, Coda, Codec, and surprise-weighted pool-in slope must all receive finite non-zero gradients!
+    for mod_name, mod in (("core", model.core), ("coda", model.coda), ("enc", model.byte_encoder), ("dec", model.byte_decoder)):
+        tot_g = sum(p.grad.abs().sum().item() for p in mod.parameters() if p.grad is not None)
+        assert tot_g > 0.0, f"Missing gradients in {mod_name}"
+    assert model.patcher.pool_surp_beta is not None
+    assert model.patcher.pool_surp_beta.grad is not None and torch.isfinite(model.patcher.pool_surp_beta.grad)
+    assert model.patcher.pool_surp_beta.grad.abs().item() > 0.0
+
+    # Verify fast reflex CE head detaches shared vocab weights (w_fast_pred learns without pulling embed output head!)
+    model.zero_grad(set_to_none=True)
+    h_enc_det = model.byte_encoder(batch.x_bytes, batch.doc_id_byte, batch.doc_id_byte >= 0).detach()
+    p_only = model.patcher(
+        h_enc_det, batch.x_bytes, batch.doc_id_byte, batch.doc_start_byte, batch.doc_end_byte, grid_segs=cfg.grid_segs
+    )
+    p_only.loss_fast_ce.backward()
+    assert model.patcher.w_fast_pred is not None and model.patcher.w_fast_pred.weight.grad is not None
+    assert model.patcher.w_fast_pred.weight.grad.abs().sum().item() > 0.0
+    assert model.embed.weight.grad is None, "Fast reflex head must NOT backprop into shared vocab embed weights"
+
+
+def test_episodic_mixer_and_ddp_step_sync():
+    cfg = DCPAV6Config.v6_micro()
+    # Deterministic DDP heavy-tailed loop-depth sync check (hits R=6 and R=8 tails!)
+    r_a = [sample_loop_steps_for_step(cfg, seed=42, step=s, micro=0) for s in range(300)]
+    r_b = [sample_loop_steps_for_step(cfg, seed=42, step=s, micro=0) for s in range(300)]
+    assert r_a == r_b
+    assert set(r_a).issubset({1, 2, 3, 4, 6, 8})
+    assert 6 in r_a and 8 in r_a, f"Heavy-tailed loop sampler must visit R=6 and R=8 tails; saw {set(r_a)}"
+    assert 2.2 <= (sum(r_a) / len(r_a)) <= 3.1
+
+    # Verify episodic mixer places high-weight 3.0x targets well beyond SWA W=64 (~384B+)
+    ep_batch = make_episodic_batch(grid_lanes=4, grid_bytes=2048, seed=101, force_overwrite=True)
+    assert ep_batch.x_bytes.shape == (4, 2048)
+    for p in range(4):
+        anchor_pos = torch.where(ep_batch.loss_weight[p] >= 2.5)[0]
+        assert anchor_pos.numel() >= 8
+        assert int(anchor_pos[0].item()) > 800, f"Overwrite query should sit well beyond SWA W=64, got {anchor_pos[0].item()}"
+
+
+def test_train_v6_smoke_chat_and_two_rank_gloo_ddp(tmp_path):
+    train_script = _REPO_ROOT / "train" / "train_v6.py"
+    env = {**os.environ, "PYTHONPATH": f"{_REPO_ROOT}:{_TRAIN_PY}"}
+
+    # 1. Single-process smoke train -> load_v6_model -> O1ChatSession ask
+    out_single = tmp_path / "single"
+    res1 = subprocess.run(
+        [
+            sys.executable,
+            str(train_script),
+            "--smoke",
+            "--device",
+            "cpu",
+            "--episodic-mix-prob",
+            "0.5",
+            "--out-dir",
+            str(out_single),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert "[DCPA v6]" in res1.stdout
+    assert "val_bpb_R1=" in res1.stdout
+    assert "val_ep_ow_bpb=" in res1.stdout
+    assert (out_single / "ckpt_final.pt").is_file()
+
+    model, step = load_v6_model(out_single / "ckpt_final.pt", device=torch.device("cpu"))
+    assert step == 4
+    sess = O1ChatSession(model, think_steps=2, auto_ponder=True, ponder_max_steps=4)
+    reply = sess.ask("Remember code X123.", max_new_bytes=16, temperature=0.0)
+    assert isinstance(reply, str)
+    sess.flush_episodic()
+
+    # 2. Real 2-rank Gloo DDP smoke test via torchrun (explicit loopback for macOS VPN/TUN safety)
+    out_ddp = tmp_path / "ddp"
+    ddp_env = {**env, "GLOO_SOCKET_IFNAME": "lo0"} if sys.platform == "darwin" else env
+    cmd_ddp = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--nnodes=1",
+        "--nproc_per_node=2",
+        "--master_addr=127.0.0.1",
+        "--master_port=29573",
+        str(train_script),
+        "--smoke",
+        "--device",
+        "cpu",
+        "--no-wandb",
+        "--out-dir",
+        str(out_ddp),
+    ]
+    res2 = subprocess.run(cmd_ddp, capture_output=True, text=True, env=ddp_env, timeout=120, check=True)
+    assert "world=2" in res2.stdout
+    assert "val_ep_ow_bpb=0.0000" not in res2.stdout
+    assert (out_ddp / "ckpt_final.pt").is_file()

@@ -1,24 +1,27 @@
-"""DCPA v5 Minimalist Parallel — Byte-Native Dynamic Patching + O(1) DeltaNet/SWA Hybrid MoE."""
+"""DCPA v6 Brain-Native Architecture — Loop Hybrid + Shared EpisodicSlotBank + Unified Surprise."""
 
 from dcpa.interfaces import (
-    DCPAV5Config,
-    DCPAV5StreamState,
+    DCPAV6Config,
+    DCPAV6StreamState,
     DeltaNetState,
+    EpisodicBankState,
     PatcherStreamState,
     PluginExpertPack,
     SlidingWindowState,
     StaticGridBatch,
 )
-from dcpa.model_v5 import DCPAModelV5, DCPAV5ForwardOutput
+from dcpa.model_v6 import DCPAModelV6, DCPAV6ForwardOutput, sample_loop_steps_for_step
 
 __all__ = [
-    "DCPAV5Config",
-    "DCPAV5StreamState",
+    "DCPAV6Config",
+    "DCPAV6StreamState",
     "DeltaNetState",
+    "EpisodicBankState",
     "PatcherStreamState",
     "PluginExpertPack",
     "SlidingWindowState",
     "StaticGridBatch",
-    "DCPAModelV5",
-    "DCPAV5ForwardOutput",
+    "DCPAModelV6",
+    "DCPAV6ForwardOutput",
+    "sample_loop_steps_for_step",
 ]

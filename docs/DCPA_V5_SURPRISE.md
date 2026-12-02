@@ -25,13 +25,13 @@ A single strictly causal, weight-tied **Shannon Reflex Surprise** signal $s_t = 
 | 1 | Fixed-6 Patch | `--patcher-mode fixed --no-surprise-memory --no-surprise-adaptive-moe` | TBD | Fixed-stride control |
 | 2 | H-Net Cosine (v5 baseline) | `--patcher-mode cosine --no-surprise-memory --no-surprise-adaptive-moe` | **`1.6104`** (57 min) | `rate=0.1624`, `ovf=0.0130`, `96.7 KB/s` |
 | 3 | Pure Surprise Patching | `--patcher-mode surprise --no-surprise-memory --no-surprise-adaptive-moe` | TBD | Isolate chunking gain |
-| 4 | **Full Unified Surprise** | `--patcher-mode surprise --surprise-memory --surprise-adaptive-moe` | **`1.5546`** (58 min) | **`-0.0558 bpb` vs H-Net**, `rate=0.1637`, `ovf=0.0089`, `gnorm=0.30` |
+| 4 | **Full Unified Surprise** | `--patcher-mode surprise --surprise-memory --surprise-adaptive-moe` | **`1.5546`** (58 min) | **`-0.0558 bpb` vs H-Net**; 40k steps (2.56 GB) -> **`1.2533 bpb`** (`ovf=0.58%`, `gnorm=0.20`) |
 
 ## Scaling Presets (Exact Measured Footprints)
 
 | Preset | YAML Config | Layers (DeltaNet : SWA) | Total Params | Active / Patch | O(1) State (BF16) | Target Corpus |
 |---|---|---|---:|---:|---:|---|
-| `v5_22m_surprise` | `configs/v5/dcpa_v5_22m_surprise.yaml` | 6L (4 : 2) | `23.2M` | `13.4M` | `1.03 MB` | `v3_flat_5g` (~5.5 GB) |
+| `v5_22m_surprise` | `configs/v5/dcpa_v5_22m_surprise.yaml` | 8L (6 : 2) | `23.2M` | `13.4M` | `1.03 MB` | `v3_flat_5g` (~5.5 GB) |
 | `v5_48m_surprise` | `configs/v5/dcpa_v5_48m_surprise.yaml` | 8L (6 : 2) | `53.1M` | `21.2M` | `1.38 MB` | `v3_flat_en_12g` / `v3_flat_18g` |
 | `v5_200m_surprise` | `configs/v5/dcpa_v5_200m_surprise.yaml` | 12L (9 : 3) | `222.1M` | `78.3M` | `3.02 MB` | `v5_200m_20g` (~20.1 GB / ~5.0B tok) |
 | **`v5_500m_surprise`** | **`configs/v5/dcpa_v5_500m_surprise.yaml`** | **16L (12 : 4)** | **`504.1M`** | **`184.6M`** | **`5.34 MB`** | **`v5_500m_50g` (~50.5 GB / ~12.6B tok)** |

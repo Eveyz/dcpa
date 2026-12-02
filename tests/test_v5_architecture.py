@@ -540,3 +540,119 @@ def test_v5_scaling_presets_yamls_and_50g_profile():
         assert "opencsg/Fineweb-Edu-Chinese-V2.1" in plan["v3_sources"]
         assert "HuggingFaceTB/finemath" in plan["v3_sources"]
         assert "opencsg/Fineweb-Edu-Chinese-V2.2" not in plan["v3_sources"]
+
+
+def test_v5_sft_init_from_replay_o1_chat_and_kaggle_nb(tmp_path):
+    """End-to-end test: --init-from (.pt & .safetensors), sft_ bin-prefix, replay mix, O(1) chat & Kaggle NB syntax."""
+    import ast
+    import json
+    import struct
+    import subprocess
+    import sys
+
+    from data.ragged_dataloader import IDX_RECORD_FMT
+    from dcpa.chat_v5 import O1ChatSession, load_v5_model
+    from utils.chat_protocol import encode_dialogue_turns
+
+    repo_root = Path(__file__).resolve().parents[1]
+    train_script = repo_root / "train" / "train_v5.py"
+
+    # 1. Build tiny real pretrain + SFT (.bin / .idx / .loss_mask.bin) shards
+    pre_dir = tmp_path / "pretrain_data"
+    sft_dir = tmp_path / "sft_data"
+    pre_dir.mkdir()
+    sft_dir.mkdir()
+
+    def _write_shard(out_dir: Path, prefix: str, docs: list[tuple[bytes, bytes, int]]) -> None:
+        for split in ("train", "val"):
+            b_buf = bytearray()
+            m_buf = bytearray()
+            i_buf = bytearray()
+            for raw, mask, lid in docs:
+                off = len(b_buf)
+                b_buf.extend(raw)
+                m_buf.extend(mask)
+                i_buf.extend(struct.pack(IDX_RECORD_FMT, off, len(raw), lid, 0, 0, 0))
+            (out_dir / f"{prefix}{split}.bin").write_bytes(bytes(b_buf))
+            (out_dir / f"{prefix}{split}.idx").write_bytes(bytes(i_buf))
+            (out_dir / f"{prefix}{split}.loss_mask.bin").write_bytes(bytes(m_buf))
+
+    pre_docs = [(b"The quick brown fox jumps over the lazy dog.\n" * 4, bytes([10] * 180), 0)] * 24
+    _write_shard(pre_dir, "", pre_docs)
+
+    sft_docs = []
+    for i in range(24):
+        enc = encode_dialogue_turns(
+            [
+                (f"Remember code ALPHA-{i}.", f"Got it, I will remember ALPHA-{i}."),
+                ("What was the code?", f"The code is ALPHA-{i}."),
+            ],
+            lang_id=0,
+        )
+        sft_docs.append((enc.raw_bytes, enc.loss_mask_bytes, 0))
+    _write_shard(sft_dir, "sft_", sft_docs)
+
+    # 2. Run 2-step micro pretrain to produce ckpt_final.pt + weights_final_fp16.safetensors
+    pre_out = tmp_path / "pre_run"
+    r1 = subprocess.run(
+        [
+            sys.executable, str(train_script),
+            "--device", "cpu", "--preset", "v5_micro_surprise",
+            "--data-dir", str(pre_dir), "--out-dir", str(pre_out),
+            "--resume", "none", "--total-steps", "2", "--grad-accum", "1",
+            "--amp", "fp32", "--grid-lanes", "2", "--grid-bytes", "128", "--grid-segs", "32",
+            "--domain-weights", "0:1.0", "--no-compile", "--no-wandb",
+        ],
+        capture_output=True, text=True, timeout=90,
+    )
+    assert r1.returncode == 0, f"Pretrain failed:\n{r1.stdout}\n{r1.stderr}"
+    assert (pre_out / "ckpt_final.pt").is_file()
+    assert (pre_out / "weights_final_fp16.safetensors").is_file()
+
+    # 3. Run 2-step SFT initializing from weights_final_fp16.safetensors + 25% pretrain replay
+    sft_out = tmp_path / "sft_run"
+    r2 = subprocess.run(
+        [
+            sys.executable, str(train_script),
+            "--device", "cpu", "--preset", "v5_micro_surprise",
+            "--config", str(repo_root / "configs" / "v5" / "dcpa_v5_48m_surprise_sft.yaml"),
+            "--data-dir", str(sft_dir), "--bin-prefix", "sft_",
+            "--replay-data-dir", str(pre_dir), "--replay-prob", "0.25",
+            "--init-from", str(pre_out / "weights_final_fp16.safetensors"),
+            "--out-dir", str(sft_out), "--resume", "none", "--lr", "5e-5",
+            "--total-steps", "2", "--grad-accum", "1", "--amp", "fp32",
+            "--grid-lanes", "2", "--grid-bytes", "128", "--grid-segs", "32",
+            "--no-compile", "--no-wandb",
+        ],
+        capture_output=True, text=True, timeout=90,
+    )
+    assert r2.returncode == 0, f"SFT failed:\n{r2.stdout}\n{r2.stderr}"
+    assert "[InitFrom]" in r2.stdout and "replay_prob=0.25" in r2.stdout
+    assert (sft_out / "ckpt_final.pt").is_file()
+
+    # 4. Verify O1ChatSession keeps strictly constant O(1) memory bytes across multiple turns
+    model, step = load_v5_model(sft_out / "ckpt_final.pt", device=torch.device("cpu"))
+    assert step == 2
+    sess = O1ChatSession(model)
+    kb0 = sess.state_kb()
+    _ = sess.ask("Remember VELVET-742.", max_new_bytes=16, temperature=0.0)
+    kb1 = sess.state_kb()
+    _ = sess.ask("What was the code?", max_new_bytes=16, temperature=0.0)
+    kb2 = sess.state_kb()
+    assert kb0 == kb1 == kb2, f"O(1) state grew across turns: {kb0} -> {kb1} -> {kb2}"
+    assert sess.turns == 2
+
+    # Also verify loading lightweight .safetensors + config.json directly
+    model_st, _ = load_v5_model(sft_out / "weights_final_fp16.safetensors", device=torch.device("cpu"))
+    assert model_st.cfg.d_model == model.cfg.d_model
+
+    # 5. Verify Kaggle notebook JSON & valid Python AST in every code cell + TASK_SPECS dimensions
+    nb_path = repo_root / "notebooks" / "Kaggle_DCPA_V5_T4x2.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 6
+    for idx, src in enumerate(code_cells):
+        ast.parse(src, filename=f"Kaggle_cell_{idx + 1}.py")
+    assert all(m in code_cells[0] for m in (
+        "sft_48m", "ablation_r1_fixed", "ablation_r3_pure_surprise", "scale_22m_20k", "scale_200m_20k"
+    ))

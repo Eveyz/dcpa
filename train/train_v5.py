@@ -215,6 +215,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         cfg_ov["surprise_moe_threshold"] = float(args.surprise_moe_threshold)
     if args.lambda_fast_ce is not None:
         cfg_ov["lambda_fast_ce"] = float(args.lambda_fast_ce)
+    if args.lr is not None:
+        cfg_ov["lr"] = float(args.lr)
     if cfg_ov:
         merged = {**cfg.to_dict(), **cfg_ov}
         if isinstance(merged.get("swa_layer_indices"), list):
@@ -278,6 +280,24 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         start_step = int(ck.get("step", 0))
         if dist_ctx.is_primary:
             print(f"[Resume] Loaded v5 checkpoint {resume_path} at step {start_step}", flush=True)
+    elif (not args.smoke) and args.init_from:
+        init_path = Path(args.init_from)
+        if not init_path.is_file():
+            raise FileNotFoundError(f"--init-from weights not found: {init_path}")
+        if init_path.suffix == ".safetensors":
+            from safetensors.torch import load_file as st_load_file
+
+            sd = st_load_file(str(init_path), device="cpu")
+        else:
+            ck = torch.load(init_path, map_location="cpu", weights_only=False)
+            sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+        model.load_state_dict(sd, strict=True)
+        start_step = 0
+        if dist_ctx.is_primary:
+            print(
+                f"[InitFrom] Loaded weights-only {init_path} -> step=0 (lr={cfg.lr:g}, fresh AdamW)",
+                flush=True,
+            )
 
     if dist_ctx.world_size > 1:
         broadcast_model_state(model, dist_ctx)
@@ -301,14 +321,28 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     if use_compile and device.type == "cuda" and hasattr(torch, "compile"):
         model = torch.compile(model, dynamic=False)  # type: ignore[assignment]
 
-    # DataLoader (real .bin/.idx shards or synthetic fallback for --smoke)
+    # DataLoader (real .bin/.idx/.loss_mask.bin shards + optional pretrain replay mix for SFT)
     data_dir = Path(args.data_dir)
-    use_real_data = (not args.smoke) and (data_dir / "train.bin").exists() and (data_dir / "train.idx").exists()
+    bin_prefix = args.bin_prefix if args.bin_prefix is not None else str(data_cfg.get("bin_prefix", ""))
+    train_bin = data_dir / f"{bin_prefix}train.bin"
+    train_idx = data_dir / f"{bin_prefix}train.idx"
+    val_bin = data_dir / f"{bin_prefix}val.bin"
+    val_idx = data_dir / f"{bin_prefix}val.idx"
+    use_real_data = (not args.smoke) and train_bin.exists() and train_idx.exists()
     if use_real_data:
-        dom_w = {int(k): float(v) for k, v in (data_cfg.get("domain_weights") or {}).items()}
+        if args.domain_weights:
+            dom_w = {}
+            for pair in args.domain_weights.split(","):
+                pair = pair.strip()
+                if not pair:
+                    continue
+                k_s, v_s = pair.split(":", 1)
+                dom_w[int(k_s.strip())] = float(v_s.strip())
+        else:
+            dom_w = {int(k): float(v) for k, v in (data_cfg.get("domain_weights") or {}).items()}
         train_loader = build_static_grid_dataloader(
-            bin_path=data_dir / "train.bin",
-            idx_path=data_dir / "train.idx",
+            bin_path=train_bin,
+            idx_path=train_idx,
             grid_lanes=cfg.grid_lanes,
             grid_bytes=cfg.grid_bytes,
             domain_weights=dom_w or None,
@@ -316,21 +350,55 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         )
         train_iter: Iterator[StaticGridBatch] = iter(train_loader)
 
+        replay_prob = float(
+            args.replay_prob if args.replay_prob is not None else data_cfg.get("replay_prob", 0.0)
+        )
+        replay_loader = None
+        replay_iter: Optional[Iterator[StaticGridBatch]] = None
+        if args.replay_data_dir and replay_prob > 0.0:
+            r_dir = Path(args.replay_data_dir)
+            if (r_dir / "train.bin").exists() and (r_dir / "train.idx").exists():
+                replay_dom_w = {int(k): float(v) for k, v in (data_cfg.get("replay_domain_weights") or {}).items()}
+                replay_loader = build_static_grid_dataloader(
+                    bin_path=r_dir / "train.bin",
+                    idx_path=r_dir / "train.idx",
+                    grid_lanes=cfg.grid_lanes,
+                    grid_bytes=cfg.grid_bytes,
+                    domain_weights=replay_dom_w or None,
+                    seed=args.seed + 54321 + dist_ctx.rank * 997,
+                )
+                replay_iter = iter(replay_loader)
+                if dist_ctx.is_primary:
+                    print(
+                        f"[Data] Primary={train_bin.name} + Replay={r_dir / 'train.bin'} (replay_prob={replay_prob:.2f})",
+                        flush=True,
+                    )
+
+        import random as _py_random
+
+        mix_rng = _py_random.Random(args.seed + 7777 + dist_ctx.rank * 997)
+
         def next_batch_cpu() -> StaticGridBatch:
-            nonlocal train_iter
+            nonlocal train_iter, replay_iter
+            if replay_iter is not None and replay_loader is not None and mix_rng.random() < replay_prob:
+                try:
+                    return next(replay_iter)
+                except StopIteration:
+                    replay_iter = iter(replay_loader)
+                    return next(replay_iter)
             try:
                 return next(train_iter)
             except StopIteration:
                 train_iter = iter(train_loader)
                 return next(train_iter)
 
-        val_exists = (data_dir / "val.bin").exists() and (data_dir / "val.idx").exists()
+        val_exists = val_bin.exists() and val_idx.exists()
         if val_exists:
             def val_iter_fn():
                 return iter(
                     build_static_grid_dataloader(
-                        bin_path=data_dir / "val.bin",
-                        idx_path=data_dir / "val.idx",
+                        bin_path=val_bin,
+                        idx_path=val_idx,
                         grid_lanes=cfg.grid_lanes,
                         grid_bytes=cfg.grid_bytes,
                         domain_weights=dom_w or None,
@@ -553,8 +621,14 @@ def main() -> None:
     ap.add_argument("--preset", type=str, default=None)
     ap.add_argument("--device", type=str, default="auto", help="auto | cuda | cuda:N | mps | cpu")
     ap.add_argument("--data-dir", type=str, default="artifacts/data")
+    ap.add_argument("--bin-prefix", type=str, default=None, help="Shard filename prefix, e.g. 'sft_' for sft_train.bin")
+    ap.add_argument("--domain-weights", type=str, default=None, help="Optional override e.g. '0:0.78,2:0.10,3:0.12'")
+    ap.add_argument("--replay-data-dir", type=str, default=None, help="Optional pretrain data dir mixed in during SFT")
+    ap.add_argument("--replay-prob", type=float, default=None, help="Fraction of batches drawn from --replay-data-dir (e.g. 0.15)")
     ap.add_argument("--out-dir", type=str, default="artifacts/v5_run")
     ap.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or path to checkpoint .pt")
+    ap.add_argument("--init-from", type=str, default=None, help="Load pretrained weights only (.pt or .safetensors) at step=0 for SFT")
+    ap.add_argument("--lr", type=float, default=None, help="Override base learning rate (e.g. 6e-5 for SFT)")
     ap.add_argument("--total-steps", type=int, default=None)
     ap.add_argument("--grad-accum", type=int, default=None)
     ap.add_argument("--amp", type=str, default=None, choices=("auto", "fp32", "bf16", "fp16"))

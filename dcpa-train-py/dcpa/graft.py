@@ -24,9 +24,9 @@ def infer_dcpa_config_from_hf(
     *,
     mode: str = "dense",
     swa_stride: int = 4,
-    d_byte: int = 512,
-    n_byte_heads: int = 8,
-    byte_ffn_hidden: int = 1536,
+    d_byte: int = 0,
+    n_byte_heads: int = 0,
+    byte_ffn_hidden: int = 0,
     num_experts: int = 8,
     shared_hidden: int = 0,
     routed_hidden: int = 0,
@@ -34,8 +34,9 @@ def infer_dcpa_config_from_hf(
     grid_lanes: int = 16,
     grid_bytes: int = 4096,
     grid_segs: int = 768,
+    use_qk_norm: Optional[bool] = None,
 ) -> DCPAV5Config:
-    """Build an exact-shape `DCPAV5Config` from a HuggingFace Llama/SmolLM2/Qwen `config.json`."""
+    """Build an exact-shape `DCPAV5Config` from a HuggingFace Llama/SmolLM2/SmolLM3/Mistral/Qwen3 `config.json`."""
     if mode not in ("dense", "moe"):
         raise ValueError(f"mode must be 'dense' or 'moe', got {mode!r}")
 
@@ -43,9 +44,22 @@ def infer_dcpa_config_from_hf(
     n_layers = int(hf_cfg["num_hidden_layers"])
     n_heads = int(hf_cfg["num_attention_heads"])
     h_ffn = int(hf_cfg["intermediate_size"])
-    d_head = d_model // n_heads
+    explicit_hd = hf_cfg.get("head_dim")
+    d_head = int(explicit_hd) if explicit_hd is not None else (d_model // n_heads)
+    if n_heads * d_head != d_model:
+        raise ValueError(
+            f"Unsupported decoupled attention width: n_heads({n_heads}) * head_dim({d_head}) != hidden_size({d_model}). "
+            f"Use a model with n_heads * head_dim == hidden_size (e.g. SmolLM2-1.7B, SmolLM3-3B, Mistral-7B-v0.3, Qwen3-8B)."
+        )
     rope_theta = float(hf_cfg.get("rope_theta", 10000.0))
     eps = float(hf_cfg.get("rms_norm_eps", 1e-5))
+    model_type = str(hf_cfg.get("model_type", "")).lower()
+    eff_qk_norm = (model_type == "qwen3") if use_qk_norm is None else bool(use_qk_norm)
+
+    # Auto-scale byte codec cleanly with backbone width (512 for <=2048, 768 for >=3072)
+    eff_d_byte = d_byte if d_byte > 0 else (768 if d_model >= 3072 else 512)
+    eff_n_byte_heads = n_byte_heads if n_byte_heads > 0 else (eff_d_byte // 64)
+    eff_byte_ffn = byte_ffn_hidden if byte_ffn_hidden > 0 else (2048 if eff_d_byte >= 768 else 1536)
 
     swa_indices = tuple(i for i in range(n_layers) if (i + 1) % swa_stride == 0)
     if not swa_indices:
@@ -56,12 +70,12 @@ def infer_dcpa_config_from_hf(
             grid_lanes=grid_lanes,
             grid_bytes=grid_bytes,
             grid_segs=grid_segs,
-            d_byte=d_byte,
-            n_byte_heads=n_byte_heads,
+            d_byte=eff_d_byte,
+            n_byte_heads=eff_n_byte_heads,
             byte_window=32,
             n_enc_layers=2,
             n_dec_layers=2,
-            byte_ffn_hidden=byte_ffn_hidden,
+            byte_ffn_hidden=eff_byte_ffn,
             d_model=d_model,
             n_layers=n_layers,
             n_heads=n_heads,
@@ -85,23 +99,23 @@ def infer_dcpa_config_from_hf(
             surprise_moe_threshold=1.25,
             rope_theta=rope_theta,
             eps=eps,
-            use_qk_norm=False,
-            lr=2e-4,
+            use_qk_norm=eff_qk_norm,
+            lr=1.5e-4 if d_model >= 3072 else 2e-4,
             weight_decay=0.05,
         )
 
-    eff_shared = shared_hidden if shared_hidden > 0 else max(256, (h_ffn // 4) // 64 * 64)
-    eff_routed = routed_hidden if routed_hidden > 0 else max(256, int(h_ffn * 3 // 16) // 64 * 64)
+    eff_shared = shared_hidden if shared_hidden > 0 else min(2048, max(256, (h_ffn // 4) // 64 * 64))
+    eff_routed = routed_hidden if routed_hidden > 0 else min(1536, max(256, int(h_ffn * 3 // 16) // 64 * 64))
     return DCPAV5Config(
         grid_lanes=grid_lanes,
         grid_bytes=grid_bytes,
         grid_segs=grid_segs,
-        d_byte=d_byte,
-        n_byte_heads=n_byte_heads,
+        d_byte=eff_d_byte,
+        n_byte_heads=eff_n_byte_heads,
         byte_window=32,
         n_enc_layers=2,
         n_dec_layers=2,
-        byte_ffn_hidden=byte_ffn_hidden,
+        byte_ffn_hidden=eff_byte_ffn,
         d_model=d_model,
         n_layers=n_layers,
         n_heads=n_heads,
@@ -125,8 +139,8 @@ def infer_dcpa_config_from_hf(
         surprise_moe_threshold=1.25,
         rope_theta=rope_theta,
         eps=eps,
-        use_qk_norm=False,
-        lr=2e-4,
+        use_qk_norm=eff_qk_norm,
+        lr=1.5e-4 if d_model >= 3072 else 2e-4,
         weight_decay=0.05,
     )
 
@@ -175,6 +189,7 @@ def graft_hf_llama_state_dict(
     copied_tensors = 0
     copied_params = 0
     gqa_expanded_layers = 0
+    copied_qk_norm_layers = 0
     skipped_qkv_biases = 0
 
     def _copy(dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -225,6 +240,13 @@ def graft_hf_llama_state_dict(
             _copy(layer.attn.norm.weight, in_norm)  # type: ignore[union-attr]
             _copy(layer.attn.w_qkv.weight, torch.cat([wq, wk_exp, wv_exp], dim=0))  # type: ignore[union-attr]
             _copy(layer.attn.w_o.weight, wo)  # type: ignore[union-attr]
+            if cfg.use_qk_norm:
+                q_nw = _resolve_key(hf_sd, f"{p0}.self_attn.q_norm.weight", f"{p1}.self_attn.q_norm.weight")
+                k_nw = _resolve_key(hf_sd, f"{p0}.self_attn.k_norm.weight", f"{p1}.self_attn.k_norm.weight")
+                if q_nw is not None and k_nw is not None:
+                    _copy(layer.attn.q_norm.weight, q_nw)  # type: ignore[union-attr]
+                    _copy(layer.attn.k_norm.weight, k_nw)  # type: ignore[union-attr]
+                    copied_qk_norm_layers += 1
         else:
             _copy(layer.norm.weight, in_norm)  # type: ignore[union-attr]
             _copy(layer.w_q.weight, wq)  # type: ignore[union-attr]
@@ -306,6 +328,7 @@ def graft_hf_llama_state_dict(
         "trainable_total_params": p_stats["trainable_total"],
         "active_avg_per_patch": p_stats["active_avg_per_patch"],
         "gqa_expanded_layers": gqa_expanded_layers,
+        "copied_qk_norm_layers": copied_qk_norm_layers,
         "skipped_qkv_biases": skipped_qkv_biases,
     }
 

@@ -1,0 +1,130 @@
+# DCPA v5 Route-2 Grafted SmolLM3-3B (Dense SwiGLU + Tokenizer-Free Surprise Patcher + O(1) DeltaNet)
+# Exact footprint: 3,171.4M total params (100% active) | Byte Codec 17.1M | O(1) 36.92 MB BF16 stream state
+# Source backbone: HuggingFaceTB/SmolLM3-3B (Apache-2.0, 36L, D=2048, 16Q/4KV GQA->MHA, d_head=128, H=11008)
+schema_version: 5
+architecture: dcpa_v5_surprise_graft
+experiment_name: dcpa_v5_smollm3_3b_dense
+preset: v5_smollm3_3b_dense
+hf_source_backbone: HuggingFaceTB/SmolLM3-3B
+
+model:
+  vocab_size: 256
+  grid_lanes: 8
+  grid_bytes: 4096               # 8 * 4096 = 32 KB micro-step; x grad_accum 16 = 512 KB/step
+  grid_segs: 768
+  max_patch_len: 16
+  target_patch_rate: 0.1666667
+  d_byte: 512
+  n_byte_heads: 8
+  byte_window: 32
+  n_enc_layers: 2
+  n_dec_layers: 2
+  byte_ffn_hidden: 1536
+  d_model: 2048
+  n_layers: 36
+  n_heads: 16
+  swa_layer_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35]  # Exact 3:1: 27 Gated DeltaNet + 9 Causal SWA
+  swa_window: 128
+  delta_heads: 16
+  delta_dk: 128
+  delta_dv: 128
+  delta_chunk_size: 64
+  delta_conv_kernel: 4
+  num_experts: 0
+  top_k_experts: 0
+  shared_hidden: 0
+  routed_hidden: 0
+  dense_ffn_hidden: 11008
+  patcher_mode: surprise
+  lambda_fast_ce: 0.10
+  use_surprise_memory: true
+  use_surprise_adaptive_moe: false
+  top_k_surprise: 1
+  surprise_moe_threshold: 1.25
+  rope_theta: 5000000.0
+  eps: 1.0e-6
+  use_qk_norm: false
+  lambda_ratio: 0.05
+  lr: 1.2e-4
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+
+data:
+  idx_format: "<QIBBBB"
+  corpus_profile: v5_500m_50g    # 50.5 GB (or v5_200m_20g minimum 20.1 GB)
+  target_total_gb: 50.5
+  domain_weights:
+    0: 0.58  # en (FineWeb-Edu + SmolLM-Corpus Cosmopedia-v2 + FinePhrase)
+    1: 0.08  # zh
+    2: 0.12  # formal (FineMath-4plus + OpenWebMath + FOLIO)
+    3: 0.17  # python (Swallow-Code-v2 + OpenCodeReasoning 1&2 + Python-Edu)
+    4: 0.02  # sql_struct
+    5: 0.03  # javascript
+  hf_sources:
+    - repo: HuggingFaceFW/fineweb-edu
+      config: sample-100BT
+      split: train
+      domain: en
+      gated: false
+      role: adaptation_primary
+    - repo: HuggingFaceTB/smollm-corpus
+      config: cosmopedia-v2
+      split: train
+      domain: en
+      gated: false
+      role: adaptation_primary
+    - repo: HuggingFaceTB/finemath
+      config: finemath-4plus
+      split: train
+      domain: formal
+      gated: false
+      role: adaptation_math
+    - repo: tokyotech-llm/swallow-code-v2
+      config: stage4-llm-rewrite
+      split: train
+      domain: python
+      gated: false
+      role: adaptation_code
+    - repo: nvidia/OpenCodeReasoning
+      config: split_0
+      split: split_0
+      domain: python
+      gated: false
+      role: adaptation_code
+    - repo: epfml/FineWeb2-HQ
+      config: cmn_Hani
+      split: train
+      domain: zh
+      gated: false
+      role: adaptation_bilingual
+    - repo: HuggingFaceTB/smoltalk
+      config: all
+      split: train
+      domain: sft
+      gated: false
+      role: sft_primary
+
+hardware:
+  amp: bf16
+  bf16: true
+  allow_tf32: true
+  compile_model: true
+  grad_checkpoint: true          # Recommended on 1x PRO 6000 (96GB) / A100 80GB / H100
+  grad_accum_steps: 16           # 512 KB/step on 1 GPU (~25.6 GB over 50,000 steps)
+
+wandb:
+  enabled: true
+  project: dcpa-v5-graft
+  mode: online
+  log_every_steps: 10
+
+training:
+  train_scope: all
+  freeze_patcher_stats: false
+  total_steps: 50000
+  warmup_steps: 1200
+  wsd_decay_fraction: 0.20
+  min_lr_ratio: 0.05
+  eval_every_steps: 1000
+  save_every_steps: 2000
+  cap_mix_prob: 0.20

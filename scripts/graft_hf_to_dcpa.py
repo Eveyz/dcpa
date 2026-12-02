@@ -70,7 +70,7 @@ def main() -> None:
     ap.add_argument("--mode", type=str, default="dense", choices=("dense", "moe"), help="Backbone FFN mode")
     ap.add_argument("--out-dir", type=str, required=True, help="Output directory for ckpt_grafted.pt + config.json")
     ap.add_argument("--swa-stride", type=int, default=4, help="Place 1 SWA layer every N layers (default 4 => 3:1)")
-    ap.add_argument("--d-byte", type=int, default=512, help="Local byte encoder/decoder hidden dim")
+    ap.add_argument("--d-byte", type=int, default=0, help="Local byte encoder/decoder hidden dim (0 = auto 512/768)")
     ap.add_argument("--num-experts", type=int, default=8, help="Routed experts when --mode moe")
     ap.add_argument("--shared-hidden", type=int, default=0, help="Override shared expert hidden (0 = auto H/4)")
     ap.add_argument("--routed-hidden", type=int, default=0, help="Override routed expert hidden (0 = auto 3H/16)")

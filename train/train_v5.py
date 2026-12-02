@@ -74,6 +74,10 @@ def load_v5_config_from_yaml(path: str | Path, preset_override: Optional[str] = 
         "v5_smollm2_1p7b_dense": DCPAV5Config.v5_smollm2_1p7b_dense,
         "v5_smollm2_1p7b_moe": DCPAV5Config.v5_smollm2_1p7b_moe,
         "v5_llama32_1b_dense": DCPAV5Config.v5_llama32_1b_dense,
+        "v5_smollm3_3b_dense": DCPAV5Config.v5_smollm3_3b_dense,
+        "v5_smollm3_3b_moe": DCPAV5Config.v5_smollm3_3b_moe,
+        "v5_qwen3_8b_dense": DCPAV5Config.v5_qwen3_8b_dense,
+        "v5_qwen3_8b_moe": DCPAV5Config.v5_qwen3_8b_moe,
     }
     if preset_name not in presets:
         raise ValueError(f"Unknown DCPA v5 preset: {preset_name!r}")

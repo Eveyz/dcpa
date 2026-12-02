@@ -464,6 +464,122 @@ class DCPAV5Config:
         return cls(**base)
 
     @classmethod
+    def v5_smollm3_3b_dense(cls) -> DCPAV5Config:
+        """Route-2 Grafted SmolLM3-3B Dense (36L: 27 DeltaNet + 9 SWA, D=2048, 16H*128, FFN=11008, O(1) ~37MB)."""
+        return cls(
+            grid_lanes=8,
+            grid_bytes=4096,
+            grid_segs=768,
+            d_byte=512,
+            n_byte_heads=8,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=1536,
+            d_model=2048,
+            n_layers=36,
+            n_heads=16,
+            swa_layer_indices=(3, 7, 11, 15, 19, 23, 27, 31, 35),
+            swa_window=128,
+            delta_heads=16,
+            delta_dk=128,
+            delta_dv=128,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            num_experts=0,
+            top_k_experts=0,
+            shared_hidden=0,
+            routed_hidden=0,
+            dense_ffn_hidden=11008,
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=False,
+            top_k_surprise=1,
+            surprise_moe_threshold=1.25,
+            rope_theta=5000000.0,
+            eps=1e-6,
+            use_qk_norm=False,
+            lr=1.5e-4,
+            weight_decay=0.05,
+        )
+
+    @classmethod
+    def v5_smollm3_3b_moe(cls) -> DCPAV5Config:
+        """Route-2 Grafted SmolLM3-3B Sparse-Upcycled Adaptive MoE (36L, E=8 Top-1->2, O(1) ~37MB)."""
+        base = cls.v5_smollm3_3b_dense().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base.update(
+            num_experts=8,
+            top_k_experts=1,
+            shared_hidden=2048,
+            routed_hidden=1536,
+            dense_ffn_hidden=0,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.25,
+        )
+        return cls(**base)
+
+    @classmethod
+    def v5_qwen3_8b_dense(cls) -> DCPAV5Config:
+        """Route-2 Grafted Qwen3-8B Dense (36L: 27 DeltaNet + 9 SWA, D=4096, 32H*128, FFN=12288, QK-Norm, O(1) ~74MB)."""
+        return cls(
+            grid_lanes=4,
+            grid_bytes=4096,
+            grid_segs=768,
+            d_byte=768,
+            n_byte_heads=12,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=2048,
+            d_model=4096,
+            n_layers=36,
+            n_heads=32,
+            swa_layer_indices=(3, 7, 11, 15, 19, 23, 27, 31, 35),
+            swa_window=128,
+            delta_heads=32,
+            delta_dk=128,
+            delta_dv=128,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            num_experts=0,
+            top_k_experts=0,
+            shared_hidden=0,
+            routed_hidden=0,
+            dense_ffn_hidden=12288,
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=False,
+            top_k_surprise=1,
+            surprise_moe_threshold=1.25,
+            rope_theta=1000000.0,
+            eps=1e-6,
+            use_qk_norm=True,
+            lr=1.0e-4,
+            weight_decay=0.05,
+        )
+
+    @classmethod
+    def v5_qwen3_8b_moe(cls) -> DCPAV5Config:
+        """Route-2 Grafted Qwen3-8B Sparse-Upcycled Adaptive MoE (~8.3B total / ~3.8B active, QK-Norm, O(1) ~74MB)."""
+        base = cls.v5_qwen3_8b_dense().to_dict()
+        base["swa_layer_indices"] = tuple(base["swa_layer_indices"])
+        base.update(
+            num_experts=8,
+            top_k_experts=1,
+            shared_hidden=2048,
+            routed_hidden=1536,
+            dense_ffn_hidden=0,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.25,
+        )
+        return cls(**base)
+
+    @classmethod
     def v5_micro_surprise(cls) -> DCPAV5Config:
         """Tiny fast Surprise-enabled preset for unit tests and parity verification."""
         base = cls.v5_micro().to_dict()

@@ -1,111 +1,103 @@
-# DCPA v5 Route-2 Grafting Guide (`SmolLM2-1.7B` / `Llama-3.2-1B` → Tokenizer-Free O(1) Surprise DCPA)
+# DCPA v5 Route-2 Grafting Guide (`SmolLM2-1.7B` / `SmolLM3-3B` / `Qwen3-8B` → Tokenizer-Free O(1) Surprise DCPA)
 
-Instead of spending **\$10,000–\$15,000** pretraining a 1.7B–2.6B model from scratch, **Route-2 Grafting** transplants a pretrained Transformer backbone directly into `DCPAModelV5`, removes its BPE tokenizer, linearizes 75% of attention layers into **O(1) Surprise-Modulated Gated DeltaNet**, and optionally upcycles its SwiGLU MLPs into **Surprise-Routed Adaptive MoE** — at **~1% of the pretraining cost**!
+Instead of spending **\$10,000–\$20,000+** pretraining a 1.7B–8B model from scratch, **Route-2 Grafting** transplants an Apache-2.0 Transformer backbone directly into `DCPAModelV5`, removes its BPE tokenizer, linearizes 75% of attention layers into **O(1) Surprise-Modulated Gated DeltaNet**, and optionally upcycles its SwiGLU MLPs into **Surprise-Routed Adaptive MoE** — at **~1% of the pretraining cost**!
 
-## Exact Architecture Footprints (`SmolLM2-1.7B` Source)
+## Exact Verified Architecture Footprints (All Apache-2.0 Ungated)
 
-`HuggingFaceTB/SmolLM2-1.7B` (`Apache 2.0`, 11T tokens) is a **1:1 exact shape twin** of `DCPAModelV5`:
-`24L`, `d_model=2048`, **pure MHA `32Q / 32KV`** (`d_head=64`), bias-free SwiGLU `H=8192`, `rope_theta=130000`, `eps=1e-5`.
+| Source Backbone | Target Variant / YAML | Layers (DeltaNet : SWA) | Total Params | Active / Patch | Byte Codec | O(1) State (BF16) |
+|---|---|---|---:|---:|---:|---:|
+| `HuggingFaceTB/SmolLM2-1.7B` | **1.7B Dense** ([YAML](../configs/v5/dcpa_v5_smollm2_1p7b_dense.yaml)) | 24L (18 : 6) | **`1.71B`** | **`1.71B`** | `17.1M` | **`15.69 MB`** |
+| `HuggingFaceTB/SmolLM2-1.7B` | **2.6B Adaptive MoE** ([YAML](../configs/v5/dcpa_v5_smollm2_1p7b_moe.yaml)) | 24L (18 : 6) | **`2.61B`** | **`1.08B`** | `17.1M` | **`15.69 MB`** |
+| `HuggingFaceTB/SmolLM3-3B` | **3.2B Dense** ([YAML](../configs/v5/dcpa_v5_smollm3_3b_dense.yaml)) | 36L (27 : 9) | **`3.17B`** | **`3.17B`** | `17.1M` | **`36.92 MB`** |
+| `HuggingFaceTB/SmolLM3-3B` | **3.9B Adaptive MoE** ([YAML](../configs/v5/dcpa_v5_smollm3_3b_moe.yaml)) | 36L (27 : 9) | **`3.91B`** | **`1.61B`** | `17.1M` | **`36.92 MB`** |
+| **`Qwen/Qwen3-8B`** *(native QK-Norm!)* | **8.4B Dense** ([YAML](../configs/v5/dcpa_v5_qwen3_8b_dense.yaml)) | 36L (27 : 9) | **`8.35B`** | **`8.35B`** | `38.4M` | **`73.68 MB`** |
+| **`Qwen/Qwen3-8B`** *(native QK-Norm!)* | **9.3B Adaptive MoE** ([YAML](../configs/v5/dcpa_v5_qwen3_8b_moe.yaml)) | 36L (27 : 9) | **`9.26B`** | **`4.66B`** | `38.4M` | **`73.68 MB`** |
 
-| Variant | Preset / YAML | Total Params | Active / Patch | Byte Codec | O(1) State (BF16) |
-|---|---|---:|---:|---:|---:|
-| **Route-2 Dense** | `v5_smollm2_1p7b_dense` ([YAML](../configs/v5/dcpa_v5_smollm2_1p7b_dense.yaml)) | **`1,705.9M`** | **`1,705.9M`** | `17.1M` | **`15.69 MB`** |
-| **Route-2 Adaptive MoE** | `v5_smollm2_1p7b_moe` ([YAML](../configs/v5/dcpa_v5_smollm2_1p7b_moe.yaml)) | **`2,612.3M`** | **`1,079.0M`** | `17.1M` | **`15.69 MB`** |
-| **Llama-3.2-1B Dense** | `v5_llama32_1b_dense` (auto GQA expand) | **`1,143.0M`** | **`1,143.0M`** | `17.1M` | **`10.55 MB`** |
+> **Why `Qwen/Qwen3-8B` is the flagship graft target**: zero QKV bias, exact `32 × 128 == 4096 == hidden_size`, exact `36L = 27 DeltaNet + 9 SWA`, **native `q_norm / k_norm` transplanted 1:1 into our `CausalSlidingWindowAttn`**, replaces `1.24B` dead BPE vocabulary parameters with a `38.4M` Byte Codec, and shrinks 1M-token context state from **~140 GB KV-cache → `73.7 MB` O(1)**! *(Note: `Qwen3-4B` has decoupled `32×128 != 2560` and is intentionally rejected by `infer_dcpa_config_from_hf`.)*
 
 ---
 
-## Step-by-Step Migration Commands (Zero Guesswork)
+## Step-by-Step Flagship Migration (`Qwen/Qwen3-8B` → `9.26B-A4.66B` Adaptive MoE)
 
-### Step 0: Forge Adaptation Corpus (All 100% Live-Verified Ungated HF Repos)
+*(To run `SmolLM2-1.7B` or `SmolLM3-3B` or Dense mode instead, simply swap `--hf-repo`, `--mode`, and `--config`!)*
+
+### Step 0: Forge Full Bilingual EN+ZH+Math+Code Corpus (~50.5 GB, 100% Ungated)
 
 ```bash
-# Recommended minimum for Dense (~20.1 GB / ~5.0B BPE-equiv tokens):
-python data/prepare_vast_corpus.py --profile v5_200m_20g --nvme-root /workspace/nvme_cache
-
-# Recommended for Adaptive MoE Upcycling or Bilingual EN+ZH expansion (~50.5 GB / ~12.6B tokens):
+python scripts/ping_hf_datasets.py --config configs/v5/dcpa_v5_qwen3_8b_moe.yaml
 python data/prepare_vast_corpus.py --profile v5_500m_50g --nvme-root /workspace/nvme_cache
 ```
 
-### Step 1: Weight Surgery (`scripts/graft_hf_to_dcpa.py`, ~1–2 min on CPU)
+### Step 1: Weight Surgery (`scripts/graft_hf_to_dcpa.py`, ~2–3 min on CPU)
+Automatically expands GQA `8 KV → 32`, copies native `q_norm / k_norm` into all 9 SWA layers, and energy-upcycles `H=12288` SwiGLU into `Shared 2048 + 8×Routed 1536`:
 
 ```bash
-# Dense 1:1 lossless transplant (~1.71B):
 python scripts/graft_hf_to_dcpa.py \
-    --hf-repo HuggingFaceTB/SmolLM2-1.7B \
-    --mode dense \
-    --out-dir artifacts/graft_1p7b_dense
-
-# OR Sparse Adaptive MoE Upcycling (~2.61B total / ~1.08B active):
-python scripts/graft_hf_to_dcpa.py \
-    --hf-repo HuggingFaceTB/SmolLM2-1.7B \
+    --hf-repo Qwen/Qwen3-8B \
     --mode moe \
-    --out-dir artifacts/graft_1p7b_moe
+    --out-dir artifacts/graft_qwen3_8b_moe
 ```
 
 ### Step 2 (Stage A): Byte Codec Head/Tail Alignment (`--train-scope codec_only`)
-Freeze all 24 transplanted backbone layers and train **ONLY the 17.1M Byte Encoder + Surprise Patcher + Byte Decoder** (~2–3 GB, ~2–3 hours on 1×H100 / ~4h on RTX 5090; tiny AdamW footprint fits easily on 24–32 GB GPU!):
+Freezes all 36 backbone layers and trains **ONLY the 38.4M Byte Codec + Surprise Patcher** (~3 GB, ~3–4h on 1×PRO 6000 / H100 / H200; low optimizer VRAM!):
 
 ```bash
 python train/train_v5.py \
-    --config configs/v5/dcpa_v5_smollm2_1p7b_dense.yaml \
-    --init-from artifacts/graft_1p7b_dense/ckpt_grafted.pt \
+    --config configs/v5/dcpa_v5_qwen3_8b_moe.yaml \
+    --init-from artifacts/graft_qwen3_8b_moe/ckpt_grafted.pt \
     --train-scope codec_only \
-    --lr 6e-4 --total-steps 6000 \
+    --lr 5e-4 --total-steps 6000 \
     --data-dir /workspace/nvme_cache/data \
-    --out-dir artifacts/graft_1p7b_stageA
+    --out-dir artifacts/graft_qwen3_8b_stageA
 ```
 
-### Step 3 (Stage B): MOHAWK Layerwise Attention → Surprise-DeltaNet MSE Distillation
-Align all 18 DeltaNet layers simultaneously in parallel to the frozen `SmolLM2-1.7B` Attention residuals (~1–2 GB text, ~2–4 hours on 1×H100 / RTX 5090):
+### Step 3 (Stage B): MOHAWK Layerwise Attention → O(1) Surprise-DeltaNet MSE Distillation
+Aligns all 27 DeltaNet layers simultaneously in parallel to frozen `Qwen3-8B` Attention outputs (~1–2 GB text, ~4–6h on 1×H200 / PRO 6000):
 
 ```bash
 python scripts/distill_deltanet_v5.py \
-    --teacher-repo HuggingFaceTB/SmolLM2-1.7B \
-    --graft-ckpt artifacts/graft_1p7b_stageA/ckpt_final.pt \
+    --teacher-repo Qwen/Qwen3-8B \
+    --graft-ckpt artifacts/graft_qwen3_8b_stageA/ckpt_final.pt \
     --data-dir /workspace/nvme_cache/data \
-    --out-dir artifacts/graft_1p7b_stageB \
-    --steps 2000 --batch-size 4 --seq-len 512 --lr 5e-4
+    --out-dir artifacts/graft_qwen3_8b_stageB \
+    --steps 2500 --batch-size 2 --seq-len 512 --lr 4e-4
 ```
 
-*(Alternative if you don't want to load the teacher model: run `train_v5.py --init-from artifacts/graft_1p7b_stageA/ckpt_final.pt --train-scope deltanet_only --lr 3e-4 --total-steps 5000`.)*
+*(Single-GPU low-VRAM alternative without teacher in memory: `train_v5.py --train-scope deltanet_only --lr 2e-4 --total-steps 6000`.)*
 
-### Step 4 (Stage C): Full End-to-End Byte-Level Unfreeze (~15–30 GB)
-Unfreeze all layers and polish end-to-end with byte-level CE (`~20 GB` for Dense ≈ 1 day on 1×H100 / PRO 6000; `~30 GB` for MoE Upcycling ≈ 1.5 days):
+### Step 4 (Stage C): Full End-to-End Bilingual Unfreeze (~35–50 GB)
+Recommended: `1× H200 (141GB)` / `1× RTX PRO 6000 (96GB)` (`--grad-accum 32`) or `2× H100 (80GB)` (`torchrun --nproc_per_node=2 ... --grad-accum 16`):
 
 ```bash
 python train/train_v5.py \
-    --config configs/v5/dcpa_v5_smollm2_1p7b_dense.yaml \
-    --init-from artifacts/graft_1p7b_stageB/ckpt_distilled.pt \
+    --config configs/v5/dcpa_v5_qwen3_8b_moe.yaml \
+    --init-from artifacts/graft_qwen3_8b_stageB/ckpt_distilled.pt \
     --train-scope all \
-    --lr 1.5e-4 --total-steps 40000 \
+    --lr 1.0e-4 --total-steps 95000 \
     --data-dir /workspace/nvme_cache/data \
-    --out-dir artifacts/graft_1p7b_stageC
+    --out-dir artifacts/graft_qwen3_8b_stageC
 ```
 
-### Step 5 (Clean SFT — Always Pass `--freeze-patcher-stats`!)
-Critical lesson from our 48M SFT diagnostic: **ALWAYS pass `--freeze-patcher-stats`** during SFT so low-entropy chat templates NEVER drift `b_rate / s_ema` away from natural language chunking (~5 B/patch), keep `replay_prob >= 0.25`, and train **short** (~800–1,500 steps on pure natural dialogues like `HuggingFaceTB/smoltalk` + `OpenHermes-2.5`):
+### Step 5 (Clean Bilingual SFT — ALWAYS Pass `--freeze-patcher-stats`!)
 
 ```bash
 python train/train_v5.py \
-    --config configs/v5/dcpa_v5_smollm2_1p7b_dense.yaml \
-    --init-from artifacts/graft_1p7b_stageC/ckpt_final.pt \
+    --config configs/v5/dcpa_v5_qwen3_8b_moe.yaml \
+    --init-from artifacts/graft_qwen3_8b_stageC/ckpt_final.pt \
     --train-scope all --freeze-patcher-stats \
     --data-dir /workspace/nvme_cache/sft_data --bin-prefix sft_ \
     --replay-data-dir /workspace/nvme_cache/data --replay-prob 0.30 \
-    --lr 3e-5 --total-steps 1200 \
-    --out-dir artifacts/graft_1p7b_sft
+    --lr 2e-5 --total-steps 1200 \
+    --out-dir artifacts/graft_qwen3_8b_sft
 ```
 
 ---
 
-## Adaptation Data Recipe (Why These Exact Datasets?)
+## Adaptation Data Recipe (All Live-Verified Ungated HF Sources)
 
-To avoid distribution shock when grafting onto `SmolLM2-1.7B`, Stage A/B/C MUST stay aligned with SmolLM2's native pretraining mix (all 100% live-verified ungated via `scripts/ping_hf_datasets.py`):
-
-| Stage | Volume | Exact Dataset Mix | Goal |
+| Stage | Volume | Dataset Mix | Purpose |
 |---|---:|---|---|
-| **Stage A (`codec_only`)** | `2–3 GB` | `FineWeb-Edu (sample-100BT)` + `smollm-corpus (cosmopedia-v2, python-edu)` + `finemath (finemath-4plus)` | Teach Byte Codec + Surprise Patcher to emit `d=2048` patch embeddings matching SmolLM2's native semantic space |
-| **Stage B (`MOHAWK MSE`)** | `1–2 GB` | Same clean prose + code + math sequences (`512–1024` tokens/sample) | Align all 18 O(1) DeltaNet layers to frozen Attention residuals before end-to-end unfreezing |
-| **Stage C (`all` polish)** | `15–30 GB` (Dense) / `30–50 GB` (MoE) | `60% EN` (`FineWeb-Edu` + `Cosmopedia-v2`) + `18% Python` (`Swallow-Code-v2` + `OpenCodeReasoning 1&2` + `Python-Edu`) + `12% Math` (`FineMath-4plus` + `OpenWebMath`) + `5–15% ZH` (`FineWeb2-HQ` + `OpenCSG V2.1`, optional bilingual boost) + `5% SQL/JS` | Recover 95–99% original capability, calibrate Surprise Memory gates, and specialize MoE experts |
-| **Step 5 (`SFT`)** | `~150–300 MB` (~1k steps) | Pure natural multi-turn dialogues (`HuggingFaceTB/smoltalk` + `teknium/OpenHermes-2.5` + `OpenAssistant/oasst2`) + **30% pretrain replay** + **`--freeze-patcher-stats`** | Crisp chat & coding without synthetic template overfitting or patcher threshold drift |
+| **Stage A (`codec_only`)** | `2–4 GB` | `FineWeb-Edu (sample-100BT)` + `Cosmopedia-v2` + `FineWeb2-HQ (cmn_Hani)` + `FineMath-4plus` + `Swallow-Code-v2` | Align tokenizer-free Byte Codec + Surprise Patcher to backbone hidden space |
+| **Stage B (`MOHAWK MSE`)** | `1–2 GB` | Same clean EN+ZH+Code+Math sequences (`512–1024` tokens) | Align 27 O(1) DeltaNet layers directly to frozen Attention residuals |
+| **Stage C (`all` polish)** | `1.7B: 20–30 GB`<br>`3B: 25–40 GB`<br>`8B: 35–50 GB` | For **`Qwen3-8B`**: `42% EN` + `22% ZH` + `16% Python` + `12% Math` + `8% SQL/JS` (`v5_500m_50g`).<br>For **`SmolLM2/3`**: `55–60% EN` + `18% Python` + `12% Math` + `5–10% ZH` + `5% SQL/JS`. | Recover 95–99% capability, calibrate Surprise Memory gates, specialize Adaptive MoE experts |
+| **Step 5 (`SFT`)** | `~150–300 MB` (~1.2k steps) | Pure natural dialogues (`HuggingFaceTB/smoltalk` + `m-a-p/COIG-CQIA` + `teknium/OpenHermes-2.5` + `OpenAssistant/oasst2`) + **30% pretrain replay** + **`--freeze-patcher-stats`** | Crisp bilingual chat & coding without synthetic template overfitting or patcher drift |

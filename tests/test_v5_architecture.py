@@ -667,28 +667,40 @@ def test_route2_grafting_dense_and_moe_scopes_freeze_and_mohawk():
 
     repo_root = Path(__file__).resolve().parents[1]
 
-    # 1. Verify both 1.7B grafting YAMLs load cleanly & match exact expected param footprints (meta device)
-    for yf_name, exp_dense, lo_p, hi_p in (
-        ("dcpa_v5_smollm2_1p7b_dense.yaml", True, 1_680_000_000, 1_730_000_000),
-        ("dcpa_v5_smollm2_1p7b_moe.yaml", False, 2_550_000_000, 2_680_000_000),
+    # 1. Verify all 1.7B / 3B / 8B grafting YAMLs load cleanly & match exact expected param footprints (meta device)
+    for yf_name, exp_dense, exp_qk, lo_p, hi_p in (
+        ("dcpa_v5_smollm2_1p7b_dense.yaml", True, False, 1_680_000_000, 1_730_000_000),
+        ("dcpa_v5_smollm2_1p7b_moe.yaml", False, False, 2_550_000_000, 2_680_000_000),
+        ("dcpa_v5_smollm3_3b_dense.yaml", True, False, 3_140_000_000, 3_210_000_000),
+        ("dcpa_v5_smollm3_3b_moe.yaml", False, False, 3_860_000_000, 3_960_000_000),
+        ("dcpa_v5_qwen3_8b_dense.yaml", True, True, 8_300_000_000, 8_420_000_000),
+        ("dcpa_v5_qwen3_8b_moe.yaml", False, True, 9_200_000_000, 9_330_000_000),
     ):
         cfg_y, _ = load_v5_config_from_yaml(repo_root / "configs" / "v5" / yf_name)
         assert cfg_y.is_dense_backbone is exp_dense
-        assert cfg_y.use_qk_norm is False and cfg_y.rope_theta == 130000.0
+        assert cfg_y.use_qk_norm is exp_qk
         with torch.device("meta"):
             p_y = DCPAModelV5(cfg_y).count_parameters()
         assert lo_p <= p_y["trainable_total"] <= hi_p
 
-    # 2. Build a synthetic GQA Llama/SmolLM2 HF state dict (D=128, 4L, 4Q / 2KV, H_ffn=256)
+    # Verify decoupled head_dim (e.g. Qwen3-4B: 32*128 != 2560) raises a clear error
+    with pytest.raises(ValueError, match="Unsupported decoupled attention width"):
+        infer_dcpa_config_from_hf(
+            {"hidden_size": 2560, "num_hidden_layers": 36, "num_attention_heads": 32, "head_dim": 128, "intermediate_size": 9728}
+        )
+
+    # 2. Build a synthetic Qwen3-style GQA + native QK-RMSNorm state dict (D=128, 4L, 4Q / 2KV, H_ffn=256)
     torch.manual_seed(77)
     hf_cfg = {
+        "model_type": "qwen3",
         "hidden_size": 128,
         "num_hidden_layers": 4,
         "num_attention_heads": 4,
         "num_key_value_heads": 2,
+        "head_dim": 32,
         "intermediate_size": 256,
-        "rope_theta": 130000.0,
-        "rms_norm_eps": 1e-5,
+        "rope_theta": 1000000.0,
+        "rms_norm_eps": 1e-6,
     }
     hf_sd: dict[str, torch.Tensor] = {"model.norm.weight": torch.randn(128)}
     for i in range(4):
@@ -699,20 +711,26 @@ def test_route2_grafting_dense_and_moe_scopes_freeze_and_mohawk():
         hf_sd[f"{p}.self_attn.k_proj.weight"] = torch.randn(64, 128) * 0.05  # GQA: 2 KV heads
         hf_sd[f"{p}.self_attn.v_proj.weight"] = torch.randn(64, 128) * 0.05
         hf_sd[f"{p}.self_attn.o_proj.weight"] = torch.randn(128, 128) * 0.05
+        hf_sd[f"{p}.self_attn.q_norm.weight"] = torch.randn(32)
+        hf_sd[f"{p}.self_attn.k_norm.weight"] = torch.randn(32)
         hf_sd[f"{p}.mlp.gate_proj.weight"] = torch.randn(256, 128) * 0.05
         hf_sd[f"{p}.mlp.up_proj.weight"] = torch.randn(256, 128) * 0.05
         hf_sd[f"{p}.mlp.down_proj.weight"] = torch.randn(128, 256) * 0.05
 
-    # 3. Test Dense 1:1 exact transplant + O(1) streaming parity + train scopes + freeze_patcher_stats
+    # 3. Test Dense 1:1 exact transplant (incl. Qwen3 q_norm/k_norm!) + O(1) streaming parity + train scopes + freeze_patcher_stats
     cfg_dense = infer_dcpa_config_from_hf(
         hf_cfg, mode="dense", swa_stride=4, d_byte=64, n_byte_heads=4, byte_ffn_hidden=128,
         swa_window=32, grid_lanes=2, grid_bytes=128, grid_segs=64,
     )
+    assert cfg_dense.use_qk_norm is True
     m_dense = DCPAModelV5(cfg_dense)
     rep_d = graft_hf_llama_state_dict(hf_sd, m_dense)
     assert rep_d["mode"] == "dense" and rep_d["gqa_expanded_layers"] == 4
+    assert rep_d["copied_qk_norm_layers"] == 1
     assert rep_d["backbone_coverage_pct"] > 75.0
     assert torch.equal(m_dense.norm_out.weight, hf_sd["model.norm.weight"])
+    assert torch.equal(m_dense.layers[3].attn.q_norm.weight, hf_sd["model.layers.3.self_attn.q_norm.weight"])  # type: ignore[union-attr]
+    assert torch.equal(m_dense.layers[3].attn.k_norm.weight, hf_sd["model.layers.3.self_attn.k_norm.weight"])  # type: ignore[union-attr]
     assert torch.equal(m_dense.layers[3].ffn.w_d.weight, hf_sd["model.layers.3.mlp.down_proj.weight"])  # type: ignore[union-attr]
 
     # Verify Dense train scopes & freeze_patcher_stats

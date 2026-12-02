@@ -76,6 +76,7 @@ class DCPAV6ForwardOutput:
     surp_std_batch: torch.Tensor
     churn_mean_batch: torch.Tensor
     churn_std_batch: torch.Tensor
+    churn_count_batch: torch.Tensor
     has_churn_stats: bool
     seg_map: StaticSegmentMap
     loop_steps_used: int
@@ -116,15 +117,19 @@ class DCPAModelV6(nn.Module):
         self.core = nn.ModuleList([_build_backbone_layer(k, cfg) for k in cfg.core_layers])
         self.coda = nn.ModuleList([_build_backbone_layer(k, cfg) for k in cfg.coda_layers])
 
-        # Anchor input injection + detached running EMA for semantic latent-churn wake signal
+        # Anchor input injection + Ouro damped residual gate + detached running EMA for latent churn
         if cfg.has_loop_core:
             self.core_in_norm: Optional[RMSNorm] = RMSNorm(cfg.d_model, eps=cfg.eps)
             self.core_inj_alpha: Optional[nn.Parameter] = nn.Parameter(torch.zeros(cfg.d_model))
+            # tanh(0.55) ~= 0.50 damped residual step -> contractive fixed-point extrapolation R=1..16!
+            self.core_out_scale: Optional[nn.Parameter] = nn.Parameter(torch.full((cfg.d_model,), 0.55, dtype=torch.float32))
         else:
             self.core_in_norm = None
             self.core_inj_alpha = None
-        self.register_buffer("churn_ema", torch.tensor(0.25, dtype=torch.float32))
-        self.register_buffer("churn_std_ema", torch.tensor(0.10, dtype=torch.float32))
+            self.core_out_scale = None
+        # Per-depth running EMA (8 slots for r=1..8+) so deep contraction never starves r>=2 or overloads r=1!
+        self.register_buffer("churn_ema", torch.full((8,), 0.25, dtype=torch.float32))
+        self.register_buffer("churn_std_ema", torch.full((8,), 0.10, dtype=torch.float32))
 
         # 3. Shared Lightweight EpisodicSlotBank (write once after Prelude; read-only in every Core loop)
         self.episodic_bank: Optional[EpisodicSlotBank] = (
@@ -157,22 +162,32 @@ class DCPAModelV6(nn.Module):
         self,
         churn_mean: torch.Tensor,
         churn_std: torch.Tensor,
-        decay: float = 0.95,
+        churn_count: Optional[torch.Tensor] = None,
+        decay: float = 0.92,
     ) -> None:
-        """Update running EMA mean/std of latent state churn (synced across DDP ranks)."""
+        """Update per-depth running EMA mean/std of latent state churn (synced across DDP ranks)."""
         if not self.cfg.has_loop_core:
             return
-        m = churn_mean.detach().to(device=self.churn_ema.device, dtype=torch.float32).reshape(())
-        s = churn_std.detach().to(device=self.churn_std_ema.device, dtype=torch.float32).reshape(()).clamp_min(1e-2)
-        if bool(torch.isfinite(m) and torch.isfinite(s)):
-            self.churn_ema.mul_(decay).add_(m * (1.0 - decay))
-            self.churn_std_ema.mul_(decay).add_(s * (1.0 - decay)).clamp_(1e-2, 5.0)
+        m = churn_mean.detach().to(device=self.churn_ema.device, dtype=torch.float32).reshape(self.churn_ema.shape)
+        s = churn_std.detach().to(device=self.churn_std_ema.device, dtype=torch.float32).reshape(
+            self.churn_std_ema.shape
+        ).clamp_min(1e-2)
+        if churn_count is not None:
+            upd = (churn_count.detach().to(device=self.churn_ema.device, dtype=torch.float32).reshape(self.churn_ema.shape) > 0.0)
+        else:
+            upd = torch.ones_like(self.churn_ema, dtype=torch.bool)
+        upd = upd & torch.isfinite(m) & torch.isfinite(s)
+        new_m = self.churn_ema.float() * decay + m * (1.0 - decay)
+        new_s = (self.churn_std_ema.float() * decay + s * (1.0 - decay)).clamp(1e-2, 5.0)
+        self.churn_ema.copy_(torch.where(upd, new_m, self.churn_ema.float()).to(self.churn_ema.dtype))
+        self.churn_std_ema.copy_(torch.where(upd, new_s, self.churn_std_ema.float()).to(self.churn_std_ema.dtype))
 
-    def _standardize_churn(self, churn_raw: torch.Tensor) -> torch.Tensor:
-        """Strictly detached z-score of per-patch latent state churn."""
-        return ((churn_raw.detach().float() - self.churn_ema.float()) / self.churn_std_ema.float().clamp_min(1e-2)).clamp(
-            -4.0, 4.0
-        )
+    def _standardize_churn(self, churn_raw: torch.Tensor, loop_idx: int = 1) -> torch.Tensor:
+        """Strictly detached per-depth z-score of per-patch latent state churn."""
+        slot = min(max(int(loop_idx) - 1, 0), self.churn_ema.shape[0] - 1)
+        mu = self.churn_ema[slot].float()
+        sd = self.churn_std_ema[slot].float().clamp_min(1e-2)
+        return ((churn_raw.detach().float() - mu) / sd).clamp(-4.0, 4.0)
 
     @torch.no_grad()
     def post_optimizer_step(
@@ -184,6 +199,7 @@ class DCPAModelV6(nn.Module):
         surp_std_override: Optional[torch.Tensor] = None,
         churn_mean_override: Optional[torch.Tensor] = None,
         churn_std_override: Optional[torch.Tensor] = None,
+        churn_count_override: Optional[torch.Tensor] = None,
         arousal_deep_override: Optional[list[Optional[torch.Tensor]]] = None,
         arousal_deep_mask_override: Optional[torch.Tensor] = None,
         freeze_patcher_stats: bool = False,
@@ -223,8 +239,9 @@ class DCPAModelV6(nn.Module):
         if self.cfg.has_loop_core:
             cm = out.churn_mean_batch if churn_mean_override is None else churn_mean_override
             cs = out.churn_std_batch if churn_std_override is None else churn_std_override
+            cc = out.churn_count_batch if churn_count_override is None else churn_count_override
             if churn_mean_override is not None or out.has_churn_stats:
-                self.update_churn_stats(cm, cs)
+                self.update_churn_stats(cm, cs, cc)
 
     # ------------------------------------------------------------------
     # Parameter Accounting & Optimizer Groups
@@ -244,6 +261,8 @@ class DCPAModelV6(nn.Module):
             core_n += sum(p.numel() for p in self.core_in_norm.parameters())
         if self.core_inj_alpha is not None:
             core_n += self.core_inj_alpha.numel()
+        if self.core_out_scale is not None:
+            core_n += self.core_out_scale.numel()
         coda_n = sum(p.numel() for p in self.coda.parameters())
 
         # Compute expected active parameters per patch (single pass across unique layers)
@@ -322,8 +341,8 @@ class DCPAModelV6(nn.Module):
         *,
         allow_top0: bool,
         use_checkpoint: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
-        assert self.core_in_norm is not None and self.core_inj_alpha is not None
+    ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
+        assert self.core_in_norm is not None and self.core_inj_alpha is not None and self.core_out_scale is not None
         g_inj = torch.sigmoid(self.core_inj_alpha).to(dtype=x_pre.dtype).view(1, 1, -1)
         h_in = self.core_in_norm(h_prev + g_inj * x_pre)
         h_in = torch.where(seg_valid.unsqueeze(-1), h_in, torch.zeros_like(h_in))
@@ -331,11 +350,12 @@ class DCPAModelV6(nn.Module):
 
         step_counts: list[torch.Tensor] = []
         step_arousals: list[torch.Tensor] = []
+        step_drops: list[torch.Tensor] = []
         ep_mass = torch.zeros((), device=h.device, dtype=torch.float32)
 
         for idx, layer in enumerate(self.core):
             if use_checkpoint and torch.is_grad_enabled():
-                h, c_l, a_l = torch_checkpoint(
+                h, c_l, a_l, d_l = torch_checkpoint(
                     layer,
                     h,
                     seg_doc_id,
@@ -347,11 +367,12 @@ class DCPAModelV6(nn.Module):
                     use_reentrant=False,
                 )
             else:
-                h, c_l, a_l = layer(
+                h, c_l, a_l, d_l = layer(
                     h, seg_doc_id, seg_reset, seg_valid, surp_arg, churn_arg, allow_top0=allow_top0
                 )
             step_counts.append(c_l)
             step_arousals.append(a_l)
+            step_drops.append(d_l)
 
             # Multi-hop read-only EpisodicSlotBank query right after Core layer 0 (DeltaNet -> Episodic -> SWA!)
             if idx == 0 and self.episodic_bank is not None and ep_keys is not None:
@@ -374,8 +395,11 @@ class DCPAModelV6(nn.Module):
                     )
                 h = h + ep_delta
 
-        h = torch.where(seg_valid.unsqueeze(-1), h, torch.zeros_like(h))
-        return h, h_in, step_counts, step_arousals, ep_mass
+        # Ouro Damped Residual Refinement: additive contractive step preserves Coda manifold across R=1..16!
+        s_out = torch.tanh(self.core_out_scale).to(dtype=h_prev.dtype).view(1, 1, -1)
+        h_next = h_prev + s_out * (h - h_in)
+        h_next = torch.where(seg_valid.unsqueeze(-1), h_next, torch.zeros_like(h_next))
+        return h_next, step_counts, step_arousals, step_drops, ep_mass
 
     # ------------------------------------------------------------------
     # Batched Parallel Forward Pass
@@ -425,9 +449,10 @@ class DCPAModelV6(nn.Module):
         pre_counts: list[torch.Tensor] = []
         pre_arousal_base: list[Optional[torch.Tensor]] = []
         pre_arousal_deep: list[Optional[torch.Tensor]] = []
+        drop_rates: list[torch.Tensor] = []
         for layer in self.prelude:
             if do_ckpt:
-                x, c_l, a_l = torch_checkpoint(
+                x, c_l, a_l, d_l = torch_checkpoint(
                     layer,
                     x,
                     seg_map.seg_doc_id,
@@ -439,12 +464,13 @@ class DCPAModelV6(nn.Module):
                     use_reentrant=False,
                 )
             else:
-                x, c_l, a_l = layer(
+                x, c_l, a_l, d_l = layer(
                     x, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, surp_arg, None, allow_top0=False
                 )
             pre_counts.append(c_l)
             pre_arousal_base.append(a_l)
             pre_arousal_deep.append(None)
+            drop_rates.append(d_l)
         x_pre = x
 
         # 5. Lightweight Shared EpisodicSlotBank write ONCE after Prelude
@@ -470,15 +496,18 @@ class DCPAModelV6(nn.Module):
             ep_mean_sal = ep_trace.mean_salience
             ep_ow_rate = ep_trace.overwrite_rate
 
-        # 6. Band B: Iterative SharedCore x R (heavy-tailed R + last-k TBPTT + decoupled soft-ramp arousal!)
+        # 6. Band B: Iterative SharedCore x R (Ouro damped residual + multi-depth supervision + bounded arousal Top-0!)
         core_counts: list[torch.Tensor] = [
             torch.zeros((cfg.num_experts,), device=dev, dtype=torch.float32) for _ in self.core
         ]
         core_arousal_base: list[Optional[torch.Tensor]] = [None for _ in self.core]
         core_arousal_deep_steps: list[list[torch.Tensor]] = [[] for _ in self.core]
         R = 0
-        churn_mean_b = torch.zeros((), device=dev, dtype=torch.float32)
-        churn_std_b = torch.ones((), device=dev, dtype=torch.float32)
+        h_penult: Optional[torch.Tensor] = None
+        n_cslots = int(self.churn_ema.shape[0])
+        churn_mean_b = torch.zeros((n_cslots,), device=dev, dtype=torch.float32)
+        churn_std_b = torch.ones((n_cslots,), device=dev, dtype=torch.float32)
+        churn_count_b = torch.zeros((n_cslots,), device=dev, dtype=torch.float32)
         has_churn_stats = False
         deep_top0_ratio = torch.zeros((), device=dev, dtype=torch.float32)
         deep_wake_ratio = torch.zeros((), device=dev, dtype=torch.float32)
@@ -496,25 +525,31 @@ class DCPAModelV6(nn.Module):
             grad_on = torch.is_grad_enabled()
             grad_start = max(0, R - int(cfg.loop_bptt_steps)) if (self.training and grad_on) else 0
 
-            h_loop = torch.zeros_like(x_pre)
-            h_churn_ref = h_loop
+            # Start additive refinement directly from Prelude anchor `x_pre`
+            h_loop = x_pre
+            h_churn_ref = x_pre
             mass_sum = torch.zeros((), device=dev, dtype=torch.float32)
-            churn_samples: list[torch.Tensor] = []
+            churn_slot_means: list[list[torch.Tensor]] = [[] for _ in range(n_cslots)]
+            churn_slot_stds: list[list[torch.Tensor]] = [[] for _ in range(n_cslots)]
             top0_ratios: list[torch.Tensor] = []
 
             for r in range(R):
                 is_deep_top0 = bool((r >= 1) and cfg.loop_deep_top0_moe)
                 in_grad = bool((r >= grad_start) and grad_on)
 
-                # Decoupled Dual-Source Arousal inputs: lexical surprise `surp_arg` + latent state churn `churn_arg`
+                # Decoupled Dual-Source Arousal inputs: lexical surprise `surp_arg` + per-depth standardized churn
                 if r >= 1:
                     churn_raw = (h_loop.detach().float() - h_churn_ref.detach().float()).norm(dim=-1) / (
                         h_loop.detach().float().norm(dim=-1).clamp_min(1e-6)
                     )
                     churn_raw = torch.where(seg_map.seg_valid, churn_raw, torch.zeros_like(churn_raw))
-                    churn_samples.append(churn_raw)
+                    c_slot = min(r - 1, n_cslots - 1)
+                    c_mu = (churn_raw * seg_val_f).sum() / seg_val_denom
+                    c_var = (((churn_raw - c_mu) ** 2) * seg_val_f).sum() / seg_val_denom
+                    churn_slot_means[c_slot].append(c_mu)
+                    churn_slot_stds[c_slot].append(torch.sqrt(c_var.clamp_min(1e-4)))
                     churn_arg: Optional[torch.Tensor] = torch.where(
-                        seg_map.seg_valid, self._standardize_churn(churn_raw), torch.zeros_like(churn_raw)
+                        seg_map.seg_valid, self._standardize_churn(churn_raw, loop_idx=r), torch.zeros_like(churn_raw)
                     )
                 else:
                     churn_arg = None
@@ -522,7 +557,7 @@ class DCPAModelV6(nn.Module):
                 h_prev_before_r = h_loop
                 if not in_grad:
                     with torch.no_grad():
-                        h_loop, h_in_r, step_c, step_a, step_mass = self._run_core_iteration(
+                        h_loop, step_c, step_a, step_d, step_mass = self._run_core_iteration(
                             h_loop,
                             x_pre,
                             seg_map.seg_doc_id,
@@ -540,7 +575,7 @@ class DCPAModelV6(nn.Module):
                 else:
                     if r == grad_start and grad_start > 0:
                         h_loop = h_loop.detach()
-                    h_loop, h_in_r, step_c, step_a, step_mass = self._run_core_iteration(
+                    h_loop, step_c, step_a, step_d, step_mass = self._run_core_iteration(
                         h_loop,
                         x_pre,
                         seg_map.seg_doc_id,
@@ -555,11 +590,15 @@ class DCPAModelV6(nn.Module):
                         allow_top0=is_deep_top0,
                         use_checkpoint=do_ckpt,
                     )
-                # For r=0 compare output vs normalized input h_in_0; for r>=1 compare output vs previous loop output
-                h_churn_ref = h_in_r.detach() if r == 0 else h_prev_before_r.detach()
+                h_churn_ref = h_prev_before_r.detach()
 
-                for idx, (c_l, a_l) in enumerate(zip(step_c, step_a)):
+                # Capture penultimate depth (R-1) for Ouro multi-depth early-exit supervision!
+                if self.training and grad_on and R >= 2 and r == R - 2 and float(cfg.lambda_deep_sup) > 0.0:
+                    h_penult = h_loop
+
+                for idx, (c_l, a_l, d_l) in enumerate(zip(step_c, step_a, step_d)):
                     core_counts[idx] = core_counts[idx] + c_l.detach()
+                    drop_rates.append(d_l)
                     if r == 0:
                         core_arousal_base[idx] = a_l
                     else:
@@ -569,21 +608,29 @@ class DCPAModelV6(nn.Module):
                 mass_sum = mass_sum + step_mass.detach()
 
             ep_attn_mass = mass_sum / float(R)
-            if churn_samples:
-                has_churn_stats = True
-                all_c = torch.stack(churn_samples, dim=0)  # [R-1, P, S]
-                m_c = seg_val_f.unsqueeze(0).expand_as(all_c)
-                denom_c = m_c.sum().clamp_min(1.0)
-                churn_mean_b = (all_c * m_c).sum() / denom_c
-                churn_var_b = (((all_c - churn_mean_b) ** 2) * m_c).sum() / denom_c
-                churn_std_b = torch.sqrt(churn_var_b.clamp_min(1e-4))
+            c_mu_list: list[torch.Tensor] = []
+            c_sd_list: list[torch.Tensor] = []
+            c_cnt_list: list[torch.Tensor] = []
+            for s_i in range(n_cslots):
+                if churn_slot_means[s_i]:
+                    has_churn_stats = True
+                    c_mu_list.append(torch.stack(churn_slot_means[s_i]).mean())
+                    c_sd_list.append(torch.stack(churn_slot_stds[s_i]).mean())
+                    c_cnt_list.append(torch.ones((), device=dev, dtype=torch.float32))
+                else:
+                    c_mu_list.append(torch.zeros((), device=dev, dtype=torch.float32))
+                    c_sd_list.append(torch.ones((), device=dev, dtype=torch.float32))
+                    c_cnt_list.append(torch.zeros((), device=dev, dtype=torch.float32))
+            churn_mean_b = torch.stack(c_mu_list, dim=0)
+            churn_std_b = torch.stack(c_sd_list, dim=0)
+            churn_count_b = torch.stack(c_cnt_list, dim=0)
             if top0_ratios:
                 deep_top0_ratio = torch.stack(top0_ratios).mean()
                 deep_wake_ratio = 1.0 - deep_top0_ratio
 
-            x = torch.where(seg_map.seg_valid.unsqueeze(-1), x_pre + h_loop, torch.zeros_like(x_pre))
+            x = torch.where(seg_map.seg_valid.unsqueeze(-1), h_loop, torch.zeros_like(h_loop))
         elif self.episodic_bank is not None and ep_keys is not None:
-            # Flat mode with optional EpisodicSlotBank enabled
+            # Flat mode with midpoint EpisodicSlotBank enabled (e.g. `v6_48m_flat_ep`: 4L Pre -> Ep -> 4L Coda!)
             assert ep_vals is not None and ep_valid is not None and ep_doc_id is not None
             ep_delta, ep_attn_mass = self.episodic_bank.read_sequence(
                 x_pre, seg_map.seg_doc_id, seg_map.seg_valid, ep_keys, ep_vals, ep_valid, ep_doc_id
@@ -600,7 +647,7 @@ class DCPAModelV6(nn.Module):
         coda_arousal_deep: list[Optional[torch.Tensor]] = []
         for layer in self.coda:
             if do_ckpt:
-                x, c_l, a_l = torch_checkpoint(
+                x, c_l, a_l, d_l = torch_checkpoint(
                     layer,
                     x,
                     seg_map.seg_doc_id,
@@ -612,12 +659,13 @@ class DCPAModelV6(nn.Module):
                     use_reentrant=False,
                 )
             else:
-                x, c_l, a_l = layer(
+                x, c_l, a_l, d_l = layer(
                     x, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, surp_arg, None, allow_top0=False
                 )
             coda_counts.append(c_l)
             coda_arousal_base.append(a_l)
             coda_arousal_deep.append(None)
+            drop_rates.append(d_l)
 
         expert_counts = pre_counts + core_counts + coda_counts
         arousal_base = pre_arousal_base + core_arousal_base + coda_arousal_base
@@ -635,13 +683,51 @@ class DCPAModelV6(nn.Module):
             loss_weight=batch.loss_weight,
         )
 
-        loss_total = loss_lang + float(cfg.lambda_ratio) * p_out.loss_ratio
+        # Optional Ouro auxiliary early-exit supervision on depth R-1 (monotonic R1 > R2 > R4 > R6 > R8!)
+        if h_penult is not None and self.training and torch.is_grad_enabled() and float(cfg.lambda_deep_sup) > 0.0:
+            x_aux = h_penult
+            for layer in self.coda:
+                if do_ckpt:
+                    x_aux, _, _, _ = torch_checkpoint(
+                        layer,
+                        x_aux,
+                        seg_map.seg_doc_id,
+                        seg_map.seg_reset,
+                        seg_map.seg_valid,
+                        surp_arg,
+                        None,
+                        False,
+                        use_reentrant=False,
+                    )
+                else:
+                    x_aux, _, _, _ = layer(
+                        x_aux, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, surp_arg, None, allow_top0=False
+                    )
+            z_aux = torch.where(seg_map.seg_valid.unsqueeze(-1), self.norm_out(x_aux), torch.zeros_like(x_aux))
+            _, loss_lang_aux = self.byte_decoder(
+                x_bytes=batch.x_bytes,
+                z_hat=z_aux,
+                seg_map=seg_map,
+                doc_id_byte=batch.doc_id_byte,
+                doc_start_byte=batch.doc_start_byte,
+                doc_end_byte=batch.doc_end_byte,
+                loss_weight=batch.loss_weight,
+            )
+            w_aux = float(cfg.lambda_deep_sup)
+            loss_lang_eff = (1.0 - w_aux) * loss_lang + w_aux * loss_lang_aux
+        else:
+            loss_lang_eff = loss_lang
+
+        loss_total = loss_lang_eff + float(cfg.lambda_ratio) * p_out.loss_ratio
         if cfg.uses_reflex_surprise and float(cfg.lambda_fast_ce) > 0.0:
             loss_total = loss_total + float(cfg.lambda_fast_ce) * p_out.loss_fast_ce
         if self.episodic_bank is not None and float(cfg.lambda_ep_ortho) > 0.0:
             loss_total = loss_total + float(cfg.lambda_ep_ortho) * loss_ep_ortho
 
         overflow_ratio = seg_map.byte_overflow.float().mean()
+        moe_drop_rate = (
+            torch.stack(drop_rates).mean() if drop_rates else torch.zeros((), device=dev, dtype=torch.float32)
+        )
         high_surp_ratio = (
             ((surp_in > float(cfg.surprise_moe_threshold)).float() * seg_val_f).sum() / seg_val_denom
             if cfg.uses_reflex_surprise
@@ -658,6 +744,7 @@ class DCPAModelV6(nn.Module):
             "fast_bpb": p_out.loss_fast_ce / 0.6931471805599453,
             "boundary_rate": p_out.boundary_rate,
             "overflow_byte_ratio": overflow_ratio,
+            "moe_drop_rate": moe_drop_rate,
             "high_surp_ratio": high_surp_ratio,
             "deep_top0_ratio": deep_top0_ratio,
             "deep_wake_ratio": deep_wake_ratio,
@@ -679,6 +766,7 @@ class DCPAModelV6(nn.Module):
             surp_std_batch=p_out.surp_std_batch,
             churn_mean_batch=churn_mean_b,
             churn_std_batch=churn_std_b,
+            churn_count_batch=churn_count_b,
             has_churn_stats=has_churn_stats,
             seg_map=seg_map,
             loop_steps_used=R,
@@ -703,10 +791,11 @@ class DCPAModelV6(nn.Module):
         surp_arg: Optional[torch.Tensor],
         churn_arg: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """One read-only deliberation loop for `--auto-ponder` (ZERO temporal state mutation!)."""
-        assert self.core_in_norm is not None and self.core_inj_alpha is not None
+        """One read-only Ouro damped deliberation loop for `--auto-ponder` (ZERO state mutation!)."""
+        assert self.core_in_norm is not None and self.core_inj_alpha is not None and self.core_out_scale is not None
         g_inj = torch.sigmoid(self.core_inj_alpha).to(dtype=x_pre.dtype).unsqueeze(0)
-        h = self.core_in_norm(h_prev + g_inj * x_pre)
+        h_in = self.core_in_norm(h_prev + g_inj * x_pre)
+        h = h_in
         for idx, (layer, st) in enumerate(zip(self.core, ref_core_states)):
             h = layer.step_streaming_readonly(  # type: ignore[union-attr]
                 h,
@@ -718,7 +807,8 @@ class DCPAModelV6(nn.Module):
             )
             if idx == 0 and self.episodic_bank is not None and pre_ep_state is not None:
                 h = h + self.episodic_bank.step_streaming_read(h, doc_id, pre_ep_state)
-        return h
+        s_out = torch.tanh(self.core_out_scale).to(dtype=h_prev.dtype).unsqueeze(0)
+        return h_prev + s_out * (h - h_in)
 
     @torch.no_grad()
     def _step_backbone(
@@ -768,7 +858,7 @@ class DCPAModelV6(nn.Module):
         # 2. Iterative SharedCore x R_base (+ optional read-only --auto-ponder!)
         next_core: list[list[DeltaNetState | SlidingWindowState]] = []
         if cfg.has_loop_core:
-            assert self.core_in_norm is not None and self.core_inj_alpha is not None
+            assert self.core_in_norm is not None and self.core_inj_alpha is not None and self.core_out_scale is not None
             R_base = int(cfg.loop_default_eval_steps if think_steps is None else max(1, think_steps))
             # Dynamically extend per-loop state slots if user increases think_steps at test time
             avail_core = list(core_states)
@@ -776,13 +866,14 @@ class DCPAModelV6(nn.Module):
                 avail_core.append([layer.init_state(B, device=dev, dtype=dt) for layer in self.core])  # type: ignore[union-attr]
 
             g_inj = torch.sigmoid(self.core_inj_alpha).to(dtype=dt).unsqueeze(0)
-            h_loop = torch.zeros_like(x_pre)
-            h_churn_ref = h_loop
+            s_out = torch.tanh(self.core_out_scale).to(dtype=dt).unsqueeze(0)
+            h_loop = x_pre
+            h_churn_ref = x_pre
             for r in range(R_base):
                 is_deep_top0 = bool((r >= 1) and cfg.loop_deep_top0_moe)
                 if r >= 1:
                     churn_raw = (h_loop.float() - h_churn_ref.float()).norm(dim=-1) / h_loop.float().norm(dim=-1).clamp_min(1e-6)
-                    churn_arg: Optional[torch.Tensor] = self._standardize_churn(churn_raw)
+                    churn_arg: Optional[torch.Tensor] = self._standardize_churn(churn_raw, loop_idx=r)
                 else:
                     churn_arg = None
 
@@ -803,8 +894,8 @@ class DCPAModelV6(nn.Module):
                     r_next.append(nst)
                     if idx == 0 and self.episodic_bank is not None and pre_ep_state is not None:
                         h_cur = h_cur + self.episodic_bank.step_streaming_read(h_cur, doc_id, pre_ep_state)
-                h_loop = h_cur
-                h_churn_ref = h_in_r if r == 0 else h_prev_r
+                h_loop = h_prev_r + s_out * (h_cur - h_in_r)
+                h_churn_ref = h_prev_r
                 next_core.append(r_next)
             # Keep any pre-allocated deeper states beyond R_base intact if user temporarily lowered R
             if len(avail_core) > R_base:
@@ -813,9 +904,9 @@ class DCPAModelV6(nn.Module):
             # Optional read-only extra deliberation loops triggered by EITHER lexical surprise OR semantic churn!
             if auto_ponder and ponder_max_steps > R_base:
                 ref_states = next_core[R_base - 1]
-                for _ in range(R_base, int(ponder_max_steps)):
+                for p_step in range(R_base, int(ponder_max_steps)):
                     rel_delta = (h_loop.float() - h_churn_ref.float()).norm(dim=-1) / h_loop.float().norm(dim=-1).clamp_min(1e-6)
-                    churn_z = self._standardize_churn(rel_delta)
+                    churn_z = self._standardize_churn(rel_delta, loop_idx=p_step)
                     ponder_wake = torch.maximum(surp_arg.float(), churn_z) if surp_arg is not None else churn_z
                     is_awake = ponder_wake > float(cfg.deep_wake_threshold)
                     need_more = is_awake & (rel_delta > float(ponder_eps))
@@ -827,7 +918,7 @@ class DCPAModelV6(nn.Module):
                     h_churn_ref = h_loop
                     h_loop = torch.where(need_more.unsqueeze(-1), h_cand, h_loop)
 
-            h = x_pre + h_loop
+            h = h_loop
         elif self.episodic_bank is not None and pre_ep_state is not None:
             h = x_pre + self.episodic_bank.step_streaming_read(x_pre, doc_id, pre_ep_state)
         else:

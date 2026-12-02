@@ -60,7 +60,7 @@ def _make_batch(P: int, T: int, seed: int = 123, two_docs: bool = True) -> Stati
 
 def test_v6_presets_and_yaml_configs():
     yaml_files = sorted((_REPO_ROOT / "configs" / "v6").glob("*.yaml"))
-    assert len(yaml_files) == 6
+    assert len(yaml_files) == 7
     for yf in yaml_files:
         cfg, raw = load_v6_config_from_yaml(yf)
         assert raw["schema_version"] == 6
@@ -72,14 +72,16 @@ def test_v6_presets_and_yaml_configs():
     # Meta-device parameter verification across all presets (fast, zero RAM!)
     with torch.device("meta"):
         p_flat = DCPAModelV6(DCPAV6Config.v6_48m_flat()).count_parameters()["trainable_total"]
+        p_flat_ep = DCPAModelV6(DCPAV6Config.v6_48m_flat_ep()).count_parameters()["trainable_total"]
         p_loop = DCPAModelV6(DCPAV6Config.v6_48m_loop()).count_parameters()["trainable_total"]
         p_full = DCPAModelV6(DCPAV6Config.v6_48m()).count_parameters()["trainable_total"]
         p_200 = DCPAModelV6(DCPAV6Config.v6_200m()).count_parameters()
         p_500 = DCPAModelV6(DCPAV6Config.v6_500m()).count_parameters()
 
-    assert 52_000_000 <= p_flat <= 54_000_000
-    assert 49_500_000 <= p_loop <= 54_000_000
-    assert 50_000_000 <= p_full <= 54_000_000
+    assert 52_000_000 <= p_flat <= 54_500_000
+    assert 52_000_000 <= p_flat_ep <= 54_500_000
+    assert 52_000_000 <= p_loop <= 54_500_000
+    assert 52_000_000 <= p_full <= 54_500_000
     assert 200_000_000 <= p_200["trainable_total"] <= 230_000_000
     assert p_200["active_avg_per_patch"] / p_200["trainable_total"] < 0.30
     assert 490_000_000 <= p_500["trainable_total"] <= 525_000_000
@@ -345,11 +347,12 @@ def test_deep_loop_top0_moe_and_zero_drift_plugins():
     # 1. All low-arousal under allow_top0=True -> MUST equal x + y_shared with ZERO routed contribution!
     surp_all_lo = torch.full((2, 8), 0.2)
     with torch.no_grad():
-        y_top0, counts_0, a_lo = moe(x, surprise=surp_all_lo, allow_top0=True)
+        y_top0, counts_0, a_lo, drop_0 = moe(x, surprise=surp_all_lo, allow_top0=True)
         x_n = moe.norm(x.reshape(-1, 64))
         gs, us = moe.shared_w_gu(x_n).chunk(2, dim=-1)
         y_expected = (x.reshape(-1, 64) + moe.shared_w_d(torch.nn.functional.silu(gs) * us)).view(2, 8, 64)
     assert a_lo.shape == (2, 8)
+    assert float(drop_0.item()) == 0.0
     assert torch.allclose(y_top0, y_expected, atol=1e-6), "Low-arousal Top-0 must skip all routed experts"
     assert float(counts_0.sum().item()) == 0.0
 
@@ -360,14 +363,15 @@ def test_deep_loop_top0_moe_and_zero_drift_plugins():
     surp_mix[1, 6] = 3.2
     moe.train()  # Forces `_routed_static_bucket_bmm`
     with torch.no_grad():
-        y_mix_bmm, counts_m, _ = moe(x, surprise=surp_mix, allow_top0=True)
+        y_mix_bmm, counts_m, _, drop_m = moe(x, surprise=surp_mix, allow_top0=True)
+    assert float(drop_m.item()) == 0.0
     moe.eval()
     with torch.no_grad():
-        y_mix_stream, _, _ = moe(x, surprise=surp_mix, allow_top0=True)
+        y_mix_stream, _, _, _ = moe(x, surprise=surp_mix, allow_top0=True)
         # Also verify batched eval `_routed_exact_eval_bucketed` (N > 32 triggers batched eval)
         x_big = x.repeat(3, 1, 1)  # 6x8 = 48 > 32
         s_big = surp_mix.repeat(3, 1)
-        y_big_eval, _, _ = moe(x_big, surprise=s_big, allow_top0=True)
+        y_big_eval, _, _, _ = moe(x_big, surprise=s_big, allow_top0=True)
     assert torch.allclose(y_mix_bmm, y_mix_stream, atol=1e-5), "Static-bucket BMM must match streaming path"
     assert torch.allclose(y_big_eval[:2], y_mix_stream, atol=1e-5), "Exact batched eval must match streaming path"
     assert torch.allclose(y_mix_bmm[0, 0], y_expected[0, 0], atol=1e-6)
@@ -380,7 +384,7 @@ def test_deep_loop_top0_moe_and_zero_drift_plugins():
     moe.zero_grad(set_to_none=True)
     # Shallow ramp hit: softplus(1.1) ~= 1.38 sits right inside [tau_base_top2=1.31, 1.81]
     s_ramp_base = torch.full((2, 8), 1.1)
-    y_sb, _, _ = moe(x, surprise=s_ramp_base, allow_top0=False)
+    y_sb, _, _, _ = moe(x, surprise=s_ramp_base, allow_top0=False)
     y_sb.pow(2).mean().backward()
     assert moe.router.weight.grad is not None and moe.router.weight.grad.abs().sum().item() > 0.0
     assert moe.arousal_u.grad is not None and moe.arousal_u.grad.abs().sum().item() > 0.0
@@ -390,7 +394,7 @@ def test_deep_loop_top0_moe_and_zero_drift_plugins():
     # Deep ramp hit: softplus(0.6) + softplus(0.6) ~= 2.08 sits right inside [tau_deep_skip=1.86, 2.36]
     s_ramp_deep = torch.full((2, 8), 0.6)
     c_ramp_deep = torch.full((2, 8), 0.6)
-    y_sd, _, _ = moe(x, surprise=s_ramp_deep, churn=c_ramp_deep, allow_top0=True)
+    y_sd, _, _, _ = moe(x, surprise=s_ramp_deep, churn=c_ramp_deep, allow_top0=True)
     y_sd.pow(2).mean().backward()
     for p_name in ("arousal_u", "arousal_w_surp", "arousal_w_churn"):
         g = getattr(moe, p_name).grad
@@ -454,10 +458,12 @@ def test_huginn_truncated_bptt_gradient_flow():
         assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0, f"Missing grad on episodic.{name}"
     assert model.episodic_bank.gate_out.grad is not None and torch.isfinite(model.episodic_bank.gate_out.grad)
 
-    # Core, Coda, Codec, and surprise-weighted pool-in slope must all receive finite non-zero gradients!
+    # Core, Coda, Codec, Ouro core_out_scale, and surprise-weighted pool-in slope must all receive finite non-zero gradients!
     for mod_name, mod in (("core", model.core), ("coda", model.coda), ("enc", model.byte_encoder), ("dec", model.byte_decoder)):
         tot_g = sum(p.grad.abs().sum().item() for p in mod.parameters() if p.grad is not None)
         assert tot_g > 0.0, f"Missing gradients in {mod_name}"
+    assert model.core_out_scale is not None and model.core_out_scale.grad is not None
+    assert torch.isfinite(model.core_out_scale.grad).all() and model.core_out_scale.grad.abs().sum().item() > 0.0
     assert model.patcher.pool_surp_beta is not None
     assert model.patcher.pool_surp_beta.grad is not None and torch.isfinite(model.patcher.pool_surp_beta.grad)
     assert model.patcher.pool_surp_beta.grad.abs().item() > 0.0
@@ -474,15 +480,45 @@ def test_huginn_truncated_bptt_gradient_flow():
     assert model.embed.weight.grad is None, "Fast reflex head must NOT backprop into shared vocab embed weights"
 
 
+def test_arousal_bounded_stability_and_low_bucket_drop():
+    """200-step real optimizer regression test: bounded cosine arousal MUST lock deep_top0_ratio in [0.66, 0.78]
+    and keep static-bucket drop_rate < 0.02 (preventing the unbounded arousal_u drift bug!)."""
+    torch.manual_seed(101)
+    cfg = DCPAV6Config.v6_micro()
+    model = DCPAModelV6(cfg).train()
+    opt = torch.optim.AdamW(model.parameter_groups(), lr=2e-3)
+
+    top0_tail: list[float] = []
+    drop_tail: list[float] = []
+    for step in range(200):
+        b = _make_batch(P=4, T=cfg.grid_bytes, seed=1000 + (step % 16), two_docs=True)
+        opt.zero_grad(set_to_none=True)
+        out = model(b, loop_steps=3)
+        out.loss_total.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        model.post_optimizer_step(out)
+        if step >= 170:
+            top0_tail.append(float(out.metrics_tensors["deep_top0_ratio"].detach().item()))
+            drop_tail.append(float(out.metrics_tensors["moe_drop_rate"].detach().item()))
+
+    mean_top0 = sum(top0_tail) / len(top0_tail)
+    mean_drop = sum(drop_tail) / len(drop_tail)
+    assert 0.66 <= mean_top0 <= 0.78, f"200-step deep_top0_ratio drifted outside [0.66, 0.78]: {mean_top0:.3f}"
+    assert mean_drop < 0.02, f"200-step static-bucket moe_drop_rate too high: {mean_drop:.4f}"
+    for layer in model.core:
+        assert float(layer.moe.tau_deep_skip.item()) < 10.0, f"tau_deep_skip drifted: {layer.moe.tau_deep_skip.item()}"
+
+
 def test_episodic_mixer_and_ddp_step_sync():
     cfg = DCPAV6Config.v6_micro()
     # Deterministic DDP heavy-tailed loop-depth sync check (hits R=6 and R=8 tails!)
     r_a = [sample_loop_steps_for_step(cfg, seed=42, step=s, micro=0) for s in range(300)]
     r_b = [sample_loop_steps_for_step(cfg, seed=42, step=s, micro=0) for s in range(300)]
     assert r_a == r_b
-    assert set(r_a).issubset({1, 2, 3, 4, 6, 8})
+    assert set(r_a).issubset({2, 3, 4, 6, 8})
     assert 6 in r_a and 8 in r_a, f"Heavy-tailed loop sampler must visit R=6 and R=8 tails; saw {set(r_a)}"
-    assert 2.2 <= (sum(r_a) / len(r_a)) <= 3.1
+    assert 3.4 <= (sum(r_a) / len(r_a)) <= 4.3
 
     # Verify episodic mixer places high-weight 3.0x targets well beyond SWA W=64 (~384B+)
     ep_batch = make_episodic_batch(grid_lanes=4, grid_bytes=2048, seed=101, force_overwrite=True)

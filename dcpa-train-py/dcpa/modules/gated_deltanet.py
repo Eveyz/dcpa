@@ -273,7 +273,7 @@ class GatedDeltaNetLayer(nn.Module):
         patch_surp: Optional[torch.Tensor] = None,
         churn: Optional[torch.Tensor] = None,
         allow_top0: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         P, S, _ = x.shape
         device = x.device
         orig_dtype = x.dtype
@@ -333,11 +333,11 @@ class GatedDeltaNetLayer(nn.Module):
 
         delta = self.w_o(self.norm_o(o_seq.to(orig_dtype)) * g_out)
         h = x + torch.where(seg_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
-        y, counts, a_out = self.moe(
+        y, counts, a_out, drop_r = self.moe(
             h, sample_mask=seg_valid, surprise=patch_surp, churn=churn, allow_top0=allow_top0
         )
         y = torch.where(seg_valid.unsqueeze(-1), y, torch.zeros_like(y))
-        return y, counts, a_out
+        return y, counts, a_out, drop_r
 
     @torch.no_grad()
     def step_streaming(
@@ -399,7 +399,7 @@ class GatedDeltaNetLayer(nn.Module):
 
         o_step = torch.einsum("bhk,bhkv->bhv", q_f, m_new).reshape(B, self.H * self.d_v)
         h = x_step + self.w_o(self.norm_o(o_step.to(orig_dtype)) * g_out)
-        y, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
+        y, _, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
 
         next_state = DeltaNetState(m=m_new, conv_buf=new_cbuf, base_doc_id=doc_id.to(torch.int32))
         return y, next_state
@@ -434,7 +434,7 @@ class GatedDeltaNetLayer(nn.Module):
         m_cur = torch.where(alive.view(B, 1, 1, 1), state.m.float(), torch.zeros_like(state.m.float()))
         o_step = torch.einsum("bhk,bhkv->bhv", q_f, m_cur).reshape(B, self.H * self.d_v)
         h = x_step + self.w_o(self.norm_o(o_step.to(orig_dtype)) * g_out)
-        y, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
+        y, _, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
         return y
 
 

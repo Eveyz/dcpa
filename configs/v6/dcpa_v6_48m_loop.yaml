@@ -23,23 +23,24 @@ model:
   prelude_layers: [delta, delta]
   core_layers: [delta, swa]
   coda_layers: [delta, swa]
-  swa_window: 64
+  swa_window: 128
   delta_heads: 8
   delta_dk: 64
   delta_dv: 64
   delta_chunk_size: 64
   delta_conv_kernel: 4
-  loop_step_choices: [1, 2, 3, 4, 6, 8]
-  loop_step_probs: [0.18, 0.32, 0.28, 0.14, 0.05, 0.03]
+  loop_step_choices: [2, 3, 4, 6, 8]
+  loop_step_probs: [0.20, 0.28, 0.26, 0.16, 0.10]
   loop_default_eval_steps: 3
   loop_bptt_steps: 2
+  lambda_deep_sup: 0.25
   loop_deep_top0_moe: true
   deep_wake_threshold: 1.15
   use_episodic_bank: false
   num_experts: 8
   top_k_experts: 1
   shared_hidden: 384
-  routed_hidden: 512
+  routed_hidden: 544
   patcher_mode: surprise
   lambda_fast_ce: 0.10
   use_surprise_memory: true

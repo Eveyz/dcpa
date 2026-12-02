@@ -97,7 +97,7 @@ class DCPAV6Config:
     prelude_layers: tuple[str, ...] = ("delta", "delta")
     core_layers: tuple[str, ...] = ("delta", "swa")
     coda_layers: tuple[str, ...] = ("delta", "swa")
-    swa_window: int = 64  # Aligned 1:1 with delta_chunk_size=64 & ep_chunk_size=64
+    swa_window: int = 128  # Matches flat 8L exact local attention window (384 % 128 == 0)
 
     # Gated DeltaNet settings (O(1) fast associative weights, Tensor-Core chunk WY)
     delta_heads: int = 8
@@ -106,18 +106,19 @@ class DCPAV6Config:
     delta_chunk_size: int = 64
     delta_conv_kernel: int = 4
 
-    # Recurrent Latent Thinking Loop (Huginn heavy-tailed R + last-k TBPTT + decoupled arousal Top-0)
-    loop_step_choices: tuple[int, ...] = (1, 2, 3, 4, 6, 8)
-    loop_step_probs: tuple[float, ...] = (0.18, 0.32, 0.28, 0.14, 0.05, 0.03)  # mean 2.66; trains R=6..8 attractors!
+    # Recurrent Latent Thinking Loop (Ouro damped residual + multi-depth supervision + bounded arousal Top-0)
+    loop_step_choices: tuple[int, ...] = (2, 3, 4, 6, 8)
+    loop_step_probs: tuple[float, ...] = (0.20, 0.28, 0.26, 0.16, 0.10)  # mean 3.84; 26% on R=6..8 tails!
     loop_default_eval_steps: int = 3
     loop_bptt_steps: int = 2
-    loop_deep_top0_moe: bool = True  # r >= 1: soft-ramp arousal gate unlocks true Top-0 (Shared-Only)
+    lambda_deep_sup: float = 0.25             # Ouro auxiliary early-exit CE weight at depth R-1 (monotonic R1>R2>R4>R6!)
+    loop_deep_top0_moe: bool = True           # r >= 1: bounded soft-ramp arousal gate unlocks true Top-0 (Shared-Only)
     arousal_ramp_width: float = 0.50
     arousal_base_top2_quantile: float = 0.75  # r=0 / shallow: ~75% Top-1 + ~25% Top-2 (avg k=1.25)
     arousal_deep_skip_quantile: float = 0.72  # r>=1 / deep: ~72% Top-0 (deadband [0.66, 0.78])
     arousal_deep_top2_quantile: float = 0.90  # r>=1 / deep: ~18% Top-1 + ~10% Top-2 (avg k=0.38)
-    moe_capacity_factor_base: float = 1.56    # T4 static bucket C_1 = round16(1.56 * N / E)
-    moe_capacity_factor_deep: float = 0.50    # T4 static bucket C_deep = round16(0.50 * N / E) ~= 0.32 * C_1
+    moe_capacity_factor_base: float = 1.68    # T4 static bucket C_1 = round16(1.68 * N / E) (<1% drop!)
+    moe_capacity_factor_deep: float = 0.62    # T4 static bucket C_deep = round16(0.62 * N / E) (<1% drop at top0=0.66..0.78!)
     deep_wake_threshold: float = 1.15         # `--auto-ponder` threshold on max(surp, churn_z)
 
     # Lightweight Shared EpisodicSlotBank (256/512 slots + cosine conflict overwrite + zero-sandwich hit refresh)
@@ -138,7 +139,7 @@ class DCPAV6Config:
     top_k_experts: int = 1
     shared_hidden: int = 384
     routed_hidden: int = 512
-    router_bias_lr: float = 1e-3
+    router_bias_lr: float = 1e-2
     router_logit_min: float = -4.0
     plugin_top_k: int = 2
     plugin_tau_min: float = 0.35
@@ -287,10 +288,11 @@ class DCPAV6Config:
             delta_dv=32,
             delta_chunk_size=16,
             delta_conv_kernel=4,
-            loop_step_choices=(1, 2, 3, 4, 6, 8),
-            loop_step_probs=(0.18, 0.32, 0.28, 0.14, 0.05, 0.03),
+            loop_step_choices=(2, 3, 4, 6, 8),
+            loop_step_probs=(0.20, 0.28, 0.26, 0.16, 0.10),
             loop_default_eval_steps=3,
             loop_bptt_steps=2,
+            lambda_deep_sup=0.25,
             loop_deep_top0_moe=True,
             use_episodic_bank=True,
             ep_num_slots=16,
@@ -375,8 +377,45 @@ class DCPAV6Config:
         )
 
     @classmethod
+    def v6_48m_flat_ep(cls) -> DCPAV6Config:
+        """Row A+Ep Control: Exact 8L Flat (W=128) + Midpoint 256-slot EpisodicSlotBank (`53.4M`)."""
+        return cls(
+            grid_lanes=64,
+            grid_bytes=2048,
+            grid_segs=384,
+            d_byte=192,
+            n_byte_heads=4,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=512,
+            d_model=512,
+            n_heads=8,
+            prelude_layers=("delta", "delta", "delta", "swa"),
+            core_layers=(),
+            coda_layers=("delta", "delta", "delta", "swa"),
+            swa_window=128,
+            delta_heads=8,
+            delta_dk=64,
+            delta_dv=64,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            use_episodic_bank=True,
+            ep_num_slots=256,
+            ep_dk=64,
+            ep_dv=192,
+            ep_chunk_size=64,
+            ep_writes_per_chunk=2,
+            num_experts=8,
+            top_k_experts=1,
+            shared_hidden=256,
+            routed_hidden=384,
+            lr=5e-4,
+        )
+
+    @classmethod
     def v6_48m_loop(cls) -> DCPAV6Config:
-        """Row B Ablation: ~53M parameter-matched Loop Hybrid (no EpisodicSlotBank)."""
+        """Row B Ablation: ~53.2M parameter- & SWA-matched Loop Hybrid (no EpisodicSlotBank)."""
         return cls(
             grid_lanes=64,
             grid_bytes=2048,
@@ -392,22 +431,23 @@ class DCPAV6Config:
             prelude_layers=("delta", "delta"),
             core_layers=("delta", "swa"),
             coda_layers=("delta", "swa"),
-            swa_window=64,
+            swa_window=128,
             delta_heads=8,
             delta_dk=64,
             delta_dv=64,
             delta_chunk_size=64,
             delta_conv_kernel=4,
-            loop_step_choices=(1, 2, 3, 4, 6, 8),
-            loop_step_probs=(0.18, 0.32, 0.28, 0.14, 0.05, 0.03),
+            loop_step_choices=(2, 3, 4, 6, 8),
+            loop_step_probs=(0.20, 0.28, 0.26, 0.16, 0.10),
             loop_default_eval_steps=3,
             loop_bptt_steps=2,
+            lambda_deep_sup=0.25,
             loop_deep_top0_moe=True,
             use_episodic_bank=False,
             num_experts=8,
             top_k_experts=1,
             shared_hidden=384,
-            routed_hidden=512,
+            routed_hidden=544,
             lr=5e-4,
         )
 
@@ -443,16 +483,17 @@ class DCPAV6Config:
             prelude_layers=("delta", "delta", "swa"),
             core_layers=("delta", "delta", "swa"),
             coda_layers=("delta", "delta", "swa"),
-            swa_window=64,
+            swa_window=128,
             delta_heads=12,
             delta_dk=64,
             delta_dv=64,
             delta_chunk_size=64,
             delta_conv_kernel=4,
-            loop_step_choices=(1, 2, 3, 4, 6, 8),
-            loop_step_probs=(0.18, 0.32, 0.28, 0.14, 0.05, 0.03),
+            loop_step_choices=(2, 3, 4, 6, 8),
+            loop_step_probs=(0.20, 0.28, 0.26, 0.16, 0.10),
             loop_default_eval_steps=3,
             loop_bptt_steps=2,
+            lambda_deep_sup=0.25,
             loop_deep_top0_moe=True,
             use_episodic_bank=True,
             ep_num_slots=512,
@@ -485,16 +526,17 @@ class DCPAV6Config:
             prelude_layers=("delta", "delta", "delta", "swa"),
             core_layers=("delta", "delta", "swa"),
             coda_layers=("delta", "delta", "delta", "swa"),
-            swa_window=64,
+            swa_window=128,
             delta_heads=16,
             delta_dk=64,
             delta_dv=64,
             delta_chunk_size=64,
             delta_conv_kernel=4,
-            loop_step_choices=(1, 2, 3, 4, 6, 8),
-            loop_step_probs=(0.18, 0.32, 0.28, 0.14, 0.05, 0.03),
+            loop_step_choices=(2, 3, 4, 6, 8),
+            loop_step_probs=(0.20, 0.28, 0.26, 0.16, 0.10),
             loop_default_eval_steps=3,
             loop_bptt_steps=2,
+            lambda_deep_sup=0.25,
             loop_deep_top0_moe=True,
             use_episodic_bank=True,
             ep_num_slots=512,

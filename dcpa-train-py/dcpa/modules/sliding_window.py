@@ -337,14 +337,14 @@ class SlidingWindowBackboneLayer(nn.Module):
         patch_surp: Optional[torch.Tensor] = None,
         churn: Optional[torch.Tensor] = None,
         allow_top0: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         _ = seg_reset
         h = self.attn(x, seg_doc_id, seg_valid)
-        y, counts, a_out = self.moe(
+        y, counts, a_out, drop_r = self.moe(
             h, sample_mask=seg_valid, surprise=patch_surp, churn=churn, allow_top0=allow_top0
         )
         y = torch.where(seg_valid.unsqueeze(-1), y, torch.zeros_like(y))
-        return y, counts, a_out
+        return y, counts, a_out, drop_r
 
     @torch.no_grad()
     def step_streaming(
@@ -359,7 +359,7 @@ class SlidingWindowBackboneLayer(nn.Module):
     ) -> tuple[torch.Tensor, SlidingWindowState]:
         _ = doc_id
         h, next_state = self.attn.step_streaming(x_step, doc_reset, state)
-        y, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
+        y, _, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
         return y, next_state
 
     @torch.no_grad()
@@ -374,7 +374,7 @@ class SlidingWindowBackboneLayer(nn.Module):
     ) -> torch.Tensor:
         _ = doc_id
         h = self.attn.step_streaming_readonly(x_step, state)
-        y, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
+        y, _, _, _ = self.moe(h, surprise=patch_surp, churn=churn, allow_top0=allow_top0)
         return y
 
 

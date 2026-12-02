@@ -62,6 +62,7 @@ V6_PRESETS = {
     "v6_micro": DCPAV6Config.v6_micro,
     "v6_22m": DCPAV6Config.v6_22m,
     "v6_48m_flat": DCPAV6Config.v6_48m_flat,
+    "v6_48m_flat_ep": DCPAV6Config.v6_48m_flat_ep,
     "v6_48m_loop": DCPAV6Config.v6_48m_loop,
     "v6_48m": DCPAV6Config.v6_48m,
     "v6_200m": DCPAV6Config.v6_200m,
@@ -522,9 +523,9 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         accum_surp_std: Optional[torch.Tensor] = None
         accum_churn_mean: Optional[torch.Tensor] = None
         accum_churn_std: Optional[torch.Tensor] = None
+        accum_churn_count: Optional[torch.Tensor] = None
         last_deep_arousal: Optional[list[Optional[torch.Tensor]]] = None
         last_deep_mask: Optional[torch.Tensor] = None
-        churn_micros = 0
         last_out = None
 
         for micro in range(grad_accum):
@@ -564,15 +565,17 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 accum_surp_mean = sm_val.clone() if accum_surp_mean is None else (accum_surp_mean + sm_val)
                 accum_surp_std = ss_val.clone() if accum_surp_std is None else (accum_surp_std + ss_val)
             if out.has_churn_stats:
-                cm_val = out.churn_mean_batch.detach().float()
-                cs_val = out.churn_std_batch.detach().float()
+                cc_val = out.churn_count_batch.detach().float()
+                cm_val = out.churn_mean_batch.detach().float() * cc_val
+                cs_val = out.churn_std_batch.detach().float() * cc_val
                 accum_churn_mean = cm_val.clone() if accum_churn_mean is None else (accum_churn_mean + cm_val)
                 accum_churn_std = cs_val.clone() if accum_churn_std is None else (accum_churn_std + cs_val)
-                churn_micros += 1
+                accum_churn_count = cc_val.clone() if accum_churn_count is None else (accum_churn_count + cc_val)
 
-        if churn_micros > 0 and accum_churn_mean is not None and accum_churn_std is not None:
-            accum_churn_mean = accum_churn_mean / float(churn_micros)
-            accum_churn_std = accum_churn_std / float(churn_micros)
+        if accum_churn_count is not None and accum_churn_mean is not None and accum_churn_std is not None:
+            denom_cc = accum_churn_count.clamp_min(1.0)
+            accum_churn_mean = accum_churn_mean / denom_cc
+            accum_churn_std = accum_churn_std / denom_cc
 
         if dist_ctx.world_size > 1:
             all_reduce_gradients_coalesced(
@@ -622,6 +625,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 surp_std_override=accum_surp_std,
                 churn_mean_override=accum_churn_mean,
                 churn_std_override=accum_churn_std,
+                churn_count_override=accum_churn_count,
                 arousal_deep_override=last_deep_arousal,
                 arousal_deep_mask_override=last_deep_mask,
                 freeze_patcher_stats=freeze_patcher_stats,
@@ -660,8 +664,9 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 print(
                     f"step {step + 1:5d}/{total_steps} | loss={metrics['loss_total']:.4f} "
                     f"bpb={metrics['bpb']:.3f} fast={metrics['fast_bpb']:.2f}{r_log} "
-                    f"top2={metrics['high_surp_ratio']:.2f}{ep_log} rate={metrics['boundary_rate']:.3f} "
-                    f"ovf={metrics['overflow_byte_ratio']:.4f} gnorm={grad_norm:.2f} | {kb_s:.1f} KB/s",
+                    f"drop={metrics['moe_drop_rate']:.3f} top2={metrics['high_surp_ratio']:.2f}{ep_log} "
+                    f"rate={metrics['boundary_rate']:.3f} ovf={metrics['overflow_byte_ratio']:.4f} "
+                    f"gnorm={grad_norm:.2f} | {kb_s:.1f} KB/s",
                     flush=True,
                 )
                 tracker.log_train_step(

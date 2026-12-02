@@ -83,7 +83,7 @@ class DecoupledMoE(nn.Module):
         routed_hidden: int,
         num_experts: int,
         top_k: int = 1,
-        router_bias_lr: float = 1e-3,
+        router_bias_lr: float = 1e-2,
         router_logit_min: float = -4.0,
         plugin_top_k: int = 2,
         plugin_tau_min: float = 0.35,
@@ -125,14 +125,15 @@ class DecoupledMoE(nn.Module):
         self.shared_w_gu = nn.Linear(self.d_model, 2 * self.shared_hidden, bias=False)
         self.shared_w_d = nn.Linear(self.shared_hidden, self.d_model, bias=False)
 
-        # Contiguous 3D Routed SwiGLU Experts
-        self.router = nn.Linear(self.d_model, self.num_experts, bias=True)
+        # Contiguous 3D Routed SwiGLU Experts (bias=False so router never fights non-grad b_bal!)
+        self.router = nn.Linear(self.d_model, self.num_experts, bias=False)
         self.w_gu = nn.Parameter(torch.empty((self.num_experts, 2 * self.routed_hidden, self.d_model)))
         self.w_d = nn.Parameter(torch.empty((self.num_experts, self.d_model, self.routed_hidden)))
 
-        # Decoupled Dual-Source Arousal Gate (only D + 2 params!)
-        self.arousal_w_surp = nn.Parameter(torch.tensor(_inv_softplus(1.0), dtype=torch.float32))
-        self.arousal_w_churn = nn.Parameter(torch.tensor(_inv_softplus(1.0), dtype=torch.float32))
+        # Strictly Bounded Dual-Source Arousal Gate (only D + 2 params; impossible to drift unboundedly!)
+        # 2*sigmoid(0.0) == 1.0 in (0, 2); u_hat unit-normalized -> 2*cos(h_hat, u_hat) in [-2, +2]!
+        self.arousal_w_surp = nn.Parameter(torch.zeros((), dtype=torch.float32))
+        self.arousal_w_churn = nn.Parameter(torch.zeros((), dtype=torch.float32))
         self.arousal_u = nn.Parameter(torch.empty(self.d_model, dtype=torch.float32))
 
         # Loss-free quantile-anchored deadband threshold buffers (non-grad, 100% causal!)
@@ -154,14 +155,15 @@ class DecoupledMoE(nn.Module):
         nn.init.normal_(self.shared_w_d.weight, std=0.016)
 
         nn.init.normal_(self.router.weight, std=0.02)
-        nn.init.zeros_(self.router.bias)
+        if self.router.bias is not None:
+            nn.init.zeros_(self.router.bias)
         hr = self.routed_hidden
         for e in range(self.num_experts):
             nn.init.kaiming_uniform_(self.w_gu.data[e, :hr], a=math.sqrt(5))
             nn.init.kaiming_uniform_(self.w_gu.data[e, hr:], a=math.sqrt(5))
             nn.init.normal_(self.w_d.data[e], std=0.024)
 
-        nn.init.normal_(self.arousal_u, std=0.01)
+        nn.init.normal_(self.arousal_u, std=0.02)
 
     def mount_expert_pack(self, pack: PluginExpertPack, layer_idx: int) -> None:
         keys_unit = F.normalize(pack.proto_keys[layer_idx].float(), dim=-1, eps=self.eps)
@@ -182,8 +184,11 @@ class DecoupledMoE(nn.Module):
         c = counts.detach().to(device=self.b_bal.device, dtype=torch.float32)
         total = c.sum()
         target = total / float(self.num_experts)
-        cand = self.b_bal.float() + step_lr * torch.sign(target - c)
-        cand = (cand - cand.mean()).clamp(-2.0, 2.0)
+        # Adaptive proportional-sign step: faster recovery on severe imbalance (>1.5x or <0.5x target), gentle near balance
+        rel_err = ((target - c) / target.clamp_min(1.0)).clamp(-2.0, 2.0)
+        eff_step = step_lr * (torch.sign(target - c) + 1.5 * rel_err)
+        cand = self.b_bal.float() + eff_step
+        cand = (cand - cand.mean()).clamp(-4.0, 4.0)
         self.b_bal.copy_(torch.where(total > 0.0, cand, self.b_bal.float()).to(self.b_bal.dtype))
 
     @torch.no_grad()
@@ -193,9 +198,9 @@ class DecoupledMoE(nn.Module):
         deep_arousal: Optional[torch.Tensor] = None,
         base_mask: Optional[torch.Tensor] = None,
         deep_mask: Optional[torch.Tensor] = None,
-        ema: float = 0.95,
+        ema: float = 0.90,
     ) -> None:
-        """Loss-free quantile-anchored deadband hysteresis controller (strictly no_grad, 0 aux loss)."""
+        """Loss-free quantile-anchored deadband controller (strictly no_grad, 0 aux loss)."""
         if base_arousal is not None and base_arousal.numel() >= 4:
             a_b = base_arousal.detach().float()
             if base_mask is not None:
@@ -206,11 +211,12 @@ class DecoupledMoE(nn.Module):
                 a_b = a_b[:: (a_b.numel() // 65536) + 1]
             if a_b.numel() >= 4:
                 skip_r = (a_b <= self.tau_base_top2.float()).float().mean()
-                # Deadband hysteresis: [q - 0.05, q + 0.05]
-                if abs(float(skip_r.item()) - self.base_top2_q) > 0.05:
-                    q_val = torch.quantile(a_b, self.base_top2_q).clamp(-6.0, 12.0)
+                err_b = abs(float(skip_r.item()) - self.base_top2_q)
+                if err_b > 0.015:
+                    eff_ema = 0.75 if err_b > 0.08 else ema
+                    q_val = torch.quantile(a_b, self.base_top2_q).clamp(-4.0, 20.0)
                     if bool(torch.isfinite(q_val)):
-                        self.tau_base_top2.mul_(ema).add_(q_val * (1.0 - ema))
+                        self.tau_base_top2.mul_(eff_ema).add_(q_val * (1.0 - eff_ema))
 
         if deep_arousal is not None and deep_arousal.numel() >= 4:
             a_d = deep_arousal.detach().float()
@@ -222,17 +228,21 @@ class DecoupledMoE(nn.Module):
                 a_d = a_d[:: (a_d.numel() // 65536) + 1]
             if a_d.numel() >= 4:
                 top0_r = (a_d <= self.tau_deep_skip.float()).float().mean()
-                # Golden corridor deadband: [0.66, 0.78] centered at 0.72!
-                if abs(float(top0_r.item()) - self.deep_skip_q) > 0.06:
-                    q1 = torch.quantile(a_d, self.deep_skip_q).clamp(-6.0, 12.0)
+                err_d = abs(float(top0_r.item()) - self.deep_skip_q)
+                # Center-seeking tracker (0.01 deadband) locks steady-state top0 cleanly near 0.72 inside [0.66, 0.78]!
+                if err_d > 0.01:
+                    eff_ema = 0.75 if err_d > 0.08 else ema
+                    q1 = torch.quantile(a_d, self.deep_skip_q).clamp(-4.0, 20.0)
                     if bool(torch.isfinite(q1)):
-                        self.tau_deep_skip.mul_(ema).add_(q1 * (1.0 - ema))
+                        self.tau_deep_skip.mul_(eff_ema).add_(q1 * (1.0 - eff_ema))
 
                 top2_skip_r = (a_d <= self.tau_deep_top2.float()).float().mean()
-                if abs(float(top2_skip_r.item()) - self.deep_top2_q) > 0.04:
-                    q2 = torch.quantile(a_d, self.deep_top2_q).clamp(-6.0, 12.0)
+                err_d2 = abs(float(top2_skip_r.item()) - self.deep_top2_q)
+                if err_d2 > 0.015:
+                    eff_ema2 = 0.75 if err_d2 > 0.08 else ema
+                    q2 = torch.quantile(a_d, self.deep_top2_q).clamp(-4.0, 20.0)
                     if bool(torch.isfinite(q2)):
-                        self.tau_deep_top2.mul_(ema).add_(q2 * (1.0 - ema))
+                        self.tau_deep_top2.mul_(eff_ema2).add_(q2 * (1.0 - eff_ema2))
 
                 # Enforce strict ordering tau_deep_top2 >= tau_deep_skip + 0.25
                 min_t2 = self.tau_deep_skip.float() + 0.25
@@ -278,7 +288,7 @@ class DecoupledMoE(nn.Module):
         p_weights: torch.Tensor,   # [N, k_max] fp32
         slot_active: torch.Tensor, # [N, k_max] bool
         allow_top0: bool,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Zero-Sync Time-Major Causal `cumsum` -> Static Capacity Bucket `[E, C_cap, D]` -> 2x `torch.bmm`.
 
         100% static shapes, ZERO `.tolist()`, ZERO `nonzero()`, ZERO Python expert loop,
@@ -307,6 +317,9 @@ class DecoupledMoE(nn.Module):
 
         # 4. Branchless trash-slot scatter into [E * c_cap + 1, D] (rare overflow -> smooth Shared fallback!)
         keep = slot_active & (slot_pos < c_cap)
+        drop_rate = (
+            (slot_active & (slot_pos >= c_cap)).float().sum() / slot_active.float().sum().clamp_min(1.0)
+        ).detach()
         trash_idx = E * c_cap
         flat_dst = torch.where(keep, top_idx * c_cap + slot_pos.clamp(0, c_cap - 1), trash_idx).reshape(-1)
         flat_tok = torch.arange(N, device=dev, dtype=torch.long).unsqueeze(1).expand(N, k_max).reshape(-1)
@@ -326,7 +339,7 @@ class DecoupledMoE(nn.Module):
         y_pad = torch.cat([y_bmm.reshape(trash_idx, D), torch.zeros((1, D), device=dev, dtype=y_bmm.dtype)], dim=0)
         y_gathered = y_pad.index_select(0, flat_dst).view(N, k_max, D)
         eff_p = torch.where(keep, p_weights, torch.zeros_like(p_weights))
-        return (y_gathered.float() * eff_p.unsqueeze(-1)).sum(dim=1).to(x_n.dtype)
+        return (y_gathered.float() * eff_p.unsqueeze(-1)).sum(dim=1).to(x_n.dtype), drop_rate
 
     def _routed_exact_eval_bucketed(
         self,
@@ -373,8 +386,8 @@ class DecoupledMoE(nn.Module):
         surprise: Optional[torch.Tensor] = None,
         churn: Optional[torch.Tensor] = None,
         allow_top0: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`x [P, S, D]` (or `[B, D]`) -> `(y, expert_counts [E], arousal_scores [P, S] or [B])`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`x [P, S, D]` (or `[B, D]`) -> `(y, expert_counts [E], arousal_scores, drop_rate)`."""
         is_3d = x.ndim == 3
         orig_shape = x.shape
         D = orig_shape[-1]
@@ -405,15 +418,18 @@ class DecoupledMoE(nn.Module):
         gs, us = self.shared_w_gu(x_n).chunk(2, dim=-1)
         y_shared = self.shared_w_d(F.silu(gs) * us)
 
-        # 2. Decoupled Dual-Source Soft-Ramp Arousal Gate + Aux-Loss-Free Router (FP32)
+        # 2. Strictly Bounded Dual-Source Soft-Ramp Arousal Gate + Aux-Loss-Free Router (FP32)
         with fp32_island(dev):
-            # Non-negative neuromodulator excitation (zero mutual cancellation between lexical surprise & churn!):
-            #   a_i = softplus(w_s)*softplus(S_p) + softplus(w_d)*softplus(z_churn) + u^T RMSNorm(h_i)
-            a_score = F.linear(x_n.float(), self.arousal_u.float().unsqueeze(0)).squeeze(-1)
+            # Bounded cosine semantic probe in [-2, +2] + bounded non-negative neuromodulators in (0, 2):
+            #   a_i = 2*cos(h_hat, u_hat) + 2*sig(w_s)*sp(S_p) + 2*sig(w_d)*sp(z_churn)
+            # Physically immune to norm runaway -> quantile deadband holds [0.66, 0.78] forever!
+            u_hat = F.normalize(self.arousal_u.float(), dim=-1, eps=1e-6)
+            h_hat = F.normalize(x_n.float(), dim=-1, eps=1e-6)
+            a_score = F.linear(h_hat, u_hat.unsqueeze(0)).squeeze(-1) * 2.0
             if s_tm is not None:
-                a_score = a_score + F.softplus(self.arousal_w_surp.float()) * F.softplus(s_tm.float())
+                a_score = a_score + (2.0 * torch.sigmoid(self.arousal_w_surp.float())) * F.softplus(s_tm.float())
             if c_tm is not None:
-                a_score = a_score + F.softplus(self.arousal_w_churn.float()) * F.softplus(c_tm.float())
+                a_score = a_score + (2.0 * torch.sigmoid(self.arousal_w_churn.float())) * F.softplus(c_tm.float())
 
             inv_gamma = 1.0 / max(self.arousal_ramp_width, 1e-3)
             if allow_top0:
@@ -442,7 +458,10 @@ class DecoupledMoE(nn.Module):
                 self.router.weight.float(),
                 self.router.bias.float() if self.router.bias is not None else None,
             )
-            logits = raw_logits.clamp_min(self.router_logit_min)
+            # Smooth Gemma-2 logit soft-cap in (-4, +4): preserves exact linearity near 0 while ensuring
+            # runaway logits can NEVER overpower non-grad b_bal load balancing!
+            cap = max(abs(self.router_logit_min), 1.0)
+            logits = cap * torch.tanh(raw_logits / cap)
             sel_scores = logits + self.b_bal.float().unsqueeze(0)
             top_idx = torch.topk(sel_scores, k=k_max, dim=-1).indices  # [N, k_max]
             sel_logits = logits.gather(1, top_idx)
@@ -459,6 +478,7 @@ class DecoupledMoE(nn.Module):
                 counts = oh.sum(dim=0)
 
         # 3. Dual Zero-Sync Hardware Backends
+        drop_rate = torch.zeros((), device=dev, dtype=torch.float32)
         if x_n.dtype == torch.bfloat16 and E >= 4 and _supports_grouped_mm(dev):
             # SM80+ BF16: Zero-Sync Sentinel-Tail F.grouped_mm + tail-NaN guard!
             w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)
@@ -503,7 +523,9 @@ class DecoupledMoE(nn.Module):
                 y_routed = y_routed_f.to(x_tm.dtype)
         elif self.training:
             # Non-SM80 CUDA (T4 SM75), MPS, CPU Training: ZERO-SYNC Time-Major Static Bucket BMM!
-            y_routed = self._routed_static_bucket_bmm(x_n, top_idx, p_weights, slot_active, allow_top0=allow_top0)
+            y_routed, drop_rate = self._routed_static_bucket_bmm(
+                x_n, top_idx, p_weights, slot_active, allow_top0=allow_top0
+            )
         else:
             # Non-SM80 Batched Eval: exact zero-drop sentinel-bucket path (preserves <1e-5 streaming parity!)
             y_routed = self._routed_exact_eval_bucketed(x_n, top_idx, p_weights, slot_active)
@@ -519,7 +541,7 @@ class DecoupledMoE(nn.Module):
         else:
             y_out = y.view(orig_shape)
             a_out = a_score.detach().view(orig_shape[:-1])
-        return y_out, counts, a_out
+        return y_out, counts, a_out, drop_rate
 
 
 __all__ = ["SwiGLUFFN", "DecoupledMoE"]

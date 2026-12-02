@@ -42,28 +42,30 @@ Coda (2L: DeltaNet, SWA W=64)  [1x pass]
 LocalByteDecoder (W_byte=32 SDPA, weight-tied) ──► Next-byte logits
 ```
 
-### Key Alignment Invariant (`64 == 64 == 64`)
-- `delta_chunk_size = 64`, `swa_window = 64`, `ep_chunk_size = 64`:
-  - Within 64 patches (~384–450 bytes), `SWA (W=64)` provides crisp local attention.
-  - Beyond 64 patches, `EpisodicSlotBank` flushes chunk-boundary Top-`m` (`m=2`) entries with cosine conflict overwrite (`sim >= 0.82`) and zero-sandwich `q_pre` access-based LRU hit refresh (`hit_sim >= 0.65`), creating zero blind spot and zero wasted overlap while guaranteeing `< 1e-5` batch-vs-streaming parity.
+### Key Alignment Invariant (`W_swa = 128`, `delta_chunk = ep_chunk = 64`)
+- `delta_chunk_size = 64`, `ep_chunk_size = 64`, `swa_window = 128` (`grid_segs = 384` is cleanly divisible by both `64` and `128`):
+  - Within 128 patches (~768 bytes), `SWA (W=128)` provides crisp exact local attention (matching Row A flat fairly).
+  - Beyond 64–128 patches, `EpisodicSlotBank` flushes chunk-boundary Top-`m` (`m=2`) entries with cosine conflict overwrite (`sim >= 0.82`) and zero-sandwich `q_pre` access-based LRU hit refresh (`hit_sim >= 0.65`), creating zero blind spot while guaranteeing `< 1e-5` batch-vs-streaming parity.
 
-### Zero-Sync MoE & Decoupled Soft-Ramp Arousal Gate
-- **Zero-Sync Hardware Backends**: Eliminates all `.tolist()` / `nonzero()` host-sync bubbles during training (`100% torch.compile(fullgraph=True)` & DDP straggler-free):
-  - **Non-SM80 CUDA (T4 SM75) / MPS / CPU training**: Time-Major `[S, P]` strictly-causal `cumsum` → 16-aligned static capacity buckets `[E, C_cap, D]` (`C_deep ≈ 0.32 · C_1`) → 2× `torch.bmm` (rare overflow smoothly degrades to always-on `Shared Expert`).
+### Zero-Sync MoE, Bounded Cosine Arousal Gate & Ouro Deep Supervision
+- **Zero-Sync Hardware Backends**: Eliminates all `.tolist()` / `nonzero()` host-sync bubbles during training (`100% torch.compile(fullgraph=True)` & DDP straggler-free, real-time `drop` rate telemetry):
+  - **Non-SM80 CUDA (T4 SM75) / MPS / CPU training**: Time-Major `[S, P]` strictly-causal `cumsum` → 16-aligned static capacity buckets `[E, C_cap, D]` (`C_base = 1.68·N/E`, `C_deep = 0.62·N/E`) → 2× `torch.bmm` (rare overflow smoothly degrades to always-on `Shared Expert`).
   - **SM80+ CUDA BF16**: Zero-sync sentinel-tail `argsort` → GPU `offs` → `F.grouped_mm` with tail-NaN mask.
   - **Eval & O(1) Streaming**: Exact zero-drop path preserving `< 1e-4` batch↔stream parity.
-- **Decoupled Soft-Ramp Arousal Gate (`D + 2` params/layer)**: Smooth ramp $\phi_\gamma(z) = \text{clamp}(z/\gamma, 0, 1)$ + $C^0$-continuous router synthesis `p_k = g_k·sigmoid(z_k) / max(1, g_1+g_2)` gives unbiased router & arousal gradients without auxiliary losses, while a non-grad quantile deadband controller locks `deep_top0_ratio` inside `[66%, 78%]` (target `72%`).
+- **Strictly Bounded Soft-Ramp Arousal Gate (`D + 2` params/layer)**: Unit-normalized cosine semantic probe `2·cos(h_hat, u_hat) ∈ [-2, +2]` + bounded non-negative neuromodulators `2·sig(w_s)·sp(S_p) + 2·sig(w_d)·sp(z_churn)` + bias-free DeepSeek-V3 router (`b_bal lr = 1e-2`). Physically immune to norm runaway and expert collapse, locking `deep_top0_ratio ∈ [66%, 78%]` and `moe_drop_rate < 2%` across long runs.
+- **Ouro Damped Residual Refinement + Multi-Depth Supervision**: `h_{r} = h_{r-1} + tanh(core_out_scale)·(Core(h_in) - h_in)` starting from `x_pre`, with `R ∈ {2, 3, 4, 6, 8}` and auxiliary early-exit CE at depth `R-1` (`lambda_deep_sup = 0.25`) for monotonic test-time depth scaling.
 
 ## Verified Presets & Footprints
 
 | Preset | Config | Backbone (`Pre + Core×R + Coda`) | Total Params | Active / Patch | Episodic Bank | O(1) State (FP32) |
 |---|---|---|---:|---:|---:|---:|
-| `v6_22m` | [dcpa_v6_22m.yaml](../configs/v6/dcpa_v6_22m.yaml) | `2L + 2L×R + 2L`, `D=384, E=4` | `21.30M` | `11.49M` | `149K` (`128×128`) | `1.63 MB` |
-| `v6_48m_flat` *(Row A)* | [dcpa_v6_48m_flat.yaml](../configs/v6/dcpa_v6_48m_flat.yaml) | `8L Flat` (`W=128`), `D=512, E=8` | `53.12M` | `21.17M` | OFF | `1.98 MB` |
-| `v6_48m_loop` *(Row B)* | [dcpa_v6_48m_loop.yaml](../configs/v6/dcpa_v6_48m_loop.yaml) | `2L + 2L×R + 2L` (`W=64`), `D=512, E=8` | `50.86M` | `18.92M` | OFF | `1.98 MB` |
-| **`v6_48m`** *(Row C)* | [dcpa_v6_48m.yaml](../configs/v6/dcpa_v6_48m.yaml) | `2L + 2L×R + 2L` (`W=64`), `D=512, E=8` | **`51.12M`** | **`19.18M`** | `264K` (`256×192`) | **`2.31 MB`** |
-| `v6_200m` | [dcpa_v6_200m.yaml](../configs/v6/dcpa_v6_200m.yaml) | `3L + 3L×R + 3L`, `D=768, E=16` | `210.15M` | `53.34M` (`25.4%`) | `494K` (`512×256`) | `4.82 MB` |
-| `v6_500m` | [dcpa_v6_500m.yaml](../configs/v6/dcpa_v6_500m.yaml) | `4L + 3L×R + 4L`, `D=1024, E=16` | `505.40M` | `122.08M` (`24.2%`) | `659K` (`512×256`) | `6.75 MB` |
+| `v6_22m` | [dcpa_v6_22m.yaml](../configs/v6/dcpa_v6_22m.yaml) | `2L + 2L×R + 2L`, `D=384, E=4` | `21.30M` | `11.53M` | `149K` (`128×128`) | `1.63 MB` |
+| `v6_48m_flat` *(Row A)* | [dcpa_v6_48m_flat.yaml](../configs/v6/dcpa_v6_48m_flat.yaml) | `8L Flat` (`W=128`), `D=512, E=8` | `53.12M` | `21.27M` | OFF | `1.98 MB` |
+| `v6_48m_flat_ep` *(Row A+Ep)* | [dcpa_v6_48m_flat_ep.yaml](../configs/v6/dcpa_v6_48m_flat_ep.yaml) | `4L + Ep + 4L` (`W=128`), `D=512, E=8` | `53.39M` | `21.54M` | `264K` (`256×192`) | `2.31 MB` |
+| `v6_48m_loop` *(Row B)* | [dcpa_v6_48m_loop.yaml](../configs/v6/dcpa_v6_48m_loop.yaml) | `2L + 2L×R + 2L` (`W=128`), `D=512, E=8` | `53.22M` | `19.47M` | OFF | `2.98 MB` |
+| **`v6_48m`** *(Row C)* | [dcpa_v6_48m.yaml](../configs/v6/dcpa_v6_48m.yaml) | `2L + 2L×R + 2L` (`W=128`), `D=512, E=8` | **`53.49M`** | **`19.73M`** | `264K` (`256×192`) | **`3.31 MB`** |
+| `v6_200m` | [dcpa_v6_200m.yaml](../configs/v6/dcpa_v6_200m.yaml) | `3L + 3L×R + 3L`, `D=768, E=16` | `210.16M` | `53.56M` (`25.5%`) | `494K` (`512×256`) | `6.70 MB` |
+| `v6_500m` | [dcpa_v6_500m.yaml](../configs/v6/dcpa_v6_500m.yaml) | `4L + 3L×R + 4L`, `D=1024, E=16` | `505.41M` | `122.62M` (`24.3%`) | `659K` (`512×256`) | `9.25 MB` |
 
 ### Milestone 2 Design Invariant (Long-Term Sleep Plugin Compaction)
 - Personal sleep memories are periodically compacted via mixed replay (new awake fragments + historical replay) into a single atomically-swapped `personal_sleep.dcpa_expert.safetensors` rather than accumulating unbounded fragmented plugin files, preventing dead-zone overlap and routing drift over months of continual learning.

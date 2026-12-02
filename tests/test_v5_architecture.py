@@ -656,3 +656,118 @@ def test_v5_sft_init_from_replay_o1_chat_and_kaggle_nb(tmp_path):
     assert all(m in code_cells[0] for m in (
         "sft_48m", "ablation_r1_fixed", "ablation_r3_pure_surprise", "scale_22m_20k", "scale_200m_20k"
     ))
+
+
+def test_route2_grafting_dense_and_moe_scopes_freeze_and_mohawk():
+    """Verify Route-2 HF weight grafting (MHA & GQA, Dense & MoE Upcycling), train scopes, freeze_patcher_stats & MOHAWK MSE."""
+    import importlib.util
+
+    from dcpa.graft import graft_hf_llama_state_dict, infer_dcpa_config_from_hf
+    from train.train_v5 import load_v5_config_from_yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. Verify both 1.7B grafting YAMLs load cleanly & match exact expected param footprints (meta device)
+    for yf_name, exp_dense, lo_p, hi_p in (
+        ("dcpa_v5_smollm2_1p7b_dense.yaml", True, 1_680_000_000, 1_730_000_000),
+        ("dcpa_v5_smollm2_1p7b_moe.yaml", False, 2_550_000_000, 2_680_000_000),
+    ):
+        cfg_y, _ = load_v5_config_from_yaml(repo_root / "configs" / "v5" / yf_name)
+        assert cfg_y.is_dense_backbone is exp_dense
+        assert cfg_y.use_qk_norm is False and cfg_y.rope_theta == 130000.0
+        with torch.device("meta"):
+            p_y = DCPAModelV5(cfg_y).count_parameters()
+        assert lo_p <= p_y["trainable_total"] <= hi_p
+
+    # 2. Build a synthetic GQA Llama/SmolLM2 HF state dict (D=128, 4L, 4Q / 2KV, H_ffn=256)
+    torch.manual_seed(77)
+    hf_cfg = {
+        "hidden_size": 128,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "intermediate_size": 256,
+        "rope_theta": 130000.0,
+        "rms_norm_eps": 1e-5,
+    }
+    hf_sd: dict[str, torch.Tensor] = {"model.norm.weight": torch.randn(128)}
+    for i in range(4):
+        p = f"model.layers.{i}"
+        hf_sd[f"{p}.input_layernorm.weight"] = torch.randn(128)
+        hf_sd[f"{p}.post_attention_layernorm.weight"] = torch.randn(128)
+        hf_sd[f"{p}.self_attn.q_proj.weight"] = torch.randn(128, 128) * 0.05
+        hf_sd[f"{p}.self_attn.k_proj.weight"] = torch.randn(64, 128) * 0.05  # GQA: 2 KV heads
+        hf_sd[f"{p}.self_attn.v_proj.weight"] = torch.randn(64, 128) * 0.05
+        hf_sd[f"{p}.self_attn.o_proj.weight"] = torch.randn(128, 128) * 0.05
+        hf_sd[f"{p}.mlp.gate_proj.weight"] = torch.randn(256, 128) * 0.05
+        hf_sd[f"{p}.mlp.up_proj.weight"] = torch.randn(256, 128) * 0.05
+        hf_sd[f"{p}.mlp.down_proj.weight"] = torch.randn(128, 256) * 0.05
+
+    # 3. Test Dense 1:1 exact transplant + O(1) streaming parity + train scopes + freeze_patcher_stats
+    cfg_dense = infer_dcpa_config_from_hf(
+        hf_cfg, mode="dense", swa_stride=4, d_byte=64, n_byte_heads=4, byte_ffn_hidden=128,
+        swa_window=32, grid_lanes=2, grid_bytes=128, grid_segs=64,
+    )
+    m_dense = DCPAModelV5(cfg_dense)
+    rep_d = graft_hf_llama_state_dict(hf_sd, m_dense)
+    assert rep_d["mode"] == "dense" and rep_d["gqa_expanded_layers"] == 4
+    assert rep_d["backbone_coverage_pct"] > 75.0
+    assert torch.equal(m_dense.norm_out.weight, hf_sd["model.norm.weight"])
+    assert torch.equal(m_dense.layers[3].ffn.w_d.weight, hf_sd["model.layers.3.mlp.down_proj.weight"])  # type: ignore[union-attr]
+
+    # Verify Dense train scopes & freeze_patcher_stats
+    tr_codec, tot = m_dense.apply_train_scope("codec_only")
+    assert 0 < tr_codec < tot and not any(p.requires_grad for p in m_dense.layers.parameters())
+    tr_delta, _ = m_dense.apply_train_scope("deltanet_only")
+    assert 0 < tr_delta < tot and not any(p.requires_grad for p in m_dense.layers[3].parameters())
+    m_dense.apply_train_scope("all")
+
+    batch = _make_batch(torch.randint(32, 122, (2, 128), dtype=torch.uint8))
+    out_d = m_dense(batch)
+    out_d.loss_total.backward()
+    b_before = m_dense.patcher.b_rate.clone()
+    s_before = m_dense.patcher.s_ema.clone()
+    m_dense.post_optimizer_step(out_d, freeze_patcher_stats=True)
+    assert torch.equal(m_dense.patcher.b_rate, b_before)
+    assert torch.equal(m_dense.patcher.s_ema, s_before)
+
+    # Verify Dense O(1) streaming parity
+    m_dense.eval()
+    st_bytes = m_dense.init_stream_state(1).state_bytes()
+    assert st_bytes > 0
+    gen = m_dense.generate(b"Hello", max_new_bytes=8, temperature=0.0)
+    assert isinstance(gen, bytes)
+
+    # 4. Test Sparse Adaptive MoE Upcycling transplant + forward/backward + MOHAWK MSE step
+    cfg_moe = infer_dcpa_config_from_hf(
+        hf_cfg, mode="moe", swa_stride=4, d_byte=64, n_byte_heads=4, byte_ffn_hidden=128,
+        num_experts=4, shared_hidden=64, routed_hidden=64,
+        swa_window=32, grid_lanes=2, grid_bytes=128, grid_segs=64,
+    )
+    m_moe = DCPAModelV5(cfg_moe)
+    rep_m = graft_hf_llama_state_dict(hf_sd, m_moe, mlp_upcycle_noise_std=0.005)
+    assert rep_m["mode"] == "moe_upcycle" and rep_m["gqa_expanded_layers"] == 4
+    out_m = m_moe(batch)
+    out_m.loss_total.backward()
+    assert torch.isfinite(out_m.loss_total)
+
+    # Verify MOHAWK distill_deltanet_step reduces MSE loss on DeltaNet layers
+    spec = importlib.util.spec_from_file_location("distill_deltanet_v5", repo_root / "scripts" / "distill_deltanet_v5.py")
+    assert spec is not None and spec.loader is not None
+    distill_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(distill_mod)
+
+    m_dense.train()
+    m_dense.apply_train_scope("deltanet_only")
+    x_synth = torch.randn(2, 32, 128)
+    t_deltas = [torch.randn(2, 32, 128) * 0.2 for _ in range(3)]
+    pairs = [(i, x_synth, t_deltas[i]) for i in range(3)]
+    opt = torch.optim.AdamW([p for p in m_dense.parameters() if p.requires_grad], lr=1e-2)
+    l0, _ = distill_mod.distill_deltanet_step(m_dense, pairs, amp_dtype=None, device=torch.device("cpu"))
+    for _ in range(6):
+        opt.zero_grad(set_to_none=True)
+        loss_step, _ = distill_mod.distill_deltanet_step(m_dense, pairs, amp_dtype=None, device=torch.device("cpu"))
+        loss_step.backward()
+        opt.step()
+    l1, _ = distill_mod.distill_deltanet_step(m_dense, pairs, amp_dtype=None, device=torch.device("cpu"))
+    assert float(l1.item()) < float(l0.item()), f"MOHAWK MSE did not decrease: {l0.item()} -> {l1.item()}"

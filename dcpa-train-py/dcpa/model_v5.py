@@ -108,10 +108,15 @@ class DCPAModelV5(nn.Module):
         boundary_rate_override: Optional[torch.Tensor] = None,
         surp_mean_override: Optional[torch.Tensor] = None,
         surp_std_override: Optional[torch.Tensor] = None,
+        freeze_patcher_stats: bool = False,
     ) -> None:
         counts = out.expert_counts if expert_counts_override is None else expert_counts_override
         for layer, c in zip(self.layers, counts):
-            layer.moe.update_balance_bias(c)  # type: ignore[union-attr]
+            moe = getattr(layer, "moe", None)
+            if moe is not None and c.numel() > 0:
+                moe.update_balance_bias(c)
+        if freeze_patcher_stats:
+            return
         b_rate = (
             out.metrics_tensors.get("boundary_rate")
             if boundary_rate_override is None
@@ -123,6 +128,33 @@ class DCPAModelV5(nn.Module):
             sm = out.surp_mean_batch if surp_mean_override is None else surp_mean_override
             ss = out.surp_std_batch if surp_std_override is None else surp_std_override
             self.patcher.update_surprise_stats(sm, ss)
+
+    def apply_train_scope(self, scope: str = "all") -> tuple[int, int]:
+        """Freeze/unfreeze parameter subsets for 3-stage Route-2 grafting (`all | codec_only | deltanet_only`)."""
+        if scope not in ("all", "codec_only", "deltanet_only"):
+            raise ValueError(f"Unknown train_scope={scope!r}; expected 'all' | 'codec_only' | 'deltanet_only'")
+        if scope == "all":
+            for p in self.parameters():
+                p.requires_grad_(True)
+        elif scope == "codec_only":
+            for p in self.parameters():
+                p.requires_grad_(False)
+            for mod in (self.embed, self.byte_encoder, self.patcher, self.byte_decoder):
+                for p in mod.parameters():
+                    p.requires_grad_(True)
+            self.bos_patch.requires_grad_(True)
+        elif scope == "deltanet_only":
+            for p in self.parameters():
+                p.requires_grad_(False)
+            for layer in self.layers:
+                if getattr(layer, "is_swa", False):
+                    continue
+                for name, p in layer.named_parameters():
+                    if not (name.startswith("moe.") or name.startswith("ffn.")):
+                        p.requires_grad_(True)
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in self.parameters())
+        return trainable, total
 
     # ------------------------------------------------------------------
     # Parameter Accounting & Optimizer Groups
@@ -144,13 +176,14 @@ class DCPAModelV5(nn.Module):
                 swa_n += ln
             else:
                 delta_n += ln
-            moe = layer.moe  # type: ignore[union-attr]
-            routed_n = moe.w_gu.numel() + moe.w_d.numel()
-            eff_k = float(moe.top_k)
-            if moe.use_surprise_adaptive and moe.top_k_surprise > moe.top_k:
-                # Expected ~23% high-surprise patches upgrade to top_k_surprise
-                eff_k = eff_k + 0.23 * float(moe.top_k_surprise - moe.top_k)
-            inactive_routed += routed_n * max(0.0, 1.0 - eff_k / max(moe.num_experts, 1))
+            moe = getattr(layer, "moe", None)
+            if moe is not None:
+                routed_n = moe.w_gu.numel() + moe.w_d.numel()
+                eff_k = float(moe.top_k)
+                if moe.use_surprise_adaptive and moe.top_k_surprise > moe.top_k:
+                    # Expected ~23% high-surprise patches upgrade to top_k_surprise
+                    eff_k = eff_k + 0.23 * float(moe.top_k_surprise - moe.top_k)
+                inactive_routed += routed_n * max(0.0, 1.0 - eff_k / max(moe.num_experts, 1))
 
         total = sum(p.numel() for p in self.parameters())
         active_avg = int(round(total - inactive_routed))

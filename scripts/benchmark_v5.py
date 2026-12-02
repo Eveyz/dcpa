@@ -51,6 +51,9 @@ def main() -> None:
             "v5_200m_surprise",
             "v5_500m",
             "v5_500m_surprise",
+            "v5_smollm2_1p7b_dense",
+            "v5_smollm2_1p7b_moe",
+            "v5_llama32_1b_dense",
         ),
         default="v5_48m_surprise",
     )
@@ -74,6 +77,9 @@ def main() -> None:
         "v5_200m_surprise": DCPAV5Config.v5_200m_surprise,
         "v5_500m": DCPAV5Config.v5_500m,
         "v5_500m_surprise": DCPAV5Config.v5_500m_surprise,
+        "v5_smollm2_1p7b_dense": DCPAV5Config.v5_smollm2_1p7b_dense,
+        "v5_smollm2_1p7b_moe": DCPAV5Config.v5_smollm2_1p7b_moe,
+        "v5_llama32_1b_dense": DCPAV5Config.v5_llama32_1b_dense,
     }
     cfg = presets[args.preset]()
     overrides = {}

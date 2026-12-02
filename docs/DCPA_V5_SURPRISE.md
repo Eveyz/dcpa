@@ -20,12 +20,17 @@ A single strictly causal, weight-tied **Shannon Reflex Surprise** signal $s_t = 
 
 ## Verified 4-Row Paper Ablation Matrix (53.1M, 5,000 steps / 320 MB on 2×T4)
 
-| Row | Variant | CLI Flags | 2×T4 `val_bpb` (5k steps) | Notes |
-|---|---|---|---|---|
-| 1 | Fixed-6 Patch | `--patcher-mode fixed --no-surprise-memory --no-surprise-adaptive-moe` | TBD | Fixed-stride control |
-| 2 | H-Net Cosine (v5 baseline) | `--patcher-mode cosine --no-surprise-memory --no-surprise-adaptive-moe` | **`1.6104`** (57 min) | `rate=0.1624`, `ovf=0.0130`, `96.7 KB/s` |
-| 3 | Pure Surprise Patching | `--patcher-mode surprise --no-surprise-memory --no-surprise-adaptive-moe` | TBD | Isolate chunking gain |
-| 4 | **Full Unified Surprise** | `--patcher-mode surprise --surprise-memory --surprise-adaptive-moe` | **`1.5546`** (58 min) | **`-0.0558 bpb` vs H-Net**; 40k steps (2.56 GB) -> **`1.2533 bpb`** (`ovf=0.58%`, `gnorm=0.20`) |
+All 4 runs share identical architecture (`53.1M` params, `T=2048`, `64 KB/step`), identical data seed, and tightly matched compression rate (`0.1624–0.1665`):
+
+| Row | Variant | CLI Flags | `val_rate` | `val_ovf` | **5k `val_bpb`** | Δ vs Fixed-6 | Δ vs H-Net |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | Fixed-6 Control | `--patcher-mode fixed --no-surprise-memory --no-surprise-adaptive-moe` | `0.1665` | `0.0000` | **`1.6015`** | `0.0000` | `-0.0089` |
+| 2 | H-Net Cosine (v5 baseline) | `--patcher-mode cosine --no-surprise-memory --no-surprise-adaptive-moe` | `0.1624` | `0.0130` | **`1.6104`** | `+0.0089` | `0.0000` |
+| 3 | **Pure Surprise Patching** | `--patcher-mode surprise --no-surprise-memory --no-surprise-adaptive-moe` | `0.1638` | `0.0091` | **`1.5614`** | **`-0.0401`** | **`-0.0490`** |
+| 4 | **Full Unified Surprise** | `--patcher-mode surprise --surprise-memory --surprise-adaptive-moe` | `0.1637` | `0.0089` | **`1.5546`** | **`-0.0469`** | **`-0.0558`** |
+
+- **Pareto Dominance**: Rows 3 & 4 achieve **higher compression** (`rate=0.1637–0.1638 < 0.1665`) AND **`-0.0401` to `-0.0469 bpb` lower loss** than Fixed-6, while H-Net Cosine (`1.6104`) slightly underperforms Fixed-6 (`1.6015`) at 5k steps.
+- **Long-horizon check (Row 4 @ 40k steps / 2.56 GB)**: `val_bpb = 1.2533`, `val_rate = 0.1636`, `val_ovf = 0.0058`, `gnorm = 0.20` (`94.1 KB/s` on 2×T4).
 
 ## Scaling Presets (Exact Measured Footprints)
 

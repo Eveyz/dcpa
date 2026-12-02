@@ -1,0 +1,139 @@
+# DCPA v5 Route-2 Grafted SmolLM2-1.7B -> Sparse-Upcycled Adaptive MoE (~2.61B Total / ~1.08B Active)
+# Exact footprint: 2,612.3M total params | 1,079.0M active/patch | Byte Codec 17.1M | O(1) 15.69 MB BF16 state
+# Source backbone: HuggingFaceTB/SmolLM2-1.7B (SwiGLU H=8192 energy-ranked into Shared 2048 + 8x Routed 1536)
+#
+# Edge speed bonus: ~37% fewer active parameters than 1.7B Dense (runs faster on MacBook/CPU!) while keeping
+# full Surprise-Routed Adaptive MoE (`Top-1 -> Top-2`) + O(1) 15.69 MB infinite context!
+schema_version: 5
+architecture: dcpa_v5_surprise_graft_moe
+experiment_name: dcpa_v5_smollm2_1p7b_moe
+preset: v5_smollm2_1p7b_moe
+hf_source_backbone: HuggingFaceTB/SmolLM2-1.7B
+
+model:
+  vocab_size: 256
+  grid_lanes: 16
+  grid_bytes: 4096               # 16 * 4096 = 64 KB micro-step; x grad_accum 8 = 512 KB/step
+  grid_segs: 768
+  max_patch_len: 16
+  target_patch_rate: 0.1666667
+  d_byte: 512
+  n_byte_heads: 8
+  byte_window: 32
+  n_enc_layers: 2
+  n_dec_layers: 2
+  byte_ffn_hidden: 1536
+  d_model: 2048
+  n_layers: 24
+  n_heads: 32
+  swa_layer_indices: [3, 7, 11, 15, 19, 23]  # 18 Gated DeltaNet + 6 Causal SWA
+  swa_window: 128
+  delta_heads: 32
+  delta_dk: 64
+  delta_dv: 64
+  delta_chunk_size: 64
+  delta_conv_kernel: 4
+  num_experts: 8                 # Sparse-Upcycled from SmolLM2 SwiGLU H=8192
+  top_k_experts: 1
+  shared_hidden: 2048
+  routed_hidden: 1536
+  dense_ffn_hidden: 0
+  patcher_mode: surprise
+  lambda_fast_ce: 0.10
+  use_surprise_memory: true
+  use_surprise_adaptive_moe: true
+  top_k_surprise: 2
+  surprise_moe_threshold: 1.25   # ~22-28% hardest patches upgrade Top-1 -> Top-2
+  rope_theta: 130000.0
+  eps: 1.0e-5
+  use_qk_norm: false
+  lambda_ratio: 0.05
+  lr: 1.5e-4
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+
+data:
+  idx_format: "<QIBBBB"
+  corpus_profile: v5_500m_50g    # 50.5 GB recommended for MoE specialization (20.1 GB minimum)
+  target_total_gb: 50.5
+  domain_weights:
+    0: 0.55  # en (FineWeb-Edu + SmolLM-Corpus Cosmopedia-v2 + FinePhrase)
+    1: 0.10  # zh (optional bilingual expansion)
+    2: 0.12  # formal (FineMath-4plus + OpenWebMath + FOLIO)
+    3: 0.18  # python (Swallow-Code-v2 + OpenCodeReasoning 1&2 + SmolLM Python-Edu)
+    4: 0.02  # sql_struct
+    5: 0.03  # javascript
+  hf_sources:
+    - repo: HuggingFaceFW/fineweb-edu
+      config: sample-100BT
+      split: train
+      domain: en
+      gated: false
+      role: adaptation_primary
+    - repo: HuggingFaceTB/smollm-corpus
+      config: cosmopedia-v2
+      split: train
+      domain: en
+      gated: false
+      role: adaptation_native_smollm2
+    - repo: HuggingFaceTB/smollm-corpus
+      config: python-edu
+      split: train
+      domain: python
+      gated: false
+      role: adaptation_native_smollm2
+    - repo: HuggingFaceTB/finemath
+      config: finemath-4plus
+      split: train
+      domain: formal
+      gated: false
+      role: adaptation_native_smollm2
+    - repo: tokyotech-llm/swallow-code-v2
+      config: stage4-llm-rewrite
+      split: train
+      domain: python
+      gated: false
+      role: adaptation_code
+    - repo: nvidia/OpenCodeReasoning
+      config: split_0
+      split: split_0
+      domain: python
+      gated: false
+      role: adaptation_code
+    - repo: epfml/FineWeb2-HQ
+      config: cmn_Hani
+      split: train
+      domain: zh
+      gated: false
+      role: adaptation_bilingual_optional
+    - repo: HuggingFaceTB/smoltalk
+      config: all
+      split: train
+      domain: sft
+      gated: false
+      role: sft_native_smollm2
+
+hardware:
+  amp: bf16
+  bf16: true
+  allow_tf32: true
+  compile_model: true
+  grad_checkpoint: true
+  grad_accum_steps: 8            # 512 KB/step on 1 GPU (~30.7 GB over 60,000 steps)
+
+wandb:
+  enabled: true
+  project: dcpa-v5-graft
+  mode: online
+  log_every_steps: 10
+
+training:
+  train_scope: all
+  freeze_patcher_stats: false
+  total_steps: 60000             # ~30.7 GB polish for expert specialization
+  warmup_steps: 1500
+  wsd_decay_fraction: 0.20
+  min_lr_ratio: 0.05
+  eval_every_steps: 1000
+  save_every_steps: 2000
+  cap_mix_prob: 0.20

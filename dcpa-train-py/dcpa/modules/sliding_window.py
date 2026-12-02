@@ -32,6 +32,7 @@ class CausalSlidingWindowAttn(nn.Module):
         window_size: int,
         rope_theta: float = 10000.0,
         eps: float = 1e-6,
+        use_qk_norm: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -40,12 +41,13 @@ class CausalSlidingWindowAttn(nn.Module):
         self.window_size = int(window_size)
         self.rope_theta = float(rope_theta)
         self.eps = float(eps)
+        self.use_qk_norm = bool(use_qk_norm)
 
         self.norm = RMSNorm(self.d_model, eps=self.eps)
         self.w_qkv = nn.Linear(self.d_model, 3 * self.d_model, bias=False)
         self.w_o = nn.Linear(self.d_model, self.d_model, bias=False)
-        self.q_norm = RMSNorm(self.d_head, eps=self.eps)
-        self.k_norm = RMSNorm(self.d_head, eps=self.eps)
+        self.q_norm: nn.Module = RMSNorm(self.d_head, eps=self.eps) if self.use_qk_norm else nn.Identity()
+        self.k_norm: nn.Module = RMSNorm(self.d_head, eps=self.eps) if self.use_qk_norm else nn.Identity()
         nn.init.normal_(self.w_o.weight, std=0.02)
 
         # Precomputed [W, 2W] causal band mask: 0 <= diff < W
@@ -266,28 +268,35 @@ class SlidingWindowBackboneLayer(nn.Module):
             window_size=cfg.swa_window,
             rope_theta=cfg.rope_theta,
             eps=cfg.eps,
+            use_qk_norm=cfg.use_qk_norm,
         )
-        self.moe = DecoupledMoE(
-            d_model=cfg.d_model,
-            shared_hidden=cfg.shared_hidden,
-            routed_hidden=cfg.routed_hidden,
-            num_experts=cfg.num_experts,
-            top_k=cfg.top_k_experts,
-            router_bias_lr=cfg.router_bias_lr,
-            router_logit_min=cfg.router_logit_min,
-            plugin_top_k=cfg.plugin_top_k,
-            plugin_tau_min=cfg.plugin_tau_min,
-            use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
-            top_k_surprise=cfg.top_k_surprise,
-            surprise_threshold=cfg.surprise_moe_threshold,
-            eps=cfg.eps,
-        )
+        if cfg.is_dense_backbone:
+            self.ffn: Optional[SwiGLUFFN] = SwiGLUFFN(cfg.d_model, cfg.dense_ffn_hidden, eps=cfg.eps)
+            self.moe: Optional[DecoupledMoE] = None
+        else:
+            self.ffn = None
+            self.moe = DecoupledMoE(
+                d_model=cfg.d_model,
+                shared_hidden=cfg.shared_hidden,
+                routed_hidden=cfg.routed_hidden,
+                num_experts=cfg.num_experts,
+                top_k=cfg.top_k_experts,
+                router_bias_lr=cfg.router_bias_lr,
+                router_logit_min=cfg.router_logit_min,
+                plugin_top_k=cfg.plugin_top_k,
+                plugin_tau_min=cfg.plugin_tau_min,
+                use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
+                top_k_surprise=cfg.top_k_surprise,
+                surprise_threshold=cfg.surprise_moe_threshold,
+                eps=cfg.eps,
+            )
 
     def mount_expert_pack(self, pack: PluginExpertPack, layer_idx: int) -> None:
-        self.moe.mount_expert_pack(pack, layer_idx)
+        if self.moe is not None:
+            self.moe.mount_expert_pack(pack, layer_idx)
 
     def unmount_expert_pack(self, pack_id: str) -> bool:
-        return self.moe.unmount_expert_pack(pack_id)
+        return self.moe.unmount_expert_pack(pack_id) if self.moe is not None else False
 
     def init_state(
         self, batch_size: int, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None
@@ -304,7 +313,12 @@ class SlidingWindowBackboneLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         _ = seg_reset
         h = self.attn(x, seg_doc_id, seg_valid)
-        y, counts = self.moe(h, sample_mask=seg_valid, surprise=patch_surp)
+        if self.moe is not None:
+            y, counts = self.moe(h, sample_mask=seg_valid, surprise=patch_surp)
+        else:
+            assert self.ffn is not None
+            y = self.ffn(h)
+            counts = torch.zeros((0,), device=h.device, dtype=torch.float32)
         y = torch.where(seg_valid.unsqueeze(-1), y, torch.zeros_like(y))
         return y, counts
 
@@ -319,7 +333,11 @@ class SlidingWindowBackboneLayer(nn.Module):
     ) -> tuple[torch.Tensor, SlidingWindowState]:
         _ = doc_id
         h, next_state = self.attn.step_streaming(x_step, doc_reset, state)
-        y, _ = self.moe(h, surprise=patch_surp)
+        if self.moe is not None:
+            y, _ = self.moe(h, surprise=patch_surp)
+        else:
+            assert self.ffn is not None
+            y = self.ffn(h)
         return y, next_state
 
 

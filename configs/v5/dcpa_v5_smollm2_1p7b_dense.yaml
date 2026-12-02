@@ -1,0 +1,156 @@
+# DCPA v5 Route-2 Grafted SmolLM2-1.7B (Dense SwiGLU + Tokenizer-Free Surprise Patcher + O(1) DeltaNet)
+# Exact footprint: 1,705.9M total params (100% active) | Byte Codec 17.1M | O(1) 15.69 MB BF16 stream state
+# Source backbone: HuggingFaceTB/SmolLM2-1.7B (24L, D=2048, 32Q/32KV MHA, H=8192, rope_theta=130000, eps=1e-5)
+#
+# Full 4-step migration workflow (see docs/DCPA_V5_GRAFTING.md for details):
+#   0) Graft HF weights:
+#      python scripts/graft_hf_to_dcpa.py --hf-repo HuggingFaceTB/SmolLM2-1.7B --mode dense \
+#          --out-dir artifacts/graft_smollm2_1p7b_dense
+#   1) Stage A — Byte Codec warmup (~2-3 GB, only 17.1M trainable params):
+#      python train/train_v5.py --config configs/v5/dcpa_v5_smollm2_1p7b_dense.yaml \
+#          --init-from artifacts/graft_smollm2_1p7b_dense/ckpt_grafted.pt \
+#          --train-scope codec_only --lr 6e-4 --total-steps 6000 \
+#          --data-dir /workspace/nvme_cache/data --out-dir artifacts/graft_1p7b_dense_stageA
+#   2) Stage B — MOHAWK layerwise Attention -> Surprise-DeltaNet MSE distillation (~1-2 GB):
+#      python scripts/distill_deltanet_v5.py --teacher-repo HuggingFaceTB/SmolLM2-1.7B \
+#          --graft-ckpt artifacts/graft_1p7b_dense_stageA/ckpt_final.pt \
+#          --data-dir /workspace/nvme_cache/data --out-dir artifacts/graft_1p7b_dense_stageB --steps 2000
+#   3) Stage C — Full end-to-end byte-level polish (~15-30 GB):
+#      python train/train_v5.py --config configs/v5/dcpa_v5_smollm2_1p7b_dense.yaml \
+#          --init-from artifacts/graft_1p7b_dense_stageB/ckpt_distilled.pt \
+#          --train-scope all --lr 1.5e-4 --total-steps 40000 \
+#          --data-dir /workspace/nvme_cache/data --out-dir artifacts/graft_1p7b_dense_stageC
+schema_version: 5
+architecture: dcpa_v5_surprise_graft
+experiment_name: dcpa_v5_smollm2_1p7b_dense
+preset: v5_smollm2_1p7b_dense
+hf_source_backbone: HuggingFaceTB/SmolLM2-1.7B
+
+model:
+  vocab_size: 256
+  grid_lanes: 16
+  grid_bytes: 4096               # 16 * 4096 = 64 KB micro-step; x grad_accum 8 = 512 KB/step
+  grid_segs: 768                 # 768 % 128 == 0, 768 % 64 == 0
+  max_patch_len: 16
+  target_patch_rate: 0.1666667   # ~6.0 B/patch (~matches SmolLM2 BPE ~4.5-5 B/tok)
+  d_byte: 512
+  n_byte_heads: 8
+  byte_window: 32
+  n_enc_layers: 2
+  n_dec_layers: 2
+  byte_ffn_hidden: 1536
+  d_model: 2048
+  n_layers: 24
+  n_heads: 32
+  swa_layer_indices: [3, 7, 11, 15, 19, 23]  # Exact 3:1: 18 Gated DeltaNet + 6 Causal SWA
+  swa_window: 128
+  delta_heads: 32
+  delta_dk: 64
+  delta_dv: 64
+  delta_chunk_size: 64
+  delta_conv_kernel: 4
+  num_experts: 0                 # Pure Dense SwiGLU 1:1 transplanted from SmolLM2-1.7B
+  top_k_experts: 0
+  shared_hidden: 0
+  routed_hidden: 0
+  dense_ffn_hidden: 8192
+  patcher_mode: surprise
+  lambda_fast_ce: 0.10
+  use_surprise_memory: true
+  use_surprise_adaptive_moe: false
+  top_k_surprise: 1
+  surprise_moe_threshold: 1.25
+  rope_theta: 130000.0           # Exact SmolLM2-1.7B RoPE base
+  eps: 1.0e-5                    # Exact SmolLM2-1.7B RMSNorm eps
+  use_qk_norm: false             # Match SmolLM2 native SWA layers with zero init shock
+  lambda_ratio: 0.05
+  lr: 1.5e-4
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+
+data:
+  idx_format: "<QIBBBB"
+  corpus_profile: v5_200m_20g    # 20.1 GB (or v5_500m_50g for maximum recovery + bilingual ZH boost)
+  target_total_gb: 20.1
+  # Matches SmolLM2's English+STEM+Code native distribution (raise domain 1 zh to 0.15-0.20 for bilingual expansion)
+  domain_weights:
+    0: 0.60  # en (FineWeb-Edu + SmolLM-Corpus Cosmopedia-v2 + FinePhrase)
+    1: 0.05  # zh (optional light bilingual retention; set 0.20 if expanding SmolLM2 to EN+ZH)
+    2: 0.12  # formal (FineMath-4plus + OpenWebMath + FOLIO)
+    3: 0.18  # python (Swallow-Code-v2 + OpenCodeReasoning 1&2 + SmolLM Python-Edu)
+    4: 0.02  # sql_struct
+    5: 0.03  # javascript
+  hf_sources:
+    - repo: HuggingFaceFW/fineweb-edu
+      config: sample-100BT
+      split: train
+      domain: en
+      gated: false
+      role: adaptation_primary
+    - repo: HuggingFaceTB/smollm-corpus
+      config: cosmopedia-v2
+      split: train
+      domain: en
+      gated: false
+      role: adaptation_native_smollm2
+    - repo: HuggingFaceTB/smollm-corpus
+      config: python-edu
+      split: train
+      domain: python
+      gated: false
+      role: adaptation_native_smollm2
+    - repo: HuggingFaceTB/finemath
+      config: finemath-4plus
+      split: train
+      domain: formal
+      gated: false
+      role: adaptation_native_smollm2
+    - repo: tokyotech-llm/swallow-code-v2
+      config: stage4-llm-rewrite
+      split: train
+      domain: python
+      gated: false
+      role: adaptation_code
+    - repo: nvidia/OpenCodeReasoning
+      config: split_0
+      split: split_0
+      domain: python
+      gated: false
+      role: adaptation_code
+    - repo: epfml/FineWeb2-HQ
+      config: cmn_Hani
+      split: train
+      domain: zh
+      gated: false
+      role: adaptation_bilingual_optional
+    - repo: HuggingFaceTB/smoltalk
+      config: all
+      split: train
+      domain: sft
+      gated: false
+      role: sft_native_smollm2
+
+hardware:
+  amp: bf16
+  bf16: true
+  allow_tf32: true
+  compile_model: true
+  grad_checkpoint: true          # Fits comfortably on 1x RTX 5090 (32GB) / PRO 6000 / H100
+  grad_accum_steps: 8            # 512 KB/step on 1 GPU (~20.5 GB over 40,000 steps)
+
+wandb:
+  enabled: true
+  project: dcpa-v5-graft
+  mode: online
+  log_every_steps: 10
+
+training:
+  train_scope: all
+  freeze_patcher_stats: false
+  total_steps: 40000             # Stage C full polish (~20.5 GB); override per stage via CLI
+  warmup_steps: 1000
+  wsd_decay_fraction: 0.20
+  min_lr_ratio: 0.05
+  eval_every_steps: 1000
+  save_every_steps: 2000
+  cap_mix_prob: 0.20

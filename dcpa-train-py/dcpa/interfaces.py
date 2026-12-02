@@ -103,10 +103,12 @@ class DCPAV5Config:
     delta_conv_kernel: int = 4
 
     # Decoupled Base MoE (1 Shared + E Routed, aux-loss-free b_bal) + optional dead-zone plugins
+    # Set `num_experts=0` and `dense_ffn_hidden > 0` for a pure Dense SwiGLU backbone (e.g. grafted SmolLM2/Llama Dense).
     num_experts: int = 8
     top_k_experts: int = 1
     shared_hidden: int = 256
     routed_hidden: int = 384
+    dense_ffn_hidden: int = 0
     router_bias_lr: float = 1e-3
     router_logit_min: float = -4.0
     plugin_top_k: int = 2
@@ -124,6 +126,7 @@ class DCPAV5Config:
     # Standard 1D RoPE & normalization
     rope_theta: float = 10000.0
     eps: float = 1e-6
+    use_qk_norm: bool = True
 
     # Training loss & optimizer defaults
     lambda_ratio: float = 0.05
@@ -151,10 +154,20 @@ class DCPAV5Config:
         for idx in self.swa_layer_indices:
             if not (0 <= idx < self.n_layers):
                 raise ValueError(f"swa_layer_indices entry {idx} out of range [0, {self.n_layers})")
-        if not (1 <= self.top_k_experts <= self.num_experts):
-            raise ValueError(f"top_k_experts ({self.top_k_experts}) must be in [1, {self.num_experts}]")
-        if not (1 <= self.top_k_surprise <= self.num_experts):
-            raise ValueError(f"top_k_surprise ({self.top_k_surprise}) must be in [1, {self.num_experts}]")
+        if self.num_experts == 0:
+            if self.dense_ffn_hidden <= 0:
+                raise ValueError("num_experts=0 requires dense_ffn_hidden > 0 for Dense SwiGLU backbone")
+            if self.use_surprise_adaptive_moe:
+                raise ValueError("use_surprise_adaptive_moe cannot be True when num_experts=0 (Dense backbone)")
+        else:
+            if not (1 <= self.top_k_experts <= self.num_experts):
+                raise ValueError(f"top_k_experts ({self.top_k_experts}) must be in [1, {self.num_experts}]")
+            if not (1 <= self.top_k_surprise <= self.num_experts):
+                raise ValueError(f"top_k_surprise ({self.top_k_surprise}) must be in [1, {self.num_experts}]")
+
+    @property
+    def is_dense_backbone(self) -> bool:
+        return self.num_experts == 0 and self.dense_ffn_hidden > 0
 
     @property
     def uses_reflex_surprise(self) -> bool:
@@ -354,6 +367,99 @@ class DCPAV5Config:
             use_surprise_adaptive_moe=True,
             top_k_surprise=2,
             surprise_moe_threshold=1.0,
+        )
+        return cls(**base)
+
+    @classmethod
+    def v5_smollm2_1p7b_dense(cls) -> DCPAV5Config:
+        """Route-2 Grafted SmolLM2-1.7B Dense (24L: 18 DeltaNet + 6 SWA, D=2048, H=32 MHA, FFN=8192, O(1) ~16MB)."""
+        return cls(
+            grid_lanes=16,
+            grid_bytes=4096,
+            grid_segs=768,
+            d_byte=512,
+            n_byte_heads=8,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=1536,
+            d_model=2048,
+            n_layers=24,
+            n_heads=32,
+            swa_layer_indices=(3, 7, 11, 15, 19, 23),
+            swa_window=128,
+            delta_heads=32,
+            delta_dk=64,
+            delta_dv=64,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            num_experts=0,
+            top_k_experts=0,
+            shared_hidden=0,
+            routed_hidden=0,
+            dense_ffn_hidden=8192,
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=False,
+            top_k_surprise=1,
+            surprise_moe_threshold=1.25,
+            rope_theta=130000.0,
+            eps=1e-5,
+            use_qk_norm=False,
+            lr=2e-4,
+            weight_decay=0.05,
+        )
+
+    @classmethod
+    def v5_smollm2_1p7b_moe(cls) -> DCPAV5Config:
+        """Route-2 Grafted SmolLM2-1.7B Sparse-Upcycled Adaptive MoE (~2.1B total / ~1.0B active, O(1) ~16MB)."""
+        return cls(
+            grid_lanes=16,
+            grid_bytes=4096,
+            grid_segs=768,
+            d_byte=512,
+            n_byte_heads=8,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=1536,
+            d_model=2048,
+            n_layers=24,
+            n_heads=32,
+            swa_layer_indices=(3, 7, 11, 15, 19, 23),
+            swa_window=128,
+            delta_heads=32,
+            delta_dk=64,
+            delta_dv=64,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            num_experts=8,
+            top_k_experts=1,
+            shared_hidden=2048,
+            routed_hidden=1536,
+            dense_ffn_hidden=0,
+            patcher_mode="surprise",
+            lambda_fast_ce=0.1,
+            use_surprise_memory=True,
+            use_surprise_adaptive_moe=True,
+            top_k_surprise=2,
+            surprise_moe_threshold=1.25,
+            rope_theta=130000.0,
+            eps=1e-5,
+            use_qk_norm=False,
+            lr=2e-4,
+            weight_decay=0.05,
+        )
+
+    @classmethod
+    def v5_llama32_1b_dense(cls) -> DCPAV5Config:
+        """Route-2 Grafted Llama-3.2-1B Dense (16L: 12 DeltaNet + 4 SWA, D=2048, H=32, FFN=8192, O(1) ~11MB)."""
+        base = cls.v5_smollm2_1p7b_dense().to_dict()
+        base.update(
+            n_layers=16,
+            swa_layer_indices=(3, 7, 11, 15),
+            rope_theta=500000.0,
         )
         return cls(**base)
 

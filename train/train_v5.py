@@ -71,6 +71,9 @@ def load_v5_config_from_yaml(path: str | Path, preset_override: Optional[str] = 
         "v5_200m_surprise": DCPAV5Config.v5_200m_surprise,
         "v5_500m": DCPAV5Config.v5_500m,
         "v5_500m_surprise": DCPAV5Config.v5_500m_surprise,
+        "v5_smollm2_1p7b_dense": DCPAV5Config.v5_smollm2_1p7b_dense,
+        "v5_smollm2_1p7b_moe": DCPAV5Config.v5_smollm2_1p7b_moe,
+        "v5_llama32_1b_dense": DCPAV5Config.v5_llama32_1b_dense,
     }
     if preset_name not in presets:
         raise ValueError(f"Unknown DCPA v5 preset: {preset_name!r}")
@@ -248,6 +251,17 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     log_every = max(1, int((raw.get("wandb") or {}).get("log_every_steps", 10)))
 
     model = DCPAModelV5(cfg).to(device)
+    train_scope = str(args.train_scope or tr_cfg.get("train_scope", "all")).strip()
+    freeze_patcher_stats = bool(
+        tr_cfg.get("freeze_patcher_stats", False) if args.freeze_patcher_stats is None else args.freeze_patcher_stats
+    )
+    trainable_n, total_n = model.apply_train_scope(train_scope)
+    if dist_ctx.is_primary and train_scope != "all":
+        print(
+            f"[Scope] train_scope={train_scope} -> trainable={trainable_n:,} / {total_n:,} "
+            f"({100.0 * trainable_n / max(total_n, 1):.2f}%)",
+            flush=True,
+        )
     opt_kw: dict[str, Any] = {"betas": (0.9, 0.95), "eps": 1e-8}
     if device.type == "cuda":
         opt_kw["fused"] = True
@@ -497,13 +511,14 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
         if dist_ctx.world_size > 1:
             all_reduce_gradients_coalesced(
-                list(model.parameters()),
+                [p for p in model.parameters() if p.requires_grad],
                 dist_ctx,
                 use_bf16_comm=use_bf16,
             )
             if accum_counts is not None:
                 for c in accum_counts:
-                    sync_tensor_avg_(c, dist_ctx)
+                    if c.numel() > 0:
+                        sync_tensor_avg_(c, dist_ctx)
             if accum_rate is not None:
                 sync_tensor_avg_(accum_rate, dist_ctx)
             if accum_surp_mean is not None:
@@ -514,7 +529,12 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         if use_fp16:
             scaler.unscale_(optimizer)
 
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm))
+        grad_norm = float(
+            torch.nn.utils.clip_grad_norm_(
+                [p for p in model.parameters() if p.requires_grad],
+                cfg.grad_clip_norm,
+            )
+        )
         if use_fp16:
             scale_before = scaler.get_scale()
             scaler.step(optimizer)
@@ -533,6 +553,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 boundary_rate_override=accum_rate,
                 surp_mean_override=accum_surp_mean,
                 surp_std_override=accum_surp_std,
+                freeze_patcher_stats=freeze_patcher_stats,
             )
 
         steps_since_log += 1
@@ -627,7 +648,10 @@ def main() -> None:
     ap.add_argument("--replay-prob", type=float, default=None, help="Fraction of batches drawn from --replay-data-dir (e.g. 0.15)")
     ap.add_argument("--out-dir", type=str, default="artifacts/v5_run")
     ap.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or path to checkpoint .pt")
-    ap.add_argument("--init-from", type=str, default=None, help="Load pretrained weights only (.pt or .safetensors) at step=0 for SFT")
+    ap.add_argument("--init-from", type=str, default=None, help="Load pretrained weights only (.pt or .safetensors) at step=0 for SFT/Graft")
+    ap.add_argument("--train-scope", type=str, default=None, choices=("all", "codec_only", "deltanet_only"), help="Freeze scope for 3-stage Route-2 grafting")
+    ap.add_argument("--freeze-patcher-stats", dest="freeze_patcher_stats", action="store_true", default=None, help="Freeze patcher b_rate/s_ema stats (recommended for SFT)")
+    ap.add_argument("--no-freeze-patcher-stats", dest="freeze_patcher_stats", action="store_false")
     ap.add_argument("--lr", type=float, default=None, help="Override base learning rate (e.g. 6e-5 for SFT)")
     ap.add_argument("--total-steps", type=int, default=None)
     ap.add_argument("--grad-accum", type=int, default=None)

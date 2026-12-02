@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from dcpa.interfaces import DCPAV5Config, DeltaNetState, PluginExpertPack
-from dcpa.modules.moe import DecoupledMoE
+from dcpa.modules.moe import DecoupledMoE, SwiGLUFFN
 from dcpa.ops.fp32 import fp32_island
 from dcpa.ops.rmsnorm import RMSNorm
 
@@ -78,21 +78,26 @@ class GatedDeltaNetLayer(nn.Module):
             self.w_beta_surp = None
             self.w_gamma_surp = None
 
-        self.moe = DecoupledMoE(
-            d_model=cfg.d_model,
-            shared_hidden=cfg.shared_hidden,
-            routed_hidden=cfg.routed_hidden,
-            num_experts=cfg.num_experts,
-            top_k=cfg.top_k_experts,
-            router_bias_lr=cfg.router_bias_lr,
-            router_logit_min=cfg.router_logit_min,
-            plugin_top_k=cfg.plugin_top_k,
-            plugin_tau_min=cfg.plugin_tau_min,
-            use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
-            top_k_surprise=cfg.top_k_surprise,
-            surprise_threshold=cfg.surprise_moe_threshold,
-            eps=cfg.eps,
-        )
+        if cfg.is_dense_backbone:
+            self.ffn: Optional[SwiGLUFFN] = SwiGLUFFN(cfg.d_model, cfg.dense_ffn_hidden, eps=cfg.eps)
+            self.moe: Optional[DecoupledMoE] = None
+        else:
+            self.ffn = None
+            self.moe = DecoupledMoE(
+                d_model=cfg.d_model,
+                shared_hidden=cfg.shared_hidden,
+                routed_hidden=cfg.routed_hidden,
+                num_experts=cfg.num_experts,
+                top_k=cfg.top_k_experts,
+                router_bias_lr=cfg.router_bias_lr,
+                router_logit_min=cfg.router_logit_min,
+                plugin_top_k=cfg.plugin_top_k,
+                plugin_tau_min=cfg.plugin_tau_min,
+                use_surprise_adaptive=cfg.use_surprise_adaptive_moe,
+                top_k_surprise=cfg.top_k_surprise,
+                surprise_threshold=cfg.surprise_moe_threshold,
+                eps=cfg.eps,
+            )
 
         # Precomputed intra-chunk masks
         c = self.chunk_size
@@ -111,10 +116,11 @@ class GatedDeltaNetLayer(nn.Module):
         nn.init.constant_(self.w_gamma.bias, -3.5)
 
     def mount_expert_pack(self, pack: PluginExpertPack, layer_idx: int) -> None:
-        self.moe.mount_expert_pack(pack, layer_idx)
+        if self.moe is not None:
+            self.moe.mount_expert_pack(pack, layer_idx)
 
     def unmount_expert_pack(self, pack_id: str) -> bool:
-        return self.moe.unmount_expert_pack(pack_id)
+        return self.moe.unmount_expert_pack(pack_id) if self.moe is not None else False
 
     def init_state(
         self,
@@ -269,14 +275,15 @@ class GatedDeltaNetLayer(nn.Module):
         o_inter = torch.stack(o_inter_chunks, dim=1)                                             # [P, N_c, H, C, d_v]
         return o_inter + torch.matmul(qk_eff, u_all)
 
-    def forward(
+    def forward_attn_only(
         self,
         x: torch.Tensor,          # [P, S, D]
         seg_doc_id: torch.Tensor, # [P, S] int32
         seg_reset: torch.Tensor,  # [P, S] bool
         seg_valid: torch.Tensor,  # [P, S] bool
         patch_surp: Optional[torch.Tensor] = None,  # [P, S] fp32 causal standardized patch surprise
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
+        """Compute only the Gated DeltaNet residual delta `w_o(norm_o(o) * silu(w_g(x_n)))` (used by MOHAWK MSE distill)."""
         P, S, D = x.shape
         device = x.device
         orig_dtype = x.dtype
@@ -291,7 +298,6 @@ class GatedDeltaNetLayer(nn.Module):
         beta_logits = self.w_beta(x_n)
         gamma_logits = self.w_gamma(x_n)
 
-        # Choose clean chunk size dividing S (handles arbitrary short test lengths seamlessly)
         C = self.chunk_size if (S % self.chunk_size == 0) else min(self.chunk_size, S)
         while C > 1 and (S % C) != 0:
             C -= 1
@@ -324,9 +330,24 @@ class GatedDeltaNetLayer(nn.Module):
             o_seq = o_all.permute(0, 1, 3, 2, 4).reshape(P, S, self.H * self.d_v)
 
         delta = self.w_o(self.norm_o(o_seq.to(orig_dtype)) * g_out)
-        delta = torch.where(seg_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
+        return torch.where(seg_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
+
+    def forward(
+        self,
+        x: torch.Tensor,          # [P, S, D]
+        seg_doc_id: torch.Tensor, # [P, S] int32
+        seg_reset: torch.Tensor,  # [P, S] bool
+        seg_valid: torch.Tensor,  # [P, S] bool
+        patch_surp: Optional[torch.Tensor] = None,  # [P, S] fp32 causal standardized patch surprise
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        delta = self.forward_attn_only(x, seg_doc_id, seg_reset, seg_valid, patch_surp=patch_surp)
         h = x + delta
-        y, counts = self.moe(h, sample_mask=seg_valid, surprise=patch_surp)
+        if self.moe is not None:
+            y, counts = self.moe(h, sample_mask=seg_valid, surprise=patch_surp)
+        else:
+            assert self.ffn is not None
+            y = self.ffn(h)
+            counts = torch.zeros((0,), device=h.device, dtype=torch.float32)
         y = torch.where(seg_valid.unsqueeze(-1), y, torch.zeros_like(y))
         return y, counts
 
@@ -376,7 +397,11 @@ class GatedDeltaNetLayer(nn.Module):
 
         o_step = torch.einsum("bhk,bhkv->bhv", q_f, m_new).reshape(B, self.H * self.d_v)
         h = x_step + self.w_o(self.norm_o(o_step.to(orig_dtype)) * g_out)
-        y, _ = self.moe(h, surprise=patch_surp)
+        if self.moe is not None:
+            y, _ = self.moe(h, surprise=patch_surp)
+        else:
+            assert self.ffn is not None
+            y = self.ffn(h)
 
         next_state = DeltaNetState(m=m_new, conv_buf=new_cbuf, base_doc_id=doc_id.to(torch.int32))
         return y, next_state

@@ -32,6 +32,17 @@ All 4 runs share identical architecture (`53.1M` params, `T=2048`, `64 KB/step`)
 - **Pareto Dominance**: Rows 3 & 4 achieve **higher compression** (`rate=0.1637–0.1638 < 0.1665`) AND **`-0.0401` to `-0.0469 bpb` lower loss** than Fixed-6, while H-Net Cosine (`1.6104`) slightly underperforms Fixed-6 (`1.6015`) at 5k steps.
 - **Long-horizon check (Row 4 @ 40k steps / 2.56 GB)**: `val_bpb = 1.2533`, `val_rate = 0.1636`, `val_ovf = 0.0058`, `gnorm = 0.20` (`94.1 KB/s` on 2×T4).
 
+## Verified 3-Point Scaling Law Audit (23.2M → 53.1M → 222.1M, Identical `T=2048`, `64 KB/step`, `78:10:12` Mix)
+
+| Preset | Total / Active Params | 16k `val_bpb` (1.024 GB · Pure Plateau) | 20k `val_bpb` (1.28 GB · Post-WSD) | 40k `val_bpb` (2.56 GB) | `val_rate` | `val_ovf` |
+|---|---:|---:|---:|---:|---:|---:|
+| `v5_22m_surprise` | `23.2M` / `13.4M` | `1.4981` | **`1.4107`** | — | `0.1606` | `0.67%` |
+| `v5_48m_surprise` | `53.1M` / `21.2M` | `1.4087` (`-0.0894`) | `1.3814` *(pre-decay plateau)* | **`1.2533`** | `0.1636` | `0.58%` |
+| **`v5_200m_surprise`** | **`222.1M` / `78.3M`** | **`1.3441`** (`-0.0646`) | **`1.2672`** (**`-0.1435` vs 22M**) | — | **`0.1658`** | **`0.59%`** |
+
+- **~2× Sample Efficiency**: `222.1M` at **1.28 GB** (`1.2672 bpb`, only `1.44 tok/param`) nearly matches `53.1M` at **2.56 GB** (`1.2533 bpb`, within `0.0139 bpb` using half the bytes), while holding `val_rate = 0.1658` (within `0.0009` of target `1/6`) and `val_ovf = 0.59%` in one single 9.3h Kaggle 2×T4 commit.
+- **Honest Data-Regime Caveat**: At fixed `1.024 GB` plateau, `22M → 48M` raw slope is `0.0744` while `48M → 200M` flattens to `0.0328` (`+0.041 bpb` above ideal Chinchilla fixed-$D$ $\alpha=0.34$), reflecting severe data starvation for an 8-expert 222M MoE (`1.15–1.44 tok/param`, ~55M tokens/expert). Full iso-Chinchilla scaling requires 10–20 GB at 200M, or Route-2 grafting onto converged 1.7B–8B backbones (see `docs/DCPA_V5_GRAFTING.md`).
+
 ## Scaling Presets (Exact Measured Footprints)
 
 | Preset | YAML Config | Layers (DeltaNet : SWA) | Total Params | Active / Patch | O(1) State (BF16) | Target Corpus |

@@ -281,7 +281,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     use_fp16 = bool(amp_dtype == torch.float16 and device.type == "cuda")
     scaler = torch.amp.GradScaler("cuda", init_scale=16384.0, enabled=use_fp16)
 
-    total_steps = 4 if args.smoke else int(args.total_steps or tr_cfg.get("total_steps", 10000))
+    yaml_total_steps = int(tr_cfg.get("total_steps", 10000))
+    total_steps = 4 if args.smoke else int(args.total_steps or yaml_total_steps)
     warmup_steps = 1 if args.smoke else int(tr_cfg.get("warmup_steps", 400))
     decay_frac = float(tr_cfg.get("wsd_decay_fraction", 0.18))
     min_lr_ratio = float(tr_cfg.get("min_lr_ratio", 0.05))
@@ -289,6 +290,9 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     use_ckpt = bool(hw_cfg.get("grad_checkpoint", False) if args.grad_checkpoint is None else args.grad_checkpoint)
     use_compile = bool(hw_cfg.get("compile_model", False) if args.compile is None else args.compile) and (not args.smoke)
     eval_every = 2 if args.smoke else int(tr_cfg.get("eval_every_steps", 500))
+    if (not args.smoke) and args.total_steps is not None and total_steps < yaml_total_steps:
+        warmup_steps = min(warmup_steps, max(1, int(round(total_steps * 0.08))))
+        eval_every = min(eval_every, max(1, total_steps // 10))
     save_every = 4 if args.smoke else int(tr_cfg.get("save_every_steps", 1000))
     log_every = max(1, int((raw.get("wandb") or {}).get("log_every_steps", 10)))
     episodic_mix_prob = float(
@@ -366,6 +370,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         print(
             f"[DCPA v6] {raw.get('experiment_name', 'v6')} | {loop_desc} | {ep_desc} | "
             f"device={device} | world={dist_ctx.world_size} | amp={amp_dtype or 'fp32'} | "
+            f"steps={total_steps}(warmup={warmup_steps},eval={eval_every}) | "
             f"grid=[P={cfg.grid_lanes},T={cfg.grid_bytes},S={cfg.grid_segs},W={cfg.swa_window}] | "
             f"params={p_stats['trainable_total']:,} (active={p_stats['active_avg_per_patch']:,}) | "
             f"O(1) state={state_kb:.1f} KB/stream",

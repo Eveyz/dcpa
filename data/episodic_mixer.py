@@ -108,12 +108,12 @@ def synthesize_episodic_document(
             # Place v1_new -> query gap strictly beyond W_swa=128 (~768B) on T=2048 so
             # EpisodicSlotBank (not local SWA) must solve conflict-overwrite recall!
             hi2 = min(int(avail_filler * 0.56), 920)
-            lo2 = 780 if hi2 >= 780 else max(20, int(hi2 * 0.75))
-            gap2 = rng.randint(lo2, hi2)
+            lo2 = 780 if hi2 >= 780 else min(hi2, max(0, int(hi2 * 0.75)))
+            gap2 = rng.randint(lo2, hi2) if hi2 > 0 else 0
             rem1 = max(0, avail_filler - gap2)
             hi1 = min(rem1, 740)
-            lo1 = 460 if hi1 >= 460 else max(20, int(hi1 * 0.65))
-            gap1 = rng.randint(lo1, hi1)
+            lo1 = 460 if hi1 >= 460 else min(hi1, max(0, int(hi1 * 0.65)))
+            gap1 = rng.randint(lo1, hi1) if hi1 > 0 else 0
         else:
             gap1 = avail_filler // 2
             gap2 = avail_filler - gap1

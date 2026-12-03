@@ -686,6 +686,11 @@ def test_episodic_mixer_and_ddp_step_sync():
                 assert valid_ids.numel() > 0 and int(valid_ids.min().item()) > max_orig_doc
     assert 65 <= total_injected <= 130, f"Expected ~96 injected lanes over 200 steps (E=0.48/step), got {total_injected}"
 
+    # Stress-test T=4096 tail-packing across 200 seeds (guarantees lo1 <= hi1 for every doc_budget!)
+    for s in range(200):
+        ep_4k = make_episodic_batch(grid_lanes=2, grid_bytes=4096, seed=9000 + s)
+        assert ep_4k.x_bytes.shape == (2, 4096)
+
     # Verify WSD cooldown smoothly lowers episodic mix rate & ramps capability annealing during final decay
     assert wsd_episodic_mix_prob(0, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)
     assert wsd_episodic_mix_prob(4000, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)

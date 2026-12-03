@@ -30,7 +30,14 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
         sys.path.insert(0, _p)
 
 from data.episodic_mixer import inject_episodic_lanes, make_episodic_batch
-from dcpa import DCPAModelV6, DCPAV6Config, PluginExpertPack, StaticGridBatch, sample_loop_steps_for_step
+from dcpa import (
+    DCPAModelV6,
+    DCPAV6Config,
+    PluginExpertPack,
+    StaticGridBatch,
+    sample_aux_exit_for_step,
+    sample_loop_steps_for_step,
+)
 from dcpa.chat_v6 import O1ChatSession, load_v6_model
 from dcpa.modules.episodic_bank import EpisodicSlotBank
 from dcpa.modules.moe import DecoupledMoE
@@ -60,7 +67,7 @@ def _make_batch(P: int, T: int, seed: int = 123, two_docs: bool = True) -> Stati
 
 def test_v6_presets_and_yaml_configs():
     yaml_files = sorted((_REPO_ROOT / "configs" / "v6").glob("*.yaml"))
-    assert len(yaml_files) == 7
+    assert len(yaml_files) == 8
     for yf in yaml_files:
         cfg, raw = load_v6_config_from_yaml(yf)
         assert raw["schema_version"] == 6
@@ -78,12 +85,18 @@ def test_v6_presets_and_yaml_configs():
         assert c_flag.swa_window == 128
     assert DCPAV6Config.v6_48m_flat_ep() == DCPAV6Config.v6_48m()
     assert DCPAV6Config.v6_48m_loop().has_loop_core is True
+    c_ouro = DCPAV6Config.v6_48m_ouro()
+    assert c_ouro.has_loop_core and c_ouro.use_episodic_bank
+    assert (len(c_ouro.prelude_layers), len(c_ouro.core_layers), len(c_ouro.coda_layers)) == (3, 2, 3)
+    assert c_ouro.loop_step_choices == (4,) and c_ouro.loop_bptt_steps == 4
+    assert c_ouro.loop_aux_exit_mode == "random" and c_ouro.loop_deep_top0_moe is False
 
     # Meta-device parameter verification across all presets (fast, zero RAM!)
     with torch.device("meta"):
         p_22 = DCPAModelV6(DCPAV6Config.v6_22m()).count_parameters()["trainable_total"]
         p_flat = DCPAModelV6(DCPAV6Config.v6_48m_flat()).count_parameters()["trainable_total"]
         p_flat_ep = DCPAModelV6(DCPAV6Config.v6_48m_flat_ep()).count_parameters()["trainable_total"]
+        p_ouro = DCPAModelV6(DCPAV6Config.v6_48m_ouro()).count_parameters()["trainable_total"]
         p_loop = DCPAModelV6(DCPAV6Config.v6_48m_loop()).count_parameters()["trainable_total"]
         p_full = DCPAModelV6(DCPAV6Config.v6_48m()).count_parameters()["trainable_total"]
         p_200 = DCPAModelV6(DCPAV6Config.v6_200m()).count_parameters()
@@ -92,6 +105,7 @@ def test_v6_presets_and_yaml_configs():
     assert 21_500_000 <= p_22 <= 24_000_000
     assert 52_000_000 <= p_flat <= 54_500_000
     assert 52_000_000 <= p_flat_ep <= 54_500_000
+    assert 52_000_000 <= p_ouro <= 54_500_000
     assert 52_000_000 <= p_loop <= 54_500_000
     assert p_full == p_flat_ep
     assert 200_000_000 <= p_200["trainable_total"] <= 230_000_000
@@ -490,6 +504,71 @@ def test_huginn_truncated_bptt_gradient_flow():
     assert model.patcher.w_fast_pred is not None and model.patcher.w_fast_pred.weight.grad is not None
     assert model.patcher.w_fast_pred.weight.grad.abs().sum().item() > 0.0
     assert model.embed.weight.grad is None, "Fast reflex head must NOT backprop into shared vocab embed weights"
+
+
+def test_ouro_full_bptt_random_exit_and_no_top0_starvation():
+    """Verify Route B True Ouro mode: Full BPTT (bptt=4), unbiased random/all intermediate exits,
+    zero Top-0 expert starvation (`loop_deep_top0_moe=False`), clean post_optimizer_step, and streaming parity."""
+    torch.manual_seed(88)
+    base = DCPAV6Config.v6_micro().to_dict()
+    base.update(
+        prelude_layers=("delta", "swa"),
+        core_layers=("delta", "swa"),
+        coda_layers=("delta", "swa"),
+        loop_step_choices=(4,),
+        loop_step_probs=(1.0,),
+        loop_default_eval_steps=4,
+        loop_bptt_steps=4,
+        lambda_deep_sup=0.30,
+        loop_aux_exit_mode="random",
+        loop_deep_top0_moe=False,
+        use_episodic_bank=True,
+    )
+    cfg = DCPAV6Config(**base)
+    exits_a = [sample_aux_exit_for_step(cfg, seed=42, step=s, micro=0, r_steps=4) for s in range(60)]
+    exits_b = [sample_aux_exit_for_step(cfg, seed=42, step=s, micro=0, r_steps=4) for s in range(60)]
+    assert exits_a == exits_b
+    assert set(exits_a) == {1, 2, 3}
+
+    model = DCPAModelV6(cfg).train()
+    batch = _make_batch(P=2, T=cfg.grid_bytes, seed=33, two_docs=False)
+    out = model(batch, loop_steps=4, aux_exit_step=2)
+    assert out.loop_steps_used == 4
+    assert float(out.metrics_tensors["deep_top0_ratio"].item()) == 0.0
+    # Core layers must populate base arousal across all 4 loops [4, P, S] and leave deep arousal None
+    pre_n = len(cfg.prelude_layers)
+    for idx in range(len(cfg.core_layers)):
+        a_b = out.arousal_base[pre_n + idx]
+        assert a_b is not None and a_b.shape == (4, 2, cfg.grid_segs)
+        assert out.arousal_deep[pre_n + idx] is None
+
+    out.loss_total.backward()
+    for name, mod in (("prelude", model.prelude), ("episodic", model.episodic_bank), ("core", model.core), ("coda", model.coda)):
+        assert mod is not None
+        gsum = sum(p.grad.abs().sum().item() for p in mod.parameters() if p.grad is not None)
+        assert gsum > 0.0, f"Missing Full-BPTT grad in {name}"
+    model.post_optimizer_step(out)
+
+    # Also verify exact "all" mode runs cleanly with finite gradients
+    cfg_all = DCPAV6Config(**{**base, "loop_aux_exit_mode": "all"})
+    m_all = DCPAModelV6(cfg_all).train()
+    out_all = m_all(batch, loop_steps=4)
+    out_all.loss_total.backward()
+    assert torch.isfinite(out_all.loss_total)
+
+    # Verify < 1e-4 batch <-> O(1) streaming parity for True Ouro (loop_deep_top0_moe=False, R=4)
+    model.eval()
+    b1 = _make_batch(P=1, T=cfg.grid_bytes, seed=55, two_docs=False)
+    with torch.no_grad():
+        ob = model(b1, loop_steps=4)
+        st = model.init_stream_state(1, think_steps=4)
+        slg = []
+        for t in range(cfg.grid_bytes):
+            lg, st = model.step_streaming_predict(st)
+            slg.append(lg[0])
+            _, st = model.step_streaming_absorb(b1.x_bytes[:, t].to(torch.long), st, think_steps=4)
+        err = (ob.byte_logits[0] - torch.stack(slg, dim=0)).abs().max().item()
+    assert err < 1e-4, f"Ouro batch<->streaming mismatch: {err:.3e}"
 
 
 def test_arousal_bounded_stability_and_low_bucket_drop():

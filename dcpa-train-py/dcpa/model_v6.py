@@ -60,6 +60,20 @@ def sample_loop_steps_for_step(cfg: DCPAV6Config, seed: int, step: int, micro: i
     return int(rng.choices(list(cfg.loop_step_choices), weights=list(cfg.loop_step_probs), k=1)[0])
 
 
+def sample_aux_exit_for_step(
+    cfg: DCPAV6Config, seed: int, step: int, micro: int, r_steps: int
+) -> Optional[int]:
+    """Deterministic DDP-synced 1-indexed intermediate exit depth in `[1..r_steps-1]` for Ouro supervision."""
+    if not cfg.has_loop_core or r_steps < 2 or float(cfg.lambda_deep_sup) <= 0.0:
+        return None
+    if cfg.loop_aux_exit_mode == "penult":
+        return int(r_steps - 1)
+    if cfg.loop_aux_exit_mode == "random":
+        rng = random.Random((int(seed) * 2000003) ^ (int(step) * 18149) ^ (int(micro) * 257) ^ int(r_steps))
+        return int(rng.randint(1, int(r_steps) - 1))
+    return None  # "all" supervises every intermediate depth 1..r_steps-1
+
+
 @dataclass
 class DCPAV6ForwardOutput:
     """Structured forward output of `DCPAModelV6` (100% on-device, zero host syncs)."""
@@ -412,6 +426,7 @@ class DCPAModelV6(nn.Module):
         use_checkpoint: bool = False,
         forced_boundaries: Optional[torch.Tensor] = None,
         loop_steps: Optional[int] = None,
+        aux_exit_step: Optional[int] = None,
     ) -> DCPAV6ForwardOutput:
         cfg = self.cfg
         P, T = batch.x_bytes.shape
@@ -496,14 +511,14 @@ class DCPAModelV6(nn.Module):
             ep_mean_sal = ep_trace.mean_salience
             ep_ow_rate = ep_trace.overwrite_rate
 
-        # 6. Band B: Iterative SharedCore x R (Ouro damped residual + multi-depth supervision + bounded arousal Top-0!)
+        # 6. Band B: Iterative SharedCore x R (Ouro damped residual + Full/Truncated BPTT + multi-depth supervision!)
         core_counts: list[torch.Tensor] = [
             torch.zeros((cfg.num_experts,), device=dev, dtype=torch.float32) for _ in self.core
         ]
-        core_arousal_base: list[Optional[torch.Tensor]] = [None for _ in self.core]
+        core_arousal_base_steps: list[list[torch.Tensor]] = [[] for _ in self.core]
         core_arousal_deep_steps: list[list[torch.Tensor]] = [[] for _ in self.core]
         R = 0
-        h_penult: Optional[torch.Tensor] = None
+        aux_states: list[tuple[int, torch.Tensor]] = []
         n_cslots = int(self.churn_ema.shape[0])
         churn_mean_b = torch.zeros((n_cslots,), device=dev, dtype=torch.float32)
         churn_std_b = torch.ones((n_cslots,), device=dev, dtype=torch.float32)
@@ -524,6 +539,20 @@ class DCPAModelV6(nn.Module):
 
             grad_on = torch.is_grad_enabled()
             grad_start = max(0, R - int(cfg.loop_bptt_steps)) if (self.training and grad_on) else 0
+
+            aux_targets: set[int] = set()
+            if self.training and grad_on and R >= 2 and float(cfg.lambda_deep_sup) > 0.0:
+                if cfg.loop_aux_exit_mode == "all":
+                    aux_targets = set(range(1, R))
+                elif cfg.loop_aux_exit_mode == "random":
+                    chosen_aux = (
+                        max(1, min(R - 1, int(aux_exit_step)))
+                        if aux_exit_step is not None
+                        else random.randint(1, R - 1)
+                    )
+                    aux_targets = {chosen_aux}
+                else:
+                    aux_targets = {R - 1}
 
             # Start additive refinement directly from Prelude anchor `x_pre`
             h_loop = x_pre
@@ -592,15 +621,15 @@ class DCPAModelV6(nn.Module):
                     )
                 h_churn_ref = h_prev_before_r.detach()
 
-                # Capture penultimate depth (R-1) for Ouro multi-depth early-exit supervision!
-                if self.training and grad_on and R >= 2 and r == R - 2 and float(cfg.lambda_deep_sup) > 0.0:
-                    h_penult = h_loop
+                # Capture requested intermediate depths (1-indexed `r + 1`) for Ouro multi-depth supervision!
+                if (r + 1) in aux_targets:
+                    aux_states.append((r + 1, h_loop))
 
                 for idx, (c_l, a_l, d_l) in enumerate(zip(step_c, step_a, step_d)):
                     core_counts[idx] = core_counts[idx] + c_l.detach()
                     drop_rates.append(d_l)
-                    if r == 0:
-                        core_arousal_base[idx] = a_l
+                    if not is_deep_top0:
+                        core_arousal_base_steps[idx].append(a_l)
                     else:
                         core_arousal_deep_steps[idx].append(a_l)
                         is_top0_l = (a_l <= self.core[idx].moe.tau_deep_skip.float()).float()
@@ -630,13 +659,16 @@ class DCPAModelV6(nn.Module):
 
             x = torch.where(seg_map.seg_valid.unsqueeze(-1), h_loop, torch.zeros_like(h_loop))
         elif self.episodic_bank is not None and ep_keys is not None:
-            # Flat mode with midpoint EpisodicSlotBank enabled (e.g. `v6_48m_flat_ep`: 4L Pre -> Ep -> 4L Coda!)
+            # Flat mode with midpoint EpisodicSlotBank enabled (canonical `v6_48m`: 4L Pre -> Ep -> 4L Coda!)
             assert ep_vals is not None and ep_valid is not None and ep_doc_id is not None
             ep_delta, ep_attn_mass = self.episodic_bank.read_sequence(
                 x_pre, seg_map.seg_doc_id, seg_map.seg_valid, ep_keys, ep_vals, ep_valid, ep_doc_id
             )
             x = torch.where(seg_map.seg_valid.unsqueeze(-1), x_pre + ep_delta, torch.zeros_like(x_pre))
 
+        core_arousal_base: list[Optional[torch.Tensor]] = [
+            torch.stack(lst, dim=0) if lst else None for lst in core_arousal_base_steps
+        ]
         core_arousal_deep: list[Optional[torch.Tensor]] = [
             torch.stack(lst, dim=0) if lst else None for lst in core_arousal_deep_steps
         ]
@@ -683,38 +715,45 @@ class DCPAModelV6(nn.Module):
             loss_weight=batch.loss_weight,
         )
 
-        # Optional Ouro auxiliary early-exit supervision on depth R-1 (monotonic R1 > R2 > R4 > R6 > R8!)
-        if h_penult is not None and self.training and torch.is_grad_enabled() and float(cfg.lambda_deep_sup) > 0.0:
-            x_aux = h_penult
-            for layer in self.coda:
-                if do_ckpt:
-                    x_aux, _, _, _ = torch_checkpoint(
-                        layer,
-                        x_aux,
-                        seg_map.seg_doc_id,
-                        seg_map.seg_reset,
-                        seg_map.seg_valid,
-                        surp_arg,
-                        None,
-                        False,
-                        use_reentrant=False,
-                    )
-                else:
-                    x_aux, _, _, _ = layer(
-                        x_aux, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, surp_arg, None, allow_top0=False
-                    )
-            z_aux = torch.where(seg_map.seg_valid.unsqueeze(-1), self.norm_out(x_aux), torch.zeros_like(x_aux))
-            _, loss_lang_aux = self.byte_decoder(
-                x_bytes=batch.x_bytes,
-                z_hat=z_aux,
-                seg_map=seg_map,
-                doc_id_byte=batch.doc_id_byte,
-                doc_start_byte=batch.doc_start_byte,
-                doc_end_byte=batch.doc_end_byte,
-                loss_weight=batch.loss_weight,
-            )
+        # Optional Ouro auxiliary early-exit supervision ("penult", unbiased "random" 1..R-1, or exact "all" 1..R-1)
+        if aux_states and self.training and torch.is_grad_enabled() and float(cfg.lambda_deep_sup) > 0.0:
+            aux_losses: list[torch.Tensor] = []
+            aux_weights: list[float] = []
+            for depth_i, h_mid in aux_states:
+                x_aux = h_mid
+                for layer in self.coda:
+                    if do_ckpt:
+                        x_aux, _, _, _ = torch_checkpoint(
+                            layer,
+                            x_aux,
+                            seg_map.seg_doc_id,
+                            seg_map.seg_reset,
+                            seg_map.seg_valid,
+                            surp_arg,
+                            None,
+                            False,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x_aux, _, _, _ = layer(
+                            x_aux, seg_map.seg_doc_id, seg_map.seg_reset, seg_map.seg_valid, surp_arg, None, allow_top0=False
+                        )
+                z_aux = torch.where(seg_map.seg_valid.unsqueeze(-1), self.norm_out(x_aux), torch.zeros_like(x_aux))
+                _, loss_lang_aux = self.byte_decoder(
+                    x_bytes=batch.x_bytes,
+                    z_hat=z_aux,
+                    seg_map=seg_map,
+                    doc_id_byte=batch.doc_id_byte,
+                    doc_start_byte=batch.doc_start_byte,
+                    doc_end_byte=batch.doc_end_byte,
+                    loss_weight=batch.loss_weight,
+                )
+                aux_losses.append(loss_lang_aux)
+                aux_weights.append(float(depth_i))
+            w_sum = sum(aux_weights)
+            loss_aux_comb = sum((w / w_sum) * l for w, l in zip(aux_weights, aux_losses))
             w_aux = float(cfg.lambda_deep_sup)
-            loss_lang_eff = (1.0 - w_aux) * loss_lang + w_aux * loss_lang_aux
+            loss_lang_eff = (1.0 - w_aux) * loss_lang + w_aux * loss_aux_comb
         else:
             loss_lang_eff = loss_lang
 
@@ -1260,4 +1299,4 @@ class DCPAModelV6(nn.Module):
         return bytes(out)
 
 
-__all__ = ["DCPAV6ForwardOutput", "DCPAModelV6", "sample_loop_steps_for_step"]
+__all__ = ["DCPAV6ForwardOutput", "DCPAModelV6", "sample_loop_steps_for_step", "sample_aux_exit_for_step"]

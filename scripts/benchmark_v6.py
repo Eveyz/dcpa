@@ -137,7 +137,7 @@ def main() -> None:
     amp_dtype = resolve_amp_dtype(device, amp_mode=args.dtype)
 
     if args.compare_ablation:
-        rows = ["v6_48m_flat", "v6_48m", "v6_48m_loop"]
+        rows = ["v6_48m_flat", "v6_48m", "v6_48m_ouro"]
         results = {}
         for name in rows:
             results[name] = run_one(

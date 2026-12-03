@@ -36,7 +36,7 @@ from data.episodic_mixer import inject_episodic_lanes, make_episodic_batch
 from data.ragged_dataloader import build_static_grid_dataloader
 from dcpa.compile_utils import get_clean_state_dict
 from dcpa.interfaces import DCPAV6Config, StaticGridBatch
-from dcpa.model_v6 import DCPAModelV6, sample_loop_steps_for_step
+from dcpa.model_v6 import DCPAModelV6, sample_aux_exit_for_step, sample_loop_steps_for_step
 from utils.device import (
     AsyncBatchPrefetcher,
     amp_autocast,
@@ -63,6 +63,7 @@ V6_PRESETS = {
     "v6_22m": DCPAV6Config.v6_22m,
     "v6_48m_flat": DCPAV6Config.v6_48m_flat,
     "v6_48m_flat_ep": DCPAV6Config.v6_48m_flat_ep,
+    "v6_48m_ouro": DCPAV6Config.v6_48m_ouro,
     "v6_48m_loop": DCPAV6Config.v6_48m_loop,
     "v6_48m": DCPAV6Config.v6_48m,
     "v6_200m": DCPAV6Config.v6_200m,
@@ -379,8 +380,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     if dist_ctx.is_primary:
         if cfg.has_loop_core:
             loop_desc = (
-                f"Loop({len(cfg.prelude_layers)}+{len(cfg.core_layers)}xR{list(cfg.loop_step_choices)}, "
-                f"mean={cfg.mean_train_loop_steps:.2f}, tbptt={cfg.loop_bptt_steps}, deep_top0={cfg.loop_deep_top0_moe})"
+                f"Loop({len(cfg.prelude_layers)}+{len(cfg.core_layers)}xR{list(cfg.loop_step_choices)}+{len(cfg.coda_layers)}, "
+                f"bptt={cfg.loop_bptt_steps}, aux={cfg.loop_aux_exit_mode}, top0={cfg.loop_deep_top0_moe})"
             )
         elif len(cfg.coda_layers) > 0:
             mid_tag = "+Ep+" if cfg.use_episodic_bank else "+"
@@ -572,11 +573,16 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 current_step_ref[0] = step if (micro + 1 < grad_accum) else (step + 1)
                 prefetcher.prefetch(next_batch_cpu)
 
-            # DDP-synchronized random loop depth R (identical across all ranks!)
+            # DDP-synchronized loop depth R and intermediate Ouro auxiliary exit depth (identical across all ranks!)
             r_step = sample_loop_steps_for_step(cfg, args.seed, step, micro) if cfg.has_loop_core else None
+            r_aux = (
+                sample_aux_exit_for_step(cfg, args.seed, step, micro, r_step)
+                if (r_step is not None and cfg.has_loop_core)
+                else None
+            )
 
             with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
-                out = model(batch_dev, use_checkpoint=use_ckpt, loop_steps=r_step)
+                out = model(batch_dev, use_checkpoint=use_ckpt, loop_steps=r_step, aux_exit_step=r_aux)
                 scaled_loss = out.loss_total / float(grad_accum)
             if use_fp16:
                 scaler.scale(scaled_loss).backward()
@@ -695,11 +701,14 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                         f" ep(m={metrics['ep_attn_mass']:.2f},ow={metrics['ep_overwrite_rate']:.2f},"
                         f"sal={metrics['ep_mean_sal']:.2f})"
                     )
-                r_log = (
-                    f" R={int(round(metrics['loop_steps']))}(top0={metrics['deep_top0_ratio']:.2f})"
-                    if cfg.has_loop_core
-                    else ""
-                )
+                if cfg.has_loop_core:
+                    r_log = (
+                        f" R={int(round(metrics['loop_steps']))}(top0={metrics['deep_top0_ratio']:.2f})"
+                        if cfg.loop_deep_top0_moe
+                        else f" R={int(round(metrics['loop_steps']))}(full)"
+                    )
+                else:
+                    r_log = ""
                 print(
                     f"step {step + 1:5d}/{total_steps} | loss={metrics['loss_total']:.4f} "
                     f"bpb={metrics['bpb']:.3f} fast={metrics['fast_bpb']:.2f}{r_log} "
@@ -797,7 +806,7 @@ def main() -> None:
     ap.add_argument("--no-episodic-bank", dest="use_episodic_bank", action="store_false")
     ap.add_argument("--loop-deep-top0", dest="loop_deep_top0", action="store_true", default=None)
     ap.add_argument("--no-loop-deep-top0", dest="loop_deep_top0", action="store_false")
-    ap.add_argument("--eval-loop-depths", type=str, default="1,2,4,6,8", help="Comma-separated R values for Gate 2 test-time scaling eval")
+    ap.add_argument("--eval-loop-depths", type=str, default="1,2,3,4,6", help="Comma-separated R values for Gate 2 test-time scaling eval")
     ap.add_argument("--max-wall-hours", type=float, default=0.0)
     ap.add_argument("--wandb", dest="wandb", action="store_true", default=None)
     ap.add_argument("--no-wandb", dest="wandb", action="store_false")

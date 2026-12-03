@@ -53,8 +53,9 @@ LocalByteDecoder (W_byte=32 SDPA, weight-tied) ──► Next-byte logits
 |---|---|---|---:|---:|---:|---:|
 | `v6_22m` | [dcpa_v6_22m.yaml](../configs/v6/dcpa_v6_22m.yaml) | `4L + Ep + 4L` (`W=128`), `D=384, E=4` | `22.79M` | `13.06M` (`57.3%`) | `149K` (`128×128`) | `1.63 MB` |
 | `v6_48m_flat` *(Row A Control)* | [dcpa_v6_48m_flat.yaml](../configs/v6/dcpa_v6_48m_flat.yaml) | `8L Flat` (`W=128`), `D=512, E=8` | `53.12M` | `21.27M` (`40.0%`) | OFF | `1.98 MB` |
-| **`v6_48m`** *(Flagship)* | [dcpa_v6_48m.yaml](../configs/v6/dcpa_v6_48m.yaml) | **`4L + Ep + 4L`** (`W=128`), `D=512, E=8` | **`53.39M`** | **`21.54M`** (`40.3%`) | `264K` (`256×192`) | **`2.31 MB`** |
-| `v6_48m_loop` *(Loop Research)* | [dcpa_v6_48m_loop.yaml](../configs/v6/dcpa_v6_48m_loop.yaml) | `2L + 2L×R + 2L` (`W=128`), `D=512, E=8` | `53.22M` | `19.38M` (`36.4%`) | OFF | `2.98 MB` |
+| **`v6_48m`** *(Route A Flagship)* | [dcpa_v6_48m.yaml](../configs/v6/dcpa_v6_48m.yaml) | **`4L + Ep + 4L`** (`W=128`), `D=512, E=8` | **`53.39M`** | **`21.54M`** (`40.3%`) | `264K` (`256×192`) | **`2.31 MB`** |
+| **`v6_48m_ouro`** *(Route B Clean Ouro)* | [dcpa_v6_48m_ouro.yaml](../configs/v6/dcpa_v6_48m_ouro.yaml) | **`3L + Ep + 2L×4 + 3L`** *(Full BPTT, no Top-0)* | **`53.12M`** | **`21.27M`** (`40.0%`) | `264K` (`256×192`) | **`4.57 MB`** |
+| `v6_48m_loop` *(Legacy Loop Ref)* | [dcpa_v6_48m_loop.yaml](../configs/v6/dcpa_v6_48m_loop.yaml) | `2L + 2L×R + 2L` (`W=128`), `D=512, E=8` | `53.22M` | `19.38M` (`36.4%`) | OFF | `2.98 MB` |
 | `v6_200m` | [dcpa_v6_200m.yaml](../configs/v6/dcpa_v6_200m.yaml) | `6L + Ep + 6L` (`3:1, W=128`), `D=768, E=16` | `219.12M` | `62.52M` (`28.5%`) | `494K` (`512×256`) | `5.00 MB` |
 | `v6_500m` | [dcpa_v6_500m.yaml](../configs/v6/dcpa_v6_500m.yaml) | `8L + Ep + 8L` (`3:1, W=128`), `D=1024, E=16` | `517.45M` | `146.26M` (`28.3%`) | `659K` (`512×256`) | `8.25 MB` |
 

@@ -108,12 +108,13 @@ class DCPAV6Config:
     delta_chunk_size: int = 64
     delta_conv_kernel: int = 4
 
-    # Recurrent Latent Thinking Loop (Ouro damped residual + multi-depth supervision + bounded arousal Top-0)
+    # Recurrent Latent Thinking Loop (Ouro damped residual + multi-depth supervision + optional Top-0)
     loop_step_choices: tuple[int, ...] = (2, 3, 4, 6, 8)
     loop_step_probs: tuple[float, ...] = (0.20, 0.28, 0.26, 0.16, 0.10)  # mean 3.84; 26% on R=6..8 tails!
     loop_default_eval_steps: int = 3
     loop_bptt_steps: int = 2
-    lambda_deep_sup: float = 0.25             # Ouro auxiliary early-exit CE weight at depth R-1 (monotonic R1>R2>R4>R6!)
+    lambda_deep_sup: float = 0.25             # Ouro auxiliary early-exit CE weight (monotonic R1>R2>R3>R4!)
+    loop_aux_exit_mode: str = "penult"        # "penult" (R-1) | "random" (unbiased 1..R-1) | "all" (exact 1..R-1)
     loop_deep_top0_moe: bool = True           # r >= 1: bounded soft-ramp arousal gate unlocks true Top-0 (Shared-Only)
     arousal_ramp_width: float = 0.50
     arousal_base_top2_quantile: float = 0.75  # r=0 / shallow: ~75% Top-1 + ~25% Top-2 (avg k=1.25)
@@ -221,6 +222,10 @@ class DCPAV6Config:
                 raise ValueError(f"loop_bptt_steps must be >= 1, got {self.loop_bptt_steps}")
             if self.loop_default_eval_steps < 1:
                 raise ValueError(f"loop_default_eval_steps must be >= 1, got {self.loop_default_eval_steps}")
+            if self.loop_aux_exit_mode not in ("penult", "random", "all"):
+                raise ValueError(
+                    f"loop_aux_exit_mode must be 'penult' | 'random' | 'all', got {self.loop_aux_exit_mode!r}"
+                )
 
         if self.num_experts < 1:
             raise ValueError(f"num_experts must be >= 1 (DCPA v6 is MoE-native), got {self.num_experts}")
@@ -420,6 +425,50 @@ class DCPAV6Config:
     def v6_48m_flat_ep(cls) -> DCPAV6Config:
         """Backward-compatible alias for canonical `v6_48m` (Midpoint-Episodic Hybrid, `53.39M`)."""
         return cls.v6_48m()
+
+    @classmethod
+    def v6_48m_ouro(cls) -> DCPAV6Config:
+        """Route B Clean Ouro Ablation: 53.12M exact iso-param 3L Pre -> 256-slot Ep -> 2L Core x 4 (Full BPTT, unbiased all-depth sup, NO Top-0 starvation) -> 3L Coda."""
+        return cls(
+            grid_lanes=64,
+            grid_bytes=2048,
+            grid_segs=384,
+            d_byte=192,
+            n_byte_heads=4,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=512,
+            d_model=512,
+            n_heads=8,
+            prelude_layers=("delta", "delta", "swa"),
+            core_layers=("delta", "swa"),
+            coda_layers=("delta", "delta", "swa"),
+            swa_window=128,
+            delta_heads=8,
+            delta_dk=64,
+            delta_dv=64,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            loop_step_choices=(4,),
+            loop_step_probs=(1.0,),
+            loop_default_eval_steps=4,
+            loop_bptt_steps=4,
+            lambda_deep_sup=0.30,
+            loop_aux_exit_mode="random",
+            loop_deep_top0_moe=False,
+            use_episodic_bank=True,
+            ep_num_slots=256,
+            ep_dk=64,
+            ep_dv=192,
+            ep_chunk_size=64,
+            ep_writes_per_chunk=2,
+            num_experts=8,
+            top_k_experts=1,
+            shared_hidden=256,
+            routed_hidden=384,
+            lr=5e-4,
+        )
 
     @classmethod
     def v6_48m_loop(cls) -> DCPAV6Config:

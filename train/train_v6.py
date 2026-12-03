@@ -717,9 +717,17 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             scaler.step(optimizer)
             scaler.update()
             opt_stepped = scaler.get_scale() >= scale_before
-        else:
+        elif math.isfinite(grad_norm):
             optimizer.step()
             opt_stepped = True
+        else:
+            if dist_ctx.is_primary:
+                print(
+                    f"[WARN] Non-finite grad_norm={grad_norm} at step {step + 1}; skipping optimizer.step()",
+                    flush=True,
+                )
+            optimizer.zero_grad(set_to_none=True)
+            opt_stepped = False
 
         assert last_out is not None
         if opt_stepped:

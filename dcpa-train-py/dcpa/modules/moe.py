@@ -24,6 +24,7 @@ Architecture & Systems Highlights:
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Optional
 
 import torch
@@ -40,6 +41,8 @@ _SM80_CACHE: dict[int, bool] = {}
 
 def _supports_grouped_mm(device: torch.device) -> bool:
     if _GROUPED_MM_OP is None or device.type != "cuda":
+        return False
+    if os.environ.get("DCPA_DISABLE_GROUPED_MM", "0") == "1":
         return False
     idx = 0 if device.index is None else int(device.index)
     cached = _SM80_CACHE.get(idx)
@@ -488,9 +491,14 @@ class DecoupledMoE(nn.Module):
         # 3. Dual Zero-Sync Hardware Backends
         drop_rate = torch.zeros((), device=dev, dtype=torch.float32)
         if x_n.dtype == torch.bfloat16 and E >= 4 and _supports_grouped_mm(dev):
-            # SM80+ BF16: Zero-Sync Sentinel-Tail F.grouped_mm + tail-NaN guard!
-            w_gu_t = self.w_gu.to(dtype=x_n.dtype).transpose(1, 2)
-            w_d_t = self.w_d.to(dtype=x_n.dtype).transpose(1, 2)
+            # SM80+ BF16: Zero-Sync (E+1)-group F.grouped_mm!
+            # Group E is a non-grad zero-weight trash group absorbing all inactive sentinel slots so
+            # offs[-1] == N * k_max ALWAYS -> ZERO uninitialized tail memory in forward OR backward!
+            z_gu = torch.zeros((1, 2 * self.routed_hidden, D), device=dev, dtype=x_n.dtype)
+            z_d = torch.zeros((1, D, self.routed_hidden), device=dev, dtype=x_n.dtype)
+            w_gu_t = torch.cat([self.w_gu.to(dtype=x_n.dtype), z_gu], dim=0).transpose(1, 2)
+            w_d_t = torch.cat([self.w_d.to(dtype=x_n.dtype), z_d], dim=0).transpose(1, 2)
+
             flat_e = torch.where(
                 slot_active.reshape(-1),
                 top_idx.reshape(-1),
@@ -498,17 +506,21 @@ class DecoupledMoE(nn.Module):
             )
             perm = torch.argsort(flat_e)
             e_sorted = flat_e.index_select(0, perm)
-            cnt = torch.zeros((E + 1,), device=dev, dtype=torch.int32).scatter_add(
+            cnt_all = torch.zeros((E + 1,), device=dev, dtype=torch.int32).scatter_add(
                 0, flat_e, torch.ones_like(flat_e, dtype=torch.int32)
-            )[:E]
-            offs = torch.cumsum(cnt, dim=0, dtype=torch.int32)
+            )
+            offs = torch.cumsum(cnt_all, dim=0, dtype=torch.int32)
             tok_sorted = perm if k_max == 1 else torch.div(perm, k_max, rounding_mode="floor")
-            p_sorted = p_weights.reshape(-1).index_select(0, perm)
-            x_sorted = x_n.index_select(0, tok_sorted).contiguous()
+            valid_s = (e_sorted < E).unsqueeze(-1)
+            p_sorted = torch.where(
+                valid_s.squeeze(-1),
+                p_weights.reshape(-1).index_select(0, perm),
+                torch.zeros((), device=dev, dtype=torch.float32),
+            )
+            x_sorted = (x_n.index_select(0, tok_sorted) * valid_s.to(x_n.dtype)).contiguous()
             gu_out = _GROUPED_MM_OP(x_sorted, w_gu_t, offs=offs)
             gr, ur = gu_out.chunk(2, dim=-1)
             y_sorted = _GROUPED_MM_OP(F.silu(gr) * ur, w_d_t, offs=offs)
-            valid_s = (e_sorted < E).unsqueeze(-1)
             y_safe = torch.where(valid_s, y_sorted.float(), torch.zeros_like(y_sorted.float()))
             y_routed = torch.zeros((N, D), device=dev, dtype=torch.float32).index_add(
                 0, tok_sorted, y_safe * p_sorted.unsqueeze(-1)

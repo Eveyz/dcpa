@@ -1,16 +1,17 @@
 """Online Zero-Network Long-Range Binding & Conflict-Overwrite Episode Synthesizer for DCPA v6.
 
-Provides genuine long-horizon gradient pressure (> swa_window=64 patches, i.e., > 500-1300 bytes
-between definition/update and query) so `EpisodicSlotBank` actively learns sharp one-shot storage,
-cosine conflict overwrite correction, and exact retrieval instead of collapsing to `b_sink`.
+Provides genuine long-horizon gradient pressure (> swa_window=128 patches, i.e., > 780-1350 bytes
+between definition/update and query on T=2048) so `EpisodicSlotBank` actively learns sharp one-shot
+storage, cosine conflict overwrite correction, and exact retrieval instead of collapsing to `b_sink`.
 
-Generates two balanced episode families packed directly into `StaticGridBatch`:
+Generates two balanced episode families packed directly into `StaticGridBatch` (either full-batch
+for Gate 3 evaluation or smooth lane-level injection via `inject_episodic_lanes` during training):
   1. Long-Range Exact Binding: defines fresh OOV codenames/identifiers/rules (`mask=0`), inserts
-     long realistic prose/code filler exceeding SWA W=64, then queries exact recall (`mask=1`,
+     long realistic prose/code filler exceeding SWA W=128, then queries exact recall (`mask=1`,
      `3.0x` anchor weight on target bytes).
   2. Mid-Stream Conflict Overwrite: defines v1 (`mask=0`) -> long filler -> explicit UPDATE to v2
-     (`mask=0`, triggers in-place slot overwrite!) -> long filler -> queries updated v2 (`mask=1`,
-     `3.0x` anchor weight on v2 target bytes).
+     (`mask=0`, triggers in-place slot overwrite!) -> long filler (> W=128) -> queries updated v2
+     (`mask=1`, `3.0x` anchor weight on v2 target bytes).
 """
 
 from __future__ import annotations
@@ -104,13 +105,15 @@ def synthesize_episodic_document(
         fixed_len = len(hdr) + len(upd) + len(qry) + len(ans) + len(tail) + 2
         avail_filler = max(0, max_bytes - fixed_len)
         if avail_filler >= 40:
-            hi1 = min(avail_filler // 2, 680)
-            lo1 = min(460, hi1)
-            gap1 = rng.randint(lo1, hi1)
-            rem = avail_filler - gap1
-            hi2 = min(rem, 680)
-            lo2 = min(460, hi2)
+            # Place v1_new -> query gap strictly beyond W_swa=128 (~768B) on T=2048 so
+            # EpisodicSlotBank (not local SWA) must solve conflict-overwrite recall!
+            hi2 = min(int(avail_filler * 0.56), 920)
+            lo2 = 780 if hi2 >= 780 else max(20, int(hi2 * 0.75))
             gap2 = rng.randint(lo2, hi2)
+            rem1 = max(0, avail_filler - gap2)
+            hi1 = min(rem1, 740)
+            lo1 = 460 if hi1 >= 460 else max(20, int(hi1 * 0.65))
+            gap1 = rng.randint(lo1, hi1)
         else:
             gap1 = avail_filler // 2
             gap2 = avail_filler - gap1
@@ -131,8 +134,8 @@ def synthesize_episodic_document(
         tail = b".\n\x04"
         fixed_len = len(hdr) + len(qry) + len(ans) + len(tail) + 1
         avail_filler = max(0, max_bytes - fixed_len)
-        hi = min(avail_filler, 1100)
-        lo = min(560, hi)
+        hi = min(avail_filler, 1300)
+        lo = 820 if hi >= 920 else max(0, int(hi * 0.65))
         gap = rng.randint(lo, hi) if hi > 0 else 0
         _append(hdr, 0.0)
         if gap > 0:
@@ -181,7 +184,7 @@ def make_episodic_batch(
             lw[p, pos : pos + n] = torch.tensor(w_list, dtype=torch.float32)
             cur_doc += 1
             pos += n
-            # Pack 1 full-span episode per lane when T <= 2048 to maximize distance beyond SWA W=64
+            # Pack 1 full-span episode per lane when T <= 2048 to maximize distance beyond SWA W=128
             if T <= 2048:
                 break
 
@@ -189,4 +192,74 @@ def make_episodic_batch(
     return StaticGridBatch(x, doc_id, doc_start, doc_end, lw, meta)
 
 
-__all__ = ["synthesize_episodic_document", "make_episodic_batch"]
+def inject_episodic_lanes(
+    batch: StaticGridBatch,
+    mix_prob: float,
+    seed: int,
+    *,
+    force_overwrite: Optional[bool] = None,
+) -> StaticGridBatch:
+    """Smoothly inject episodic episodes into a small random subset of lanes (`<= 1` lane at `P=16, p=0.03`).
+
+    Replaces whole-batch synthetic shocks (which caused 2x grad-norm spikes and EMA patch-rate jolts)
+    with low-variance lane-level mixing while preserving the exact expected episodic lane fraction.
+    Uninjected lanes remain bit-identical natural language, and injected doc IDs are offset past the
+    batch max to guarantee strict multi-document isolation.
+    """
+    p_mix = float(mix_prob)
+    if p_mix <= 0.0:
+        return batch
+
+    P, T = int(batch.x_bytes.shape[0]), int(batch.x_bytes.shape[1])
+    if P <= 0 or T <= 0:
+        return batch
+
+    rng = random.Random(int(seed))
+    if p_mix >= 1.0:
+        n_rep = P
+    else:
+        expected = float(P) * p_mix
+        base_n = int(expected)
+        frac = expected - float(base_n)
+        n_rep = base_n + (1 if rng.random() < frac else 0)
+        if p_mix <= 0.25:
+            n_rep = min(n_rep, max(1, P // 4))
+        else:
+            n_rep = min(n_rep, P)
+
+    if n_rep <= 0:
+        return batch
+
+    ep = make_episodic_batch(n_rep, T, seed=int(seed) + 17, force_overwrite=force_overwrite)
+    if batch.x_bytes.device.type != "cpu":
+        ep = ep.to(batch.x_bytes.device)
+
+    x = batch.x_bytes.clone()
+    doc_id = batch.doc_id_byte.clone()
+    doc_start = batch.doc_start_byte.clone()
+    doc_end = batch.doc_end_byte.clone()
+    lw = batch.loss_weight.clone()
+
+    max_existing_id = int(doc_id.max().item()) if doc_id.numel() > 0 else -1
+    id_offset = max(max_existing_id + 1, 0)
+    ep_doc_id = torch.where(ep.doc_id_byte >= 0, ep.doc_id_byte + id_offset, ep.doc_id_byte)
+
+    chosen_lanes = rng.sample(range(P), n_rep)
+    for src_i, dst_lane in enumerate(chosen_lanes):
+        x[dst_lane] = ep.x_bytes[src_i]
+        doc_id[dst_lane] = ep_doc_id[src_i]
+        doc_start[dst_lane] = ep.doc_start_byte[src_i]
+        doc_end[dst_lane] = ep.doc_end_byte[src_i]
+        lw[dst_lane] = ep.loss_weight[src_i]
+
+    return StaticGridBatch(
+        x_bytes=x,
+        doc_id_byte=doc_id,
+        doc_start_byte=doc_start,
+        doc_end_byte=doc_end,
+        loss_weight=lw,
+        doc_meta=batch.doc_meta,
+    )
+
+
+__all__ = ["synthesize_episodic_document", "make_episodic_batch", "inject_episodic_lanes"]

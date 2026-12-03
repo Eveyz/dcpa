@@ -32,7 +32,7 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from data.episodic_mixer import make_episodic_batch
+from data.episodic_mixer import inject_episodic_lanes, make_episodic_batch
 from data.ragged_dataloader import build_static_grid_dataloader
 from dcpa.compile_utils import get_clean_state_dict
 from dcpa.interfaces import DCPAV6Config, StaticGridBatch
@@ -97,6 +97,26 @@ def wsd_lr_multiplier(step: int, total_steps: int, warmup_steps: int, decay_frac
     progress = min(1.0, float(step - decay_start) / float(max(1, total_steps - decay_start)))
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
     return float(min_ratio + (1.0 - min_ratio) * cosine)
+
+
+def wsd_episodic_mix_prob(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    decay_frac: float,
+    base_prob: float,
+    min_scale: float = 0.25,
+) -> float:
+    """Hold `base_prob` through warmup/stable phases; linearly cool to `min_scale * base_prob` in WSD decay."""
+    if base_prob <= 0.0:
+        return 0.0
+    decay_steps = max(1, int(round(total_steps * decay_frac)))
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return float(base_prob)
+    progress = min(1.0, float(step - decay_start) / float(max(1, total_steps - decay_start)))
+    scale = 1.0 - (1.0 - float(min_scale)) * progress
+    return float(base_prob) * scale
 
 
 def make_synthetic_batch(P: int, T: int, seed: int) -> StaticGridBatch:
@@ -357,14 +377,18 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     p_stats = model.count_parameters()
     state_kb = model.init_stream_state(1, device=device).state_bytes() / 1024.0
     if dist_ctx.is_primary:
-        loop_desc = (
-            f"Loop({len(cfg.prelude_layers)}+{len(cfg.core_layers)}xR{list(cfg.loop_step_choices)}, "
-            f"mean={cfg.mean_train_loop_steps:.2f}, tbptt={cfg.loop_bptt_steps}, deep_top0={cfg.loop_deep_top0_moe})"
-            if cfg.has_loop_core
-            else f"Flat({len(cfg.prelude_layers)}L)"
-        )
+        if cfg.has_loop_core:
+            loop_desc = (
+                f"Loop({len(cfg.prelude_layers)}+{len(cfg.core_layers)}xR{list(cfg.loop_step_choices)}, "
+                f"mean={cfg.mean_train_loop_steps:.2f}, tbptt={cfg.loop_bptt_steps}, deep_top0={cfg.loop_deep_top0_moe})"
+            )
+        elif len(cfg.coda_layers) > 0:
+            mid_tag = "+Ep+" if cfg.use_episodic_bank else "+"
+            loop_desc = f"Hybrid({len(cfg.prelude_layers)}L{mid_tag}{len(cfg.coda_layers)}L)"
+        else:
+            loop_desc = f"Flat({len(cfg.prelude_layers)}L)"
         ep_desc = (
-            f"Episodic({cfg.ep_num_slots}x{cfg.ep_dv}, C={cfg.ep_chunk_size}, m={cfg.ep_writes_per_chunk}, mix={episodic_mix_prob:.2f})"
+            f"Episodic({cfg.ep_num_slots}x{cfg.ep_dv}, C={cfg.ep_chunk_size}, m={cfg.ep_writes_per_chunk}, lane_mix={episodic_mix_prob:.3f})"
             if cfg.use_episodic_bank
             else "Episodic=OFF"
         )
@@ -391,6 +415,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     use_real_data = (not args.smoke) and train_bin.exists() and train_idx.exists()
 
     ep_seed_counter = [0]
+    current_step_ref = [start_step]
     mix_rng = _py_random.Random(args.seed + 7777 + dist_ctx.rank * 997)
 
     if use_real_data:
@@ -434,24 +459,29 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         def next_batch_cpu() -> StaticGridBatch:
             nonlocal train_iter, replay_iter
             r_draw = mix_rng.random()
-            if episodic_mix_prob > 0.0 and r_draw < episodic_mix_prob:
-                ep_seed_counter[0] += 1
-                return make_episodic_batch(
-                    cfg.grid_lanes,
-                    cfg.grid_bytes,
-                    seed=args.seed + 31337 + dist_ctx.rank * 10007 + ep_seed_counter[0],
-                )
-            if replay_iter is not None and replay_loader is not None and r_draw < (episodic_mix_prob + replay_prob):
+            if replay_iter is not None and replay_loader is not None and r_draw < replay_prob:
                 try:
-                    return next(replay_iter)
+                    batch = next(replay_iter)
                 except StopIteration:
                     replay_iter = iter(replay_loader)
-                    return next(replay_iter)
-            try:
-                return next(train_iter)
-            except StopIteration:
-                train_iter = iter(train_loader)
-                return next(train_iter)
+                    batch = next(replay_iter)
+            else:
+                try:
+                    batch = next(train_iter)
+                except StopIteration:
+                    train_iter = iter(train_loader)
+                    batch = next(train_iter)
+            eff_ep_prob = wsd_episodic_mix_prob(
+                current_step_ref[0], total_steps, warmup_steps, decay_frac, episodic_mix_prob
+            )
+            if eff_ep_prob > 0.0:
+                ep_seed_counter[0] += 1
+                batch = inject_episodic_lanes(
+                    batch,
+                    eff_ep_prob,
+                    seed=args.seed + 31337 + dist_ctx.rank * 10007 + ep_seed_counter[0],
+                )
+            return batch
 
         val_exists = val_bin.exists() and val_idx.exists()
         if val_exists:
@@ -474,13 +504,20 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
         def next_batch_cpu() -> StaticGridBatch:
             step_counter[0] += 1
-            if episodic_mix_prob > 0.0 and mix_rng.random() < episodic_mix_prob:
-                return make_episodic_batch(
-                    cfg.grid_lanes, cfg.grid_bytes, args.seed + dist_ctx.rank * 100003 + step_counter[0]
-                )
-            return make_synthetic_batch(
+            batch = make_synthetic_batch(
                 cfg.grid_lanes, cfg.grid_bytes, args.seed + dist_ctx.rank * 100003 + step_counter[0]
             )
+            eff_ep_prob = wsd_episodic_mix_prob(
+                current_step_ref[0], total_steps, warmup_steps, decay_frac, episodic_mix_prob
+            )
+            if eff_ep_prob > 0.0:
+                ep_seed_counter[0] += 1
+                batch = inject_episodic_lanes(
+                    batch,
+                    eff_ep_prob,
+                    seed=args.seed + 31337 + dist_ctx.rank * 10007 + ep_seed_counter[0],
+                )
+            return batch
 
         def val_iter_fn():
             for i in range(2):
@@ -529,8 +566,10 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         last_out = None
 
         for micro in range(grad_accum):
+            current_step_ref[0] = step
             batch_dev = prefetcher.pop_or_fetch(next_batch_cpu)
             if micro + 1 < grad_accum or step + 1 < total_steps:
+                current_step_ref[0] = step if (micro + 1 < grad_accum) else (step + 1)
                 prefetcher.prefetch(next_batch_cpu)
 
             # DDP-synchronized random loop depth R (identical across all ranks!)

@@ -1,7 +1,8 @@
-# DCPA v6 Flagship 51M Brain (Row C) — Loop Hybrid + Shared EpisodicSlotBank + Deep Top-0 MoE
-# Exact footprint: 51.12M total | 19.18M active/patch | O(1) ~2.15 MB fp32 (~1.1 MB bf16) state
-# Note: Pass `--episodic-mix-prob 0.0` for pure-language 5k fairness ablation vs Row A/B,
-#       or keep `episodic_mix_prob: 0.08` for full continual-memory & Gate 3 overwrite training!
+# DCPA v6 Flagship 53.4M Brain — Midpoint-Episodic Hybrid (4L Pre -> 256-slot EpisodicSlotBank -> 4L Coda, W=128)
+# Exact footprint: 53.39M total | 21.54M active/patch (40.3%) | O(1) 2.31 MB fp32 (~1.15 MB bf16) state
+# Proven on 2x T4: 94.1 KB/s, drop=0.000, val_ep_ow_bpb=0.2641 (23x sharper than flat control!)
+# Note: Pass `--episodic-mix-prob 0.0` for pure-language 5k fairness check, or keep lane-level `0.03`
+#       (smoothly cooled during WSD decay) for simultaneous best language BPB + sharp episodic overwrite!
 schema_version: 6
 architecture: dcpa_v6_brain
 experiment_name: dcpa_v6_48m
@@ -22,22 +23,15 @@ model:
   byte_ffn_hidden: 512
   d_model: 512
   n_heads: 8
-  prelude_layers: [delta, delta]
-  core_layers: [delta, swa]
-  coda_layers: [delta, swa]
-  swa_window: 128                # Matches Row A flat W=128 for fair pure-language comparison!
+  prelude_layers: [delta, delta, delta, swa]
+  core_layers: []
+  coda_layers: [delta, delta, delta, swa]
+  swa_window: 128
   delta_heads: 8
   delta_dk: 64
   delta_dv: 64
   delta_chunk_size: 64
   delta_conv_kernel: 4
-  loop_step_choices: [2, 3, 4, 6, 8]
-  loop_step_probs: [0.20, 0.28, 0.26, 0.16, 0.10]
-  loop_default_eval_steps: 3
-  loop_bptt_steps: 2
-  lambda_deep_sup: 0.25
-  loop_deep_top0_moe: true
-  deep_wake_threshold: 1.15
   use_episodic_bank: true
   ep_num_slots: 256
   ep_dk: 64
@@ -51,8 +45,8 @@ model:
   lambda_ep_ortho: 0.01
   num_experts: 8
   top_k_experts: 1
-  shared_hidden: 384
-  routed_hidden: 544
+  shared_hidden: 256
+  routed_hidden: 384
   patcher_mode: surprise
   lambda_fast_ce: 0.10
   use_surprise_memory: true

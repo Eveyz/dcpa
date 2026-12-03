@@ -1,5 +1,5 @@
-# DCPA v6 Ablation Row B (Loop Hybrid Only) — Huginn Loop Core + Deep-Loop Top-0 MoE (Episodic OFF)
-# Exact footprint: 50.86M total | 18.92M active/patch | 2L Pre + 2L Core x R[1..4] + 2L Coda | 2.0 MB fp32 state
+# DCPA v6 Optional Loop Research Preset — Ouro Loop Core + Deep-Loop Top-0 MoE (Episodic OFF)
+# Exact footprint: 53.22M total | 19.38M active/patch | 2L Pre + 2L Core x R[2..8] + 2L Coda | W=128 | 2.98 MB fp32 state
 schema_version: 6
 architecture: dcpa_v6_loop_only
 experiment_name: dcpa_v6_48m_loop

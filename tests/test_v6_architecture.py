@@ -29,12 +29,12 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from data.episodic_mixer import make_episodic_batch
+from data.episodic_mixer import inject_episodic_lanes, make_episodic_batch
 from dcpa import DCPAModelV6, DCPAV6Config, PluginExpertPack, StaticGridBatch, sample_loop_steps_for_step
 from dcpa.chat_v6 import O1ChatSession, load_v6_model
 from dcpa.modules.episodic_bank import EpisodicSlotBank
 from dcpa.modules.moe import DecoupledMoE
-from train.train_v6 import V6_PRESETS, load_v6_config_from_yaml
+from train.train_v6 import V6_PRESETS, load_v6_config_from_yaml, wsd_episodic_mix_prob
 
 
 def _make_batch(P: int, T: int, seed: int = 123, two_docs: bool = True) -> StaticGridBatch:
@@ -69,8 +69,19 @@ def test_v6_presets_and_yaml_configs():
         if cfg.use_episodic_bank:
             assert cfg.grid_segs % cfg.ep_chunk_size == 0
 
+    # Canonical flagship presets use Midpoint-Episodic Hybrid (N/2 Pre -> EpisodicSlotBank -> N/2 Coda, W=128)
+    for fn in (DCPAV6Config.v6_22m, DCPAV6Config.v6_48m, DCPAV6Config.v6_200m, DCPAV6Config.v6_500m):
+        c_flag = fn()
+        assert not c_flag.has_loop_core
+        assert len(c_flag.prelude_layers) == len(c_flag.coda_layers) >= 4
+        assert c_flag.use_episodic_bank is True
+        assert c_flag.swa_window == 128
+    assert DCPAV6Config.v6_48m_flat_ep() == DCPAV6Config.v6_48m()
+    assert DCPAV6Config.v6_48m_loop().has_loop_core is True
+
     # Meta-device parameter verification across all presets (fast, zero RAM!)
     with torch.device("meta"):
+        p_22 = DCPAModelV6(DCPAV6Config.v6_22m()).count_parameters()["trainable_total"]
         p_flat = DCPAModelV6(DCPAV6Config.v6_48m_flat()).count_parameters()["trainable_total"]
         p_flat_ep = DCPAModelV6(DCPAV6Config.v6_48m_flat_ep()).count_parameters()["trainable_total"]
         p_loop = DCPAModelV6(DCPAV6Config.v6_48m_loop()).count_parameters()["trainable_total"]
@@ -78,10 +89,11 @@ def test_v6_presets_and_yaml_configs():
         p_200 = DCPAModelV6(DCPAV6Config.v6_200m()).count_parameters()
         p_500 = DCPAModelV6(DCPAV6Config.v6_500m()).count_parameters()
 
+    assert 21_500_000 <= p_22 <= 24_000_000
     assert 52_000_000 <= p_flat <= 54_500_000
     assert 52_000_000 <= p_flat_ep <= 54_500_000
     assert 52_000_000 <= p_loop <= 54_500_000
-    assert 52_000_000 <= p_full <= 54_500_000
+    assert p_full == p_flat_ep
     assert 200_000_000 <= p_200["trainable_total"] <= 230_000_000
     assert p_200["active_avg_per_patch"] / p_200["trainable_total"] < 0.30
     assert 490_000_000 <= p_500["trainable_total"] <= 525_000_000
@@ -520,13 +532,48 @@ def test_episodic_mixer_and_ddp_step_sync():
     assert 6 in r_a and 8 in r_a, f"Heavy-tailed loop sampler must visit R=6 and R=8 tails; saw {set(r_a)}"
     assert 3.4 <= (sum(r_a) / len(r_a)) <= 4.3
 
-    # Verify episodic mixer places high-weight 3.0x targets well beyond SWA W=64 (~384B+)
+    # Verify episodic mixer places high-weight 3.0x overwrite targets strictly beyond SWA W=128 (~768B+)
     ep_batch = make_episodic_batch(grid_lanes=4, grid_bytes=2048, seed=101, force_overwrite=True)
     assert ep_batch.x_bytes.shape == (4, 2048)
     for p in range(4):
         anchor_pos = torch.where(ep_batch.loss_weight[p] >= 2.5)[0]
         assert anchor_pos.numel() >= 8
-        assert int(anchor_pos[0].item()) > 800, f"Overwrite query should sit well beyond SWA W=64, got {anchor_pos[0].item()}"
+        raw_str = bytes(ep_batch.x_bytes[p].tolist())
+        upd_idx = raw_str.find(b"[UPDATE]")
+        assert upd_idx > 400
+        assert int(anchor_pos[0].item()) - upd_idx > 800, (
+            f"Overwrite [UPDATE] -> answer gap must exceed SWA W=128 (~768B), got {int(anchor_pos[0].item()) - upd_idx}"
+        )
+
+    # Verify smooth lane-level episodic injection (`P=16, mix_prob=0.03`):
+    #   - at most 1 lane replaced per step (eliminates whole-batch grad/EMA shock!)
+    #   - uninjected lanes stay bit-identical; injected doc_id strictly exceeds original max ID
+    base_b = _make_batch(P=16, T=2048, seed=77, two_docs=True)
+    assert inject_episodic_lanes(base_b, mix_prob=0.0, seed=1) is base_b
+    max_orig_doc = int(base_b.doc_id_byte.max().item())
+    total_injected = 0
+    for s in range(200):
+        mixed = inject_episodic_lanes(base_b, mix_prob=0.03, seed=5000 + s)
+        changed = [p for p in range(16) if not torch.equal(mixed.x_bytes[p], base_b.x_bytes[p])]
+        assert len(changed) <= 1, f"P=16, p=0.03 should replace <= 1 lane/step, got {len(changed)}"
+        total_injected += len(changed)
+        for p in range(16):
+            if p not in changed:
+                assert torch.equal(mixed.x_bytes[p], base_b.x_bytes[p])
+                assert torch.equal(mixed.doc_id_byte[p], base_b.doc_id_byte[p])
+                assert torch.equal(mixed.loss_weight[p], base_b.loss_weight[p])
+            else:
+                valid_ids = mixed.doc_id_byte[p][mixed.doc_id_byte[p] >= 0]
+                assert valid_ids.numel() > 0 and int(valid_ids.min().item()) > max_orig_doc
+    assert 65 <= total_injected <= 130, f"Expected ~96 injected lanes over 200 steps (E=0.48/step), got {total_injected}"
+
+    # Verify WSD cooldown smoothly lowers episodic mix rate during the final decay window
+    assert wsd_episodic_mix_prob(0, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)
+    assert wsd_episodic_mix_prob(4000, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)
+    mid_cool = wsd_episodic_mix_prob(4550, 5000, 400, 0.18, 0.03)
+    end_cool = wsd_episodic_mix_prob(5000, 5000, 400, 0.18, 0.03)
+    assert 0.0075 < mid_cool < 0.03
+    assert end_cool == pytest.approx(0.03 * 0.25)
 
 
 def test_train_v6_smoke_chat_and_two_rank_gloo_ddp(tmp_path):

@@ -1,5 +1,5 @@
-# DCPA v6 Ablation Row A+Ep — Exact 8L Flat (W=128) + Midpoint 256-slot EpisodicSlotBank
-# Exact footprint: 53.39M total | 21.54M active/patch | 4L Pre -> EpisodicBank -> 4L Coda
+# DCPA v6 5k Ablation Alias (`v6_48m_flat_ep` == canonical flagship `v6_48m`)
+# Exact footprint: 53.39M total | 21.54M active/patch | 4L Pre -> 256-slot EpisodicSlotBank -> 4L Coda | 2.31 MB fp32 state
 schema_version: 6
 architecture: dcpa_v6_flat_episodic
 experiment_name: dcpa_v6_48m_flat_ep

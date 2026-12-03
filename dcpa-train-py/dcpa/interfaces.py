@@ -1,11 +1,12 @@
-"""Canonical configuration and frozen data/state contracts for DCPA v6 (Brain-Native Loop Hybrid).
+"""Canonical configuration and frozen data/state contracts for DCPA v6 (Midpoint-Episodic Hybrid + Unified Surprise).
 
 First-principles cognitive architecture built on 4 hardware-native, strictly O(1)-state primitives:
   1. Local Byte Encoder/Decoder (`W_byte=32` SDPA) + Unified Causal Reflex Surprise (`s_t`) Patcher
-  2. Three-Band Loop Hybrid Cortex (`Prelude + SharedCore x R + Coda`, 3:1/2:1 DeltaNet+SWA, Huginn TBPTT)
-  3. Lightweight Shared `EpisodicSlotBank` (`C_ep=64`, cosine conflict overwrite, multi-hop read-only queries)
-  4. Surprise-Adaptive `DecoupledMoE` (regular `Top-1->Top-2`, deep-loop `r>=2` low-surprise `Top-0` Shared-Only,
-     plus hot-mountable zero-drift Additive Dead-Zone sleep/domain plugins)
+  2. Canonical Midpoint-Episodic Hybrid Cortex (`N/2 Prelude -> Shared EpisodicSlotBank -> N/2 Coda`,
+     3:1 DeltaNet+SWA `W=128`, plus optional `SharedCore x R` Loop Hybrid research preset)
+  3. Lightweight Shared `EpisodicSlotBank` (`C_ep=64`, cosine conflict overwrite, hit-LRU refresh)
+  4. Surprise-Adaptive `DecoupledMoE` (zero-sync static-bucket BMM / `F.grouped_mm`, `Top-1->Top-2`
+     with optional deep-loop `Top-0`, plus hot-mountable zero-drift Additive Dead-Zone sleep plugins)
 
 Preserves 100% compatibility with existing `.bin` / `.idx` (`<QIBBBB`) / `.loss_mask.bin` shards.
 """
@@ -90,14 +91,15 @@ class DCPAV6Config:
     n_dec_layers: int = 2
     byte_ffn_hidden: int = 512
 
-    # Three-Band Loop Hybrid Backbone (`prelude` -> `core x R` -> `coda`)
-    # Each entry is `"delta"` (GatedDeltaNetLayer) or `"swa"` (SlidingWindowBackboneLayer).
+    # Hybrid Cortex (`prelude` -> Shared EpisodicSlotBank -> optional `core x R` -> `coda`)
+    # Canonical flagship uses Midpoint-Episodic Hybrid (`N/2 Prelude -> EpisodicSlotBank -> N/2 Coda`,
+    # `core_layers=()`, 3:1 DeltaNet:SWA, `W_swa=128`); `core_layers` stays available for Loop research.
     d_model: int = 512
     n_heads: int = 8
-    prelude_layers: tuple[str, ...] = ("delta", "delta")
-    core_layers: tuple[str, ...] = ("delta", "swa")
-    coda_layers: tuple[str, ...] = ("delta", "swa")
-    swa_window: int = 128  # Matches flat 8L exact local attention window (384 % 128 == 0)
+    prelude_layers: tuple[str, ...] = ("delta", "delta", "delta", "swa")
+    core_layers: tuple[str, ...] = ()
+    coda_layers: tuple[str, ...] = ("delta", "delta", "delta", "swa")
+    swa_window: int = 128  # Exact local attention window (384 % 128 == 0, 768 % 128 == 0)
 
     # Gated DeltaNet settings (O(1) fast associative weights, Tensor-Core chunk WY)
     delta_heads: int = 8
@@ -137,8 +139,8 @@ class DCPAV6Config:
     # Decoupled Base MoE (1 Shared + E Routed, aux-loss-free b_bal) + Additive Dead-Zone Plugins
     num_experts: int = 8
     top_k_experts: int = 1
-    shared_hidden: int = 384
-    routed_hidden: int = 512
+    shared_hidden: int = 256
+    routed_hidden: int = 384
     router_bias_lr: float = 1e-2
     router_logit_min: float = -4.0
     plugin_top_k: int = 2
@@ -310,7 +312,7 @@ class DCPAV6Config:
 
     @classmethod
     def v6_22m(cls) -> DCPAV6Config:
-        """DCPA v6 22M PoC preset (fast local MPS / Colab T4 validation)."""
+        """DCPA v6 22M PoC preset (Midpoint-Episodic Hybrid: 4L Pre + 128-slot Bank + 4L Coda, `22.79M`)."""
         return cls(
             grid_lanes=32,
             grid_bytes=1024,
@@ -323,19 +325,20 @@ class DCPAV6Config:
             byte_ffn_hidden=384,
             d_model=384,
             n_heads=6,
-            prelude_layers=("delta", "delta"),
-            core_layers=("delta", "swa"),
-            coda_layers=("delta", "swa"),
-            swa_window=64,
+            prelude_layers=("delta", "delta", "delta", "swa"),
+            core_layers=(),
+            coda_layers=("delta", "delta", "delta", "swa"),
+            swa_window=128,
             delta_heads=6,
             delta_dk=64,
             delta_dv=64,
             delta_chunk_size=64,
             delta_conv_kernel=4,
+            use_episodic_bank=True,
             num_experts=4,
             top_k_experts=1,
-            shared_hidden=256,
-            routed_hidden=512,
+            shared_hidden=192,
+            routed_hidden=384,
             ep_num_slots=128,
             ep_dk=64,
             ep_dv=128,
@@ -346,7 +349,7 @@ class DCPAV6Config:
 
     @classmethod
     def v6_48m_flat(cls) -> DCPAV6Config:
-        """Row A Control: Exact v5-surprise 53.1M flat 8L baseline inside v6 codebase."""
+        """Row A Control: Exact 8L Flat (`53.12M`, `W=128`, Episodic OFF) baseline inside v6 codebase."""
         return cls(
             grid_lanes=64,
             grid_bytes=2048,
@@ -377,8 +380,8 @@ class DCPAV6Config:
         )
 
     @classmethod
-    def v6_48m_flat_ep(cls) -> DCPAV6Config:
-        """Row A+Ep Control: Exact 8L Flat (W=128) + Midpoint 256-slot EpisodicSlotBank (`53.4M`)."""
+    def v6_48m(cls) -> DCPAV6Config:
+        """Flagship 53.4M DCPA v6 Brain: Midpoint-Episodic Hybrid (4L Pre -> 256-slot Bank -> 4L Coda, W=128)."""
         return cls(
             grid_lanes=64,
             grid_bytes=2048,
@@ -414,8 +417,13 @@ class DCPAV6Config:
         )
 
     @classmethod
+    def v6_48m_flat_ep(cls) -> DCPAV6Config:
+        """Backward-compatible alias for canonical `v6_48m` (Midpoint-Episodic Hybrid, `53.39M`)."""
+        return cls.v6_48m()
+
+    @classmethod
     def v6_48m_loop(cls) -> DCPAV6Config:
-        """Row B Ablation: ~53.2M parameter- & SWA-matched Loop Hybrid (no EpisodicSlotBank)."""
+        """Optional Loop Research Preset: ~53.2M parameter- & SWA-matched Ouro Loop Hybrid (2L+2LxR+2L)."""
         return cls(
             grid_lanes=64,
             grid_bytes=2048,
@@ -452,22 +460,8 @@ class DCPAV6Config:
         )
 
     @classmethod
-    def v6_48m(cls) -> DCPAV6Config:
-        """Row C Flagship 53M Brain: Loop Hybrid + Shared EpisodicSlotBank + Deep Top-0 MoE."""
-        base = cls.v6_48m_loop().to_dict()
-        base.update(
-            use_episodic_bank=True,
-            ep_num_slots=256,
-            ep_dk=64,
-            ep_dv=192,
-            ep_chunk_size=64,
-            ep_writes_per_chunk=2,
-        )
-        return cls(**base)
-
-    @classmethod
     def v6_200m(cls) -> DCPAV6Config:
-        """200M Scale-Up (SM80+ BF16 F.grouped_mm): 9 unique layers (3L Pre + 3L Core x R + 3L Coda), E=16."""
+        """200M Scale-Up (SM80+ BF16 F.grouped_mm): 12L Midpoint-Episodic Hybrid (6L Pre + 512-slot Bank + 6L Coda, E=16, `219.1M`)."""
         return cls(
             grid_lanes=32,
             grid_bytes=4096,
@@ -480,21 +474,15 @@ class DCPAV6Config:
             byte_ffn_hidden=768,
             d_model=768,
             n_heads=12,
-            prelude_layers=("delta", "delta", "swa"),
-            core_layers=("delta", "delta", "swa"),
-            coda_layers=("delta", "delta", "swa"),
+            prelude_layers=("delta", "delta", "delta", "swa", "delta", "delta"),
+            core_layers=(),
+            coda_layers=("delta", "swa", "delta", "delta", "delta", "swa"),
             swa_window=128,
             delta_heads=12,
             delta_dk=64,
             delta_dv=64,
             delta_chunk_size=64,
             delta_conv_kernel=4,
-            loop_step_choices=(2, 3, 4, 6, 8),
-            loop_step_probs=(0.20, 0.28, 0.26, 0.16, 0.10),
-            loop_default_eval_steps=3,
-            loop_bptt_steps=2,
-            lambda_deep_sup=0.25,
-            loop_deep_top0_moe=True,
             use_episodic_bank=True,
             ep_num_slots=512,
             ep_dk=64,
@@ -503,14 +491,14 @@ class DCPAV6Config:
             ep_writes_per_chunk=2,
             num_experts=16,
             top_k_experts=1,
-            shared_hidden=512,
-            routed_hidden=512,
+            shared_hidden=384,
+            routed_hidden=384,
             lr=4e-4,
         )
 
     @classmethod
     def v6_500m(cls) -> DCPAV6Config:
-        """500M Flagship (SM80+ BF16 F.grouped_mm): 11 unique layers (4L Pre + 3L Core x R + 4L Coda), E=16."""
+        """500M Flagship (SM80+ BF16 F.grouped_mm): 16L Midpoint-Episodic Hybrid (8L Pre + 512-slot Bank + 8L Coda, E=16, `517.5M`)."""
         return cls(
             grid_lanes=32,
             grid_bytes=4096,
@@ -523,21 +511,15 @@ class DCPAV6Config:
             byte_ffn_hidden=1024,
             d_model=1024,
             n_heads=16,
-            prelude_layers=("delta", "delta", "delta", "swa"),
-            core_layers=("delta", "delta", "swa"),
-            coda_layers=("delta", "delta", "delta", "swa"),
+            prelude_layers=("delta", "delta", "delta", "swa", "delta", "delta", "delta", "swa"),
+            core_layers=(),
+            coda_layers=("delta", "delta", "delta", "swa", "delta", "delta", "delta", "swa"),
             swa_window=128,
             delta_heads=16,
             delta_dk=64,
             delta_dv=64,
             delta_chunk_size=64,
             delta_conv_kernel=4,
-            loop_step_choices=(2, 3, 4, 6, 8),
-            loop_step_probs=(0.20, 0.28, 0.26, 0.16, 0.10),
-            loop_default_eval_steps=3,
-            loop_bptt_steps=2,
-            lambda_deep_sup=0.25,
-            loop_deep_top0_moe=True,
             use_episodic_bank=True,
             ep_num_slots=512,
             ep_dk=64,
@@ -546,8 +528,8 @@ class DCPAV6Config:
             ep_writes_per_chunk=2,
             num_experts=16,
             top_k_experts=1,
-            shared_hidden=768,
-            routed_hidden=768,
+            shared_hidden=512,
+            routed_hidden=512,
             lr=3e-4,
         )
 

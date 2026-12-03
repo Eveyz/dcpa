@@ -1,5 +1,5 @@
-# DCPA v6 22M PoC — Loop Hybrid + Shared EpisodicSlotBank + Deep Top-0 MoE
-# Exact footprint: 21.30M total | ~11.49M active/patch | O(1) ~1.56 MB fp32 (~0.8 MB bf16) state
+# DCPA v6 22M PoC — Midpoint-Episodic Hybrid (4L Pre -> 128-slot EpisodicSlotBank -> 4L Coda, W=128)
+# Exact footprint: 22.79M total | 13.06M active/patch | O(1) 1.63 MB fp32 (~0.8 MB bf16) state
 schema_version: 6
 architecture: dcpa_v6_brain
 experiment_name: dcpa_v6_22m
@@ -20,21 +20,15 @@ model:
   byte_ffn_hidden: 384
   d_model: 384
   n_heads: 6
-  prelude_layers: [delta, delta]
-  core_layers: [delta, swa]
-  coda_layers: [delta, swa]
-  swa_window: 64
+  prelude_layers: [delta, delta, delta, swa]
+  core_layers: []
+  coda_layers: [delta, delta, delta, swa]
+  swa_window: 128
   delta_heads: 6
   delta_dk: 64
   delta_dv: 64
   delta_chunk_size: 64
   delta_conv_kernel: 4
-  loop_step_choices: [1, 2, 3, 4, 6, 8]
-  loop_step_probs: [0.18, 0.32, 0.28, 0.14, 0.05, 0.03]
-  loop_default_eval_steps: 3
-  loop_bptt_steps: 2
-  loop_deep_top0_moe: true
-  deep_wake_threshold: 1.15
   use_episodic_bank: true
   ep_num_slots: 128
   ep_dk: 64
@@ -48,8 +42,8 @@ model:
   lambda_ep_ortho: 0.01
   num_experts: 4
   top_k_experts: 1
-  shared_hidden: 256
-  routed_hidden: 512
+  shared_hidden: 192
+  routed_hidden: 384
   patcher_mode: surprise
   lambda_fast_ce: 0.10
   use_surprise_memory: true
@@ -62,7 +56,7 @@ model:
 
 data:
   idx_format: "<QIBBBB"
-  episodic_mix_prob: 0.08
+  episodic_mix_prob: 0.03
 
 hardware:
   amp: auto

@@ -1,5 +1,5 @@
-# DCPA v6 5k Ablation Alias (`v6_48m_flat_ep` == canonical flagship `v6_48m`)
-# Exact footprint: 53.39M total | 21.54M active/patch | 4L Pre -> 256-slot EpisodicSlotBank -> 4L Coda | 2.31 MB fp32 state
+# DCPA v6 Route A Ablation Control (`v6_48m_flat_ep`) — Midpoint-Episodic Hybrid (4L Pre -> 256-slot Ep -> 4L Coda)
+# Exact footprint: 53.39M total | 21.54M active/patch (40.3%) | O(1) 2.31 MB fp32 state | Proven 5k 2xT4: val_bpb=1.5496, ow=0.9076 @ 91.5 KB/s
 schema_version: 6
 architecture: dcpa_v6_flat_episodic
 experiment_name: dcpa_v6_48m_flat_ep

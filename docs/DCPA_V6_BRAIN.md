@@ -1,10 +1,10 @@
-# DCPA v6 — Brain-Native Midpoint-Episodic Hybrid + Unified Surprise
+# DCPA v6 — Brain-Native True Ouro Loop + Midpoint EpisodicSlotBank + Unified Surprise
 
 Branch: `feat/dcpa-v6-brain`
 
-> **First-Principles Synthesis (Backed by 2×T4 Ablation Data)**: Combines v5's hardware-native O(1) parallel cortex (`~94 KB/s` on 2×T4, `0` custom Triton kernels) with a **Midpoint Shared `EpisodicSlotBank`** (`N/2 Prelude → 256/512-slot Bank → N/2 Coda`, `W_swa = 128`, cosine conflict overwrite + hit-LRU refresh) and **lane-level smoothed episodic injection** (`inject_episodic_lanes` + WSD cooldown) for simultaneous best-in-class pure language modeling AND `23×` sharper one-shot conflict-overwrite recall (`val_ep_ow_bpb = 0.2641` vs `6.0597` flat control!). Optional `SharedCore × R` Ouro recurrent thinking (`v6_48m_loop`) remains intact as a research preset. All Route-2 Transformer grafting baggage is removed (v5 remains preserved on `feat/dcpa-v5-surprise`).
+> **First-Principles Synthesis (Proven on 2×T4 Head-to-Head Ablation)**: Combines hardware-native O(1) parallel cortex (`0` custom Triton kernels, zero-sync static-bucket / `F.grouped_mm` MoE with `drop = 0.000`) with a **True Ouro Full-BPTT Recurrent Depth Core** (`Prelude → Shared EpisodicSlotBank → SharedCore × 4 → Coda`, `W_swa = 128`, unbiased multi-depth exit supervision, full MoE capacity) and **lane-level smoothed episodic mixing + WSD cooldown**. Proven on identical 53M / 5k-step / 5 GB runs to beat BOTH Route A (`4L+Ep+4L`: `1.5496`, `ow=0.9076`) AND pure-language 8L Flat (`1.5431`, `ow=6.06`) simultaneously: **`val_bpb = 1.5389`** with strictly monotonic test-time thinking **`R1=1.5532 → R2=1.5426 → R3=1.5394 → R4=1.5389`** and **`val_ep_ow_bpb = 0.7367`** strictly beyond `W_swa = 128`!
 
-## Canonical Flagship Architecture (`Midpoint-Episodic Hybrid`)
+## Canonical Flagship Architecture (`True Ouro + Midpoint Episodic`)
 
 ```text
 Raw UTF-8 Bytes (V=256, zero tokenizer)
@@ -13,65 +13,68 @@ Raw UTF-8 Bytes (V=256, zero tokenizer)
 LocalByteEncoder (W_byte=32 SDPA) ──► Causal Reflex Surprise s_t = -log p_fast(x_t | x_{<t}) (detached vocab)
    │  Dynamic Byte Patching (~6x compression, surprise-weighted pool-in + end-byte anchor, exact cap=16)
    ▼
-Prelude (N/2 layers, 3:1 DeltaNet + SWA W=128) ──► Deep Midpoint Representation x_pre
-   │                                                  │
-   │                                                  ▼ (Written ONCE per C_ep=64 chunk, Top-2 salient)
-   │                                      ┌───────────────────────────────┐
-   │                                      │ Shared EpisodicSlotBank (O(1))│ ◄── Cosine conflict overwrite (sim>=0.82)
-   │                                      │ 256/512 slots, hit-LRU refresh│     One-shot exact recall & corrections
-   │                                      └──────────────┬────────────────┘
-   ▼                                                     │ (Read-only causal cross-attention injection)
-   └────────────────────────► h_mid = x_pre + gate · EpRead(x_pre) ◄────────┘
+Prelude (3L at 22M/48M/200M, 4L 3:1 at 500M, ending in SWA W=128) ──► Deep Anchor x_pre
+   │                                                                      │
+   │                                                                      ▼ (Written ONCE per C_ep=64 chunk, Top-2)
+   │                                                          ┌───────────────────────────────┐
+   │                                                          │ Shared EpisodicSlotBank (O(1))│ ◄── Cosine overwrite (0.82)
+   │                                                          │ 128/256/512 slots, hit-LRU    │     One-shot exact recall
+   │                                                          └──────────────┬────────────────┘
+   ▼                                                                         │ (Multi-hop read-only query in EVERY loop!)
+╔════════════════════════════════════════════════════════════════════════════▼══════════════╗
+║   True Ouro SharedCore × R (2L at 22M/48M, 3L at 200M, 4L 3:1 at 500M; R_train = 4)      ║
+║   • Anchor input injection + contractive damped residual: h_{r} = h_{r-1} + tanh(s)·Δh   ║
+║   • True Full BPTT across all R=4 loops (loop_bptt_steps=4, zero gradient truncation!)   ║
+║   • Unbiased Ouro multi-depth exit supervision (r=4 @ 0.70 + DDP random r_aux∈1..3 @ 0.30)║
+║   • Full Surprise-Adaptive MoE on every loop (no 72% Top-0 starvation; drop = 0.000)     ║
+║   • Per-loop O(1) state: controllable depth R=1..4 (+ stable extrapolation to R=6)       ║
+╚════════════════════════════════════════════╤══════════════════════════════════════════════╝
+   ▲                                         │ (500M: 12L -> 16L -> 20L -> 24L effective depth!)
+   └─────────────────────────────────────────┘ (Infer: --think-steps 2 fast / 4 deep + --auto-ponder)
    │
    ▼
-Coda (N/2 layers, 3:1 DeltaNet + SWA W=128, untied MoE) ──► Rich full-capacity decoding of retrieved slots!
+Coda (3L at 22M/48M/200M, 4L 3:1 at 500M, untied MoE) ──► Rich full-capacity synthesis
    │
    ▼
 LocalByteDecoder (W_byte=32 SDPA, weight-tied) ──► Next-byte logits
 ```
 
-> **Optional Research Preset (`v6_48m_loop`)**: Inserts weight-tied `SharedCore × R` (`Ouro` damped residual + depth `R-1` auxiliary supervision + bounded cosine soft-ramp `Top-0` MoE) between `EpisodicSlotBank` and `Coda`, controlled via `core_layers` and `--think-steps R` / `--auto-ponder`.
-
 ### Key Architectural Invariants
 1. **Window & Chunk Alignment (`W_swa = 128`, `delta_chunk = ep_chunk = 64`)**:
-   - Within 128 patches (~768 bytes), `SWA (W=128)` provides crisp exact local attention.
-   - Beyond 64–128 patches, `EpisodicSlotBank` flushes chunk-boundary Top-`m` (`m=2`) entries with cosine conflict overwrite (`sim >= 0.82`) and zero-sandwich `q_pre` access-based LRU hit refresh (`hit_sim >= 0.65`), creating zero blind spot while guaranteeing `< 1e-4` batch-vs-streaming parity and `0.0` multi-document leakage.
+   - Within 128 patches (~768 bytes), `SWA (W=128)` delivers crisp local attention.
+   - Beyond 64–128 patches, `EpisodicSlotBank` writes chunk-boundary Top-`m` (`m=2`) salient slots with cosine conflict overwrite (`sim >= 0.82`) and zero-sandwich `q_pre` hit-LRU refresh (`hit_sim >= 0.65`), and is queried on **every loop `r = 1..R`** (enabling native `R`-hop associative retrieval inside strictly O(1) memory with `< 1e-4` batch↔streaming parity and `0.0` cross-document leakage).
 2. **Smooth Lane-Level Episodic Mixing + WSD Cooldown (`data/episodic_mixer.py`)**:
-   - Replaces whole-batch synthetic replacement (which caused 2× gradient-norm spikes and `+0.049 bpb` pure-language tax) with `inject_episodic_lanes`: at `P=16, mix_prob=0.03`, injects at most **1 lane** (`<= 6.25%` of any microbatch), keeping `>= 93.75%` of every step pure natural language while holding the exact expected episodic fraction.
-   - During the final WSD cosine decay phase, `wsd_episodic_mix_prob` linearly cools effective episodic mixing down to `0.25×` base rate so final language perplexity converges cleanly without losing overwrite sharpness.
-   - Conflict-overwrite update-to-query distances (`gap2 ∈ [780, 920]` bytes) sit strictly beyond `W_swa = 128` (~768 bytes) on `T = 2048` so `EpisodicSlotBank` genuinely carries long-range memory.
-3. **Zero-Sync MoE & Bounded Soft-Ramp Arousal Gate**:
-   - **Zero-Sync Hardware Backends**: Eliminates all `.tolist()` / `nonzero()` host-sync bubbles (`100% torch.compile(fullgraph=True)` & DDP straggler-free, real-time `drop` rate telemetry):
-     - **Non-SM80 CUDA (T4 SM75) / MPS / CPU training**: Time-Major `[S, P]` strictly-causal `cumsum` → 16-aligned static capacity buckets `[E, C_cap, D]` → 2× `torch.bmm` (proven `drop = 0.000` on 2×T4!).
-     - **SM80+ CUDA BF16**: Zero-sync sentinel-tail `argsort` → GPU `offs` → `F.grouped_mm` with tail-NaN mask.
-     - **Eval & O(1) Streaming**: Exact zero-drop path preserving `< 1e-4` batch↔stream parity.
-   - **DeepSeek-V3 Bias-Free Router + Gemma-2 Logit Soft-Cap (`4·tanh(z/4)`) + Bounded Cosine Arousal (`2·cos(h_hat, u_hat)`)**: Prevents dead experts and arousal norm runaway across arbitrary run lengths.
+   - `inject_episodic_lanes` caps replacement to `<= 1` lane per microbatch at `P=16, p=0.03` (`>= 93.75%` genuine natural language on every step), eliminating whole-batch gradient/EMA shocks.
+   - `wsd_episodic_mix_prob` linearly cools episodic injection down to `0.25×` during the final WSD decay phase, while overwrite `[UPDATE] → [ANS]` gaps (`780..920` bytes) sit strictly beyond `W_swa = 128`.
+3. **Zero-Sync MoE & Bounded Cosine Arousal**:
+   - **Non-SM80 CUDA (T4 SM75) / MPS / CPU training**: Time-Major `[S, P]` strictly-causal `cumsum` → 16-aligned static capacity buckets `[E, C_cap, D]` → 2× `torch.bmm` (`drop = 0.000`, `0` host syncs).
+   - **SM80+ CUDA BF16**: Zero-sync sentinel-tail `argsort` → GPU `offs` → `F.grouped_mm`.
+   - **DeepSeek-V3 Bias-Free Router + Gemma-2 Logit Soft-Cap (`4·tanh(z/4)`) + Bounded Cosine Arousal (`2·cos(h_hat, u_hat)`)**: Prevents dead experts and norm runaway.
 
 ## Verified Presets & Footprints
 
-| Preset | Config | Backbone (`Pre → Ep → Coda`) | Total Params | Active / Patch | Episodic Bank | O(1) State (FP32) |
-|---|---|---|---:|---:|---:|---:|
-| `v6_22m` | [dcpa_v6_22m.yaml](../configs/v6/dcpa_v6_22m.yaml) | `4L + Ep + 4L` (`W=128`), `D=384, E=4` | `22.79M` | `13.06M` (`57.3%`) | `149K` (`128×128`) | `1.63 MB` |
-| `v6_48m_flat` *(Row A Control)* | [dcpa_v6_48m_flat.yaml](../configs/v6/dcpa_v6_48m_flat.yaml) | `8L Flat` (`W=128`), `D=512, E=8` | `53.12M` | `21.27M` (`40.0%`) | OFF | `1.98 MB` |
-| **`v6_48m`** *(Route A Flagship)* | [dcpa_v6_48m.yaml](../configs/v6/dcpa_v6_48m.yaml) | **`4L + Ep + 4L`** (`W=128`), `D=512, E=8` | **`53.39M`** | **`21.54M`** (`40.3%`) | `264K` (`256×192`) | **`2.31 MB`** |
-| **`v6_48m_ouro`** *(Route B Clean Ouro)* | [dcpa_v6_48m_ouro.yaml](../configs/v6/dcpa_v6_48m_ouro.yaml) | **`3L + Ep + 2L×4 + 3L`** *(Full BPTT, no Top-0)* | **`53.12M`** | **`21.27M`** (`40.0%`) | `264K` (`256×192`) | **`4.57 MB`** |
-| `v6_48m_loop` *(Legacy Loop Ref)* | [dcpa_v6_48m_loop.yaml](../configs/v6/dcpa_v6_48m_loop.yaml) | `2L + 2L×R + 2L` (`W=128`), `D=512, E=8` | `53.22M` | `19.38M` (`36.4%`) | OFF | `2.98 MB` |
-| `v6_200m` | [dcpa_v6_200m.yaml](../configs/v6/dcpa_v6_200m.yaml) | `6L + Ep + 6L` (`3:1, W=128`), `D=768, E=16` | `219.12M` | `62.52M` (`28.5%`) | `494K` (`512×256`) | `5.00 MB` |
-| `v6_500m` | [dcpa_v6_500m.yaml](../configs/v6/dcpa_v6_500m.yaml) | `8L + Ep + 8L` (`3:1, W=128`), `D=1024, E=16` | `517.45M` | `146.26M` (`28.3%`) | `659K` (`512×256`) | `8.25 MB` |
+| Preset | Role | Backbone (`Pre → Ep → Core×4 → Coda`, `W=128`) | Total Params | Active / Pass | Eff. Depth (`R=1..4`) | Episodic Bank | O(1) State (FP32) |
+|---|---|---|---:|---:|---|---:|---:|
+| **`v6_22m`** | PoC Flagship | `3L + Ep + 2L×4 + 3L`, `D=384, E=4` | `22.64M` | `12.91M` (`57.0%`) | `8L → 14L` | `149K` (`128×128`) | `3.32 MB` |
+| `v6_48m_flat` | Row A Control | `8L Flat` (no Ep), `D=512, E=8` | `53.12M` | `21.27M` (`40.0%`) | `8L` | OFF | `1.98 MB` |
+| `v6_48m_flat_ep` | Route A Control | `4L + Ep + 4L`, `D=512, E=8` | `53.39M` | `21.54M` (`40.3%`) | `8L` | `264K` (`256×192`) | `2.31 MB` |
+| **`v6_48m`** | **53M Flagship** | **`3L + Ep + 2L×4 + 3L`**, `D=512, E=8` | **`53.12M`** | **`21.27M`** (`40.0%`) | **`8L → 14L`** | `264K` (`256×192`) | **`4.57 MB`** |
+| **`v6_200m`** | **200M Scale-Up** | **`3L + Ep + 3L×4 + 3L`**, `D=768, E=16` | **`210.16M`** | **`53.56M`** (`25.5%`) | **`9L → 18L`** | `494K` (`512×256`) | **`7.84 MB`** |
+| **`v6_500m`** | **500M Entry Flagship** | **`4L + Ep + 4L×4 + 4L`** (`3:1`), `D=1024, E=16` | **`510.71M`** | **`127.92M`** (`25.0%`) | **`12L → 24L`** | `659K` (`512×256`) | **`11.82 MB`** |
 
-*(Backward-compatible alias `v6_48m_flat_ep` maps identically to canonical `v6_48m`.)*
+*(Backward-compatible alias `v6_48m_ouro` maps identically to canonical `v6_48m`; legacy `v6_48m_loop` stays intact for TBPTT+Top-0 reference.)*
 
 ## Empirical 2×T4 5,000-Step Ablation Scoreboard (Identical 5 GB Corpus)
 
-| Run | Topology (`W=128`) | Params | `ep_mix` | `val_bpb` ↓ | `val_ep_ow_bpb` ↓ | `ep_attn_mass` | `drop` | Speed (2×T4) | O(1) State |
-|---|---|---:|---|---:|---:|---:|---:|---:|---:|
-| `v5-surprise` *(ref)* | 8L Flat | `53.1M` | `0%` | `1.5546` | — | — | — | `98 KB/s` | `2.0 MB` |
-| `rowA_flat` | `8L Flat` | `53.12M` | `0%` | **`1.5431`** | `6.0597` | `0.000` | `0.000` | **`97.8 KB/s`** | `1.98 MB` |
-| `rowC_pure` *(Loop)* | `2L+2L×R+2L` + Ep | `53.49M` | `0%` | `1.6149` | `6.3185` | `0.205` | `0.000` | `69.0 KB/s` | `3.31 MB` |
-| `rowC_brain` *(Loop)* | `2L+2L×R+2L` + Ep | `53.49M` | `3%` *(whole-batch)* | `1.6417` | `1.0979` | `0.214` | `0.000` | `67.1 KB/s` | `3.31 MB` |
-| **`rowA_ep` → Flagship `v6_48m`** | **`4L + Ep + 4L`** | **`53.39M`** | `3%` *(whole-batch)* | `1.5918`* | **`0.2641`** | **`0.264`** | **`0.000`** | **`94.1 KB/s`** | **`2.31 MB`** |
+| Run | Topology (`W=128`) | Params | `ep_mix` | `val_bpb` ↓ | Depth Scaling (`R1→R2→R3→R4→R6`) | `val_ep_ow_bpb` ↓ | `ep_mass` | `drop` | Speed (2×T4) | O(1) State |
+|---|---|---:|---|---:|---|---:|---:|---:|---:|---:|
+| `v5-surprise` *(ref)* | 8L Flat | `53.1M` | `0%` | `1.5546` | — | — | — | — | `98 KB/s` | `2.0 MB` |
+| `rowA_flat` | `8L Flat` | `53.12M` | `0%` | `1.5431` | — | `6.0597` | `0.000` | `0.000` | `97.8 KB/s` | `1.98 MB` |
+| `rowC_brain` *(old crippled loop)* | `2L+2L×R+2L` (`TBPTT=2, top0=72%`) | `53.49M` | `3%` whole-batch | `1.6417` | `1.630→1.615→1.625` *(pure)* | `1.0979` | `0.214` | `0.000` | `67.1 KB/s` | `3.31 MB` |
+| Route A (`v6_48m_flat_ep`) | `4L + Ep + 4L` | `53.39M` | `3%` lane+WSD | `1.5496` | — | `0.9076`* | `0.219` | `0.000` | **`91.5 KB/s`** | `2.31 MB` |
+| **Route B → Flagship `v6_48m`** 🏆 | **`3L + Ep + 2L×4 + 3L`** *(Full BPTT)* | **`53.12M`** | `3%` lane+WSD | **`1.5389`** | **`1.5532 → 1.5426 → 1.5394 → 1.5389`** `→ 1.5422` | **`0.7367`**\* | **`0.276`** | **`0.000`** | `52.2 KB/s` | `4.57 MB` |
 
-*\*Whole-batch `3%` replacement caused 2× grad-norm spikes (`+0.0487 bpb` tax); replaced by lane-level `inject_episodic_lanes` + WSD cooldown in canonical `v6_48m` to recover `~1.545 val_bpb` alongside `~0.3 val_ep_ow_bpb`.*
+*\*Evaluated under strict post-`W_swa=128` overwrite probe (`[UPDATE] → [ANS]` gap `780–920` bytes > `W=128 ≈ 768B`).*
 
 ### Milestone 2 Design Invariant (Long-Term Sleep Plugin Compaction)
 - High-surprise awake episodes are consolidated offline via mixed replay into a single atomically-swapped `personal_sleep.dcpa_expert.safetensors` Additive Dead-Zone plugin (`0.0` drift on orthogonal inputs), preventing dead-zone overlap and routing drift over months of continual learning.
@@ -79,21 +82,21 @@ LocalByteDecoder (W_byte=32 SDPA, weight-tied) ──► Next-byte logits
 ## Quick Commands
 
 ```bash
-# 1. Full v6 verification suite (causality, multi-doc isolation, batch<->stream parity, lane mixer, TBPTT, Top-0, DDP)
+# 1. Full v6 verification suite (19 tests: causality, multi-doc isolation, batch<->stream parity, Full BPTT Ouro, lane mixer, DDP)
 dcpa-train-py/.venv/bin/pytest -v tests/test_v6_architecture.py tests/test_data_pipeline.py
 
-# 2. Apples-to-apples speed comparison (Flat control vs Flagship Midpoint-Episodic vs Optional Loop)
+# 2. Apples-to-apples speed comparison (Row A flat vs Route A flat_ep vs Flagship True Ouro v6_48m)
 PYTHONPATH=.:dcpa-train-py python scripts/benchmark_v6.py --compare-ablation --iters 8 --dtype auto
 
 # 3. 4-step end-to-end smoke check (includes Gate 2 multi-depth eval & Gate 3 episodic overwrite probe)
 PYTHONPATH=.:dcpa-train-py python train/train_v6.py --smoke --out-dir /tmp/dcpa_v6_smoke
 
-# 4. 5k Flagship Ablation (smooth lane-level 3% episodic mixing + WSD cooldown)
-python train/train_v6.py --config configs/v6/dcpa_v6_48m.yaml --total-steps 5000 --episodic-mix-prob 0.03 --out-dir artifacts/v6_brain_5k
+# 4. 5k Flagship Ablation (True Ouro Full-BPTT + lane-level 3% episodic mixing + WSD cooldown)
+python train/train_v6.py --config configs/v6/dcpa_v6_48m.yaml --total-steps 5000 --episodic-mix-prob 0.03 --out-dir artifacts/v6_flagship_5k
 
-# 5. Full 40k Flagship Pretraining (`v6_48m`, 4L Pre -> 256-slot EpisodicSlotBank -> 4L Coda)
+# 5. Full 40k Flagship Pretraining (`v6_48m`, 3L Pre -> 256-slot Ep -> 2L Core x 4 -> 3L Coda)
 python train/train_v6.py --config configs/v6/dcpa_v6_48m.yaml --out-dir artifacts/v6_48m_brain
 
-# 6. O(1) Streaming Chat with live EpisodicSlotBank memory
-python scripts/chat_v6.py --ckpt artifacts/v6_48m_brain/ckpt_latest.pt
+# 6. O(1) Streaming Chat with controllable thinking depth (R=2 fast / R=4 deep) & read-only auto-ponder
+python scripts/chat_v6.py --ckpt artifacts/v6_48m_brain/ckpt_latest.pt --think-steps 4 --auto-ponder
 ```

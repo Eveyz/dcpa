@@ -34,6 +34,7 @@ model:
   loop_default_eval_steps: 3
   loop_bptt_steps: 2
   lambda_deep_sup: 0.25
+  loop_aux_exit_mode: penult
   loop_deep_top0_moe: true
   deep_wake_threshold: 1.15
   use_episodic_bank: false

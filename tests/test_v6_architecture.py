@@ -76,20 +76,20 @@ def test_v6_presets_and_yaml_configs():
         if cfg.use_episodic_bank:
             assert cfg.grid_segs % cfg.ep_chunk_size == 0
 
-    # Canonical flagship presets use Midpoint-Episodic Hybrid (N/2 Pre -> EpisodicSlotBank -> N/2 Coda, W=128)
+    # Canonical flagship presets use True Ouro Full-BPTT Loop + Midpoint EpisodicSlotBank (`W=128`)
     for fn in (DCPAV6Config.v6_22m, DCPAV6Config.v6_48m, DCPAV6Config.v6_200m, DCPAV6Config.v6_500m):
         c_flag = fn()
-        assert not c_flag.has_loop_core
-        assert len(c_flag.prelude_layers) == len(c_flag.coda_layers) >= 4
+        assert c_flag.has_loop_core is True
+        assert len(c_flag.prelude_layers) == len(c_flag.coda_layers) >= 3
+        assert c_flag.loop_step_choices == (4,) and c_flag.loop_bptt_steps == 4
+        assert c_flag.loop_aux_exit_mode == "random" and c_flag.loop_deep_top0_moe is False
         assert c_flag.use_episodic_bank is True
         assert c_flag.swa_window == 128
-    assert DCPAV6Config.v6_48m_flat_ep() == DCPAV6Config.v6_48m()
+    assert DCPAV6Config.v6_48m_ouro() == DCPAV6Config.v6_48m()
+    c_flat_ep = DCPAV6Config.v6_48m_flat_ep()
+    assert (not c_flat_ep.has_loop_core) and c_flat_ep.use_episodic_bank
+    assert (len(c_flat_ep.prelude_layers), len(c_flat_ep.coda_layers)) == (4, 4)
     assert DCPAV6Config.v6_48m_loop().has_loop_core is True
-    c_ouro = DCPAV6Config.v6_48m_ouro()
-    assert c_ouro.has_loop_core and c_ouro.use_episodic_bank
-    assert (len(c_ouro.prelude_layers), len(c_ouro.core_layers), len(c_ouro.coda_layers)) == (3, 2, 3)
-    assert c_ouro.loop_step_choices == (4,) and c_ouro.loop_bptt_steps == 4
-    assert c_ouro.loop_aux_exit_mode == "random" and c_ouro.loop_deep_top0_moe is False
 
     # Meta-device parameter verification across all presets (fast, zero RAM!)
     with torch.device("meta"):
@@ -107,7 +107,7 @@ def test_v6_presets_and_yaml_configs():
     assert 52_000_000 <= p_flat_ep <= 54_500_000
     assert 52_000_000 <= p_ouro <= 54_500_000
     assert 52_000_000 <= p_loop <= 54_500_000
-    assert p_full == p_flat_ep
+    assert p_full == p_ouro
     assert 200_000_000 <= p_200["trainable_total"] <= 230_000_000
     assert p_200["active_avg_per_patch"] / p_200["trainable_total"] < 0.30
     assert 490_000_000 <= p_500["trainable_total"] <= 525_000_000

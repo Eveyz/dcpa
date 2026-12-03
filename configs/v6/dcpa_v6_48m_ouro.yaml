@@ -1,10 +1,5 @@
-# DCPA v6 Route B Clean Ouro Ablation (53.12M) — Zero-Handicap Full-BPTT Ouro Loop + Midpoint EpisodicSlotBank
-# Exact footprint: 53.12M total | 21.27M active/pass (40.0%) | 3L Pre -> 256-slot Ep -> 2L Core x 4 -> 3L Coda
-# Effective depth: 8L (R=1) -> 10L (R=2) -> 12L (R=3) -> 14L (R=4, 4-hop episodic reads!) | O(1) 4.57 MB fp32 state
-# Removes all 3 prior handicaps:
-#   1. Deep 3L Pre (ends in SWA W=128) + 3L Coda (matches Route A's 8 unique layers & hidden widths)
-#   2. True Full BPTT across all R=4 loops (loop_bptt_steps=4) + unbiased random intermediate exit (r_aux in 1..3)
-#   3. Full MoE capacity on all loops (loop_deep_top0_moe=false; zero 72% Top-0 expert starvation)
+# DCPA v6 5k Ablation Alias (`v6_48m_ouro` == canonical flagship `v6_48m`, True Ouro Full-BPTT + Midpoint Episodic)
+# Exact footprint: 53.12M total | 21.27M active/pass (40.0%) | 3L Pre -> 256-slot Ep -> 2L Core x 4 -> 3L Coda | O(1) 4.57 MB fp32 state
 schema_version: 6
 architecture: dcpa_v6_ouro_clean
 experiment_name: dcpa_v6_48m_ouro

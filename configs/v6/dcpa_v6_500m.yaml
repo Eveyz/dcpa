@@ -1,5 +1,5 @@
-# DCPA v6 500M Flagship (SM80+ BF16 F.grouped_mm, E=16 Fine-Grained MoE, Midpoint-Episodic Hybrid)
-# Exact footprint: 517.45M total | 146.26M active/patch (28.3%!) | 8L Pre -> 512-slot Bank -> 8L Coda (3:1) | O(1) 8.25 MB fp32 state
+# DCPA v6 500M Entry-Level Flagship (SM80+ BF16 F.grouped_mm, E=16 Fine-Grained MoE, True Ouro + Midpoint Episodic)
+# Exact footprint: 510.71M total | 127.92M active/pass (25.0%!) | 4L Pre -> 512-slot Ep -> 4L Core x 4 -> 4L Coda (3:1, 12L->24L depth!) | O(1) 11.82 MB fp32 (~5.9 MB bf16) state
 schema_version: 6
 architecture: dcpa_v6_brain
 experiment_name: dcpa_v6_500m
@@ -20,15 +20,22 @@ model:
   byte_ffn_hidden: 1024
   d_model: 1024
   n_heads: 16
-  prelude_layers: [delta, delta, delta, swa, delta, delta, delta, swa]
-  core_layers: []
-  coda_layers: [delta, delta, delta, swa, delta, delta, delta, swa]
+  prelude_layers: [delta, delta, delta, swa]
+  core_layers: [delta, delta, delta, swa]
+  coda_layers: [delta, delta, delta, swa]
   swa_window: 128
   delta_heads: 16
   delta_dk: 64
   delta_dv: 64
   delta_chunk_size: 64
   delta_conv_kernel: 4
+  loop_step_choices: [4]
+  loop_step_probs: [1.0]
+  loop_default_eval_steps: 4
+  loop_bptt_steps: 4
+  lambda_deep_sup: 0.30
+  loop_aux_exit_mode: random
+  loop_deep_top0_moe: false
   use_episodic_bank: true
   ep_num_slots: 512
   ep_dk: 64
@@ -42,8 +49,8 @@ model:
   lambda_ep_ortho: 0.01
   num_experts: 16
   top_k_experts: 1
-  shared_hidden: 512
-  routed_hidden: 512
+  shared_hidden: 704
+  routed_hidden: 704
   patcher_mode: surprise
   lambda_fast_ce: 0.10
   use_surprise_memory: true

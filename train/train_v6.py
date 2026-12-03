@@ -120,6 +120,25 @@ def wsd_episodic_mix_prob(
     return float(base_prob) * scale
 
 
+def wsd_anneal_cap_prob(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    decay_frac: float,
+    max_prob: float,
+) -> float:
+    """Return 0.0 before WSD decay, then ramp smoothly to `max_prob` over the first 20% of WSD cooldown."""
+    if max_prob <= 0.0:
+        return 0.0
+    decay_steps = max(1, int(round(total_steps * decay_frac)))
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return 0.0
+    progress = min(1.0, float(step - decay_start) / float(max(1, total_steps - decay_start)))
+    ramp = min(1.0, progress / 0.20)
+    return float(max_prob) * ramp
+
+
 def make_synthetic_batch(P: int, T: int, seed: int) -> StaticGridBatch:
     g = torch.Generator().manual_seed(seed)
     x = torch.randint(32, 126, (P, T), generator=g, dtype=torch.uint8)
@@ -320,6 +339,9 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     episodic_mix_prob = float(
         data_cfg.get("episodic_mix_prob", 0.0) if args.episodic_mix_prob is None else args.episodic_mix_prob
     )
+    anneal_cap_prob = float(
+        data_cfg.get("anneal_cap_prob", 0.0) if args.anneal_cap_prob is None else args.anneal_cap_prob
+    )
     freeze_patcher_stats = bool(
         tr_cfg.get("freeze_patcher_stats", False) if args.freeze_patcher_stats is None else args.freeze_patcher_stats
     )
@@ -457,15 +479,54 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 )
                 replay_iter = iter(replay_loader)
 
+        anneal_loaders: list[Any] = []
+        anneal_iters: list[Iterator[StaticGridBatch]] = []
+        anneal_weights: list[float] = []
+        if args.anneal_cap_dir and anneal_cap_prob > 0.0:
+            cap_dir = Path(args.anneal_cap_dir)
+            if cap_dir.is_dir():
+                for c_idx, c_bin in enumerate(sorted(cap_dir.glob("cap_*_train.bin"))):
+                    c_idx_p = c_bin.with_suffix(".idx")
+                    if c_idx_p.is_file() and c_bin.stat().st_size > 0:
+                        c_ld = build_static_grid_dataloader(
+                            bin_path=c_bin,
+                            idx_path=c_idx_p,
+                            grid_lanes=cfg.grid_lanes,
+                            grid_bytes=cfg.grid_bytes,
+                            domain_weights=None,
+                            seed=args.seed + 88001 + c_idx * 131 + dist_ctx.rank * 997,
+                        )
+                        anneal_loaders.append(c_ld)
+                        anneal_iters.append(iter(c_ld))
+                        anneal_weights.append(float(c_bin.stat().st_size))
+                if anneal_loaders and dist_ctx.is_primary:
+                    print(
+                        f"[Anneal] Loaded {len(anneal_loaders)} high-density capability shards from {cap_dir} "
+                        f"(max_prob={anneal_cap_prob:.2f} during final {decay_frac * 100:.0f}% WSD cooldown)",
+                        flush=True,
+                    )
+
         def next_batch_cpu() -> StaticGridBatch:
             nonlocal train_iter, replay_iter
             r_draw = mix_rng.random()
+            eff_anneal_prob = (
+                wsd_anneal_cap_prob(current_step_ref[0], total_steps, warmup_steps, decay_frac, anneal_cap_prob)
+                if anneal_loaders
+                else 0.0
+            )
             if replay_iter is not None and replay_loader is not None and r_draw < replay_prob:
                 try:
                     batch = next(replay_iter)
                 except StopIteration:
                     replay_iter = iter(replay_loader)
                     batch = next(replay_iter)
+            elif anneal_loaders and r_draw < (replay_prob + eff_anneal_prob):
+                chosen = mix_rng.choices(range(len(anneal_loaders)), weights=anneal_weights, k=1)[0]
+                try:
+                    batch = next(anneal_iters[chosen])
+                except StopIteration:
+                    anneal_iters[chosen] = iter(anneal_loaders[chosen])
+                    batch = next(anneal_iters[chosen])
             else:
                 try:
                     batch = next(train_iter)
@@ -788,7 +849,9 @@ def main() -> None:
     ap.add_argument("--domain-weights", type=str, default=None)
     ap.add_argument("--replay-data-dir", type=str, default=None)
     ap.add_argument("--replay-prob", type=float, default=None)
-    ap.add_argument("--episodic-mix-prob", type=float, default=None, help="Online long-range binding/overwrite episode fraction (e.g. 0.08)")
+    ap.add_argument("--anneal-cap-dir", type=str, default=None, help="Directory with cap_*_train.bin shards mixed in during WSD decay")
+    ap.add_argument("--anneal-cap-prob", type=float, default=None, help="Target capability shard mix prob during final WSD decay (e.g. 0.45)")
+    ap.add_argument("--episodic-mix-prob", type=float, default=None, help="Online long-range binding/overwrite episode fraction (e.g. 0.03)")
     ap.add_argument("--out-dir", type=str, default="artifacts/v6_run")
     ap.add_argument("--resume", type=str, default="auto")
     ap.add_argument("--init-from", type=str, default=None)

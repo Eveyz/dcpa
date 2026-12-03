@@ -307,8 +307,16 @@ class DecoupledMoE(nn.Module):
         pos_mat = torch.cumsum(m_occ, dim=0) - 1
         slot_pos = pos_mat.gather(1, top_idx)  # [N, k_max]
 
-        # 3. Compile-time constant bucket capacity aligned to 16 (T4 FP16 Tensor Core tile)
-        cap_f = self.capacity_factor_deep if allow_top0 else self.capacity_factor_base
+        # 3. Compile-time constant bucket capacity aligned to 16 (FP16/BF16 Tensor Core tile)
+        if allow_top0:
+            cap_f = self.capacity_factor_deep
+        else:
+            eff_k_est = float(self.top_k) + (
+                (1.0 - self.base_top2_q) * float(max(0, self.top_k_surprise - self.top_k))
+                if self.use_surprise_adaptive
+                else 0.0
+            )
+            cap_f = max(self.capacity_factor_base, eff_k_est * 1.35)
         raw_cap = int(math.ceil(cap_f * float(N) / float(max(E, 1))))
         if N >= 16:
             c_cap = max(16, min(N, ((raw_cap + 15) // 16) * 16))
@@ -442,11 +450,11 @@ class DecoupledMoE(nn.Module):
                 else:
                     g_arousal = g1.unsqueeze(-1)
             elif adaptive_on and (s_tm is not None or c_tm is not None):
-                g1 = torch.ones((N,), device=dev, dtype=torch.float32)
-                g2 = ((a_score - self.tau_base_top2.float()) * inv_gamma).clamp(0.0, 1.0)
-                g_arousal = torch.stack([g1, g2], dim=-1)
-                if k_max > 2:
-                    g_arousal = torch.cat([g_arousal, g2.unsqueeze(-1).expand(N, k_max - 2)], dim=-1)
+                # General Top-k -> Top-k_surprise soft-ramp (e.g. Top-1->2 or Top-2->3):
+                # first `top_k` slots are always active (1.0); extra slots smoothly ramp on high arousal!
+                g_base = torch.ones((N, top_k), device=dev, dtype=torch.float32)
+                g_extra = ((a_score - self.tau_base_top2.float()) * inv_gamma).clamp(0.0, 1.0)
+                g_arousal = torch.cat([g_base, g_extra.unsqueeze(-1).expand(N, k_max - top_k)], dim=-1)
             else:
                 g_arousal = torch.ones((N, k_max), device=dev, dtype=torch.float32)
 

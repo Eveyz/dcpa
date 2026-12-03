@@ -1,5 +1,6 @@
-# DCPA v6 200M Scale-Up (SM80+ BF16 F.grouped_mm, E=16 Fine-Grained MoE, True Ouro + Midpoint Episodic)
-# Exact footprint: 210.16M total | 53.56M active/pass (25.5%!) | 3L Pre -> 512-slot Ep -> 3L Core x 4 -> 3L Coda (9L->18L depth) | O(1) 7.84 MB fp32 (~3.9 MB bf16) state
+# DCPA v6 200M Scale-Up (SM80+ BF16 F.grouped_mm, E=16 Top-2->3 Anti-Starvation MoE, True Ouro + Midpoint Episodic)
+# Exact footprint: 210.16M total | 64.17M active/pass (30.5%!) | 3L Pre -> 512-slot Ep -> 3L Core x 4 -> 3L Coda (9L->18L depth) | O(1) 7.84 MB fp32 (~3.9 MB bf16) state
+# Concentrated Pure-EN + Formal Logic + Python (`domains 0,2,3`, `v6_200m_en_45g`) for maximum 200M conversational fluency!
 schema_version: 6
 architecture: dcpa_v6_brain
 experiment_name: dcpa_v6_200m
@@ -48,14 +49,14 @@ model:
   ep_sink_max: 5.5
   lambda_ep_ortho: 0.01
   num_experts: 16
-  top_k_experts: 1
+  top_k_experts: 2
   shared_hidden: 512
   routed_hidden: 512
   patcher_mode: surprise
   lambda_fast_ce: 0.10
   use_surprise_memory: true
   use_surprise_adaptive_moe: true
-  top_k_surprise: 2
+  top_k_surprise: 3
   surprise_moe_threshold: 1.0
   lr: 4.0e-4
   weight_decay: 0.05
@@ -63,15 +64,13 @@ model:
 
 data:
   idx_format: "<QIBBBB"
-  corpus_profile: v5_200m_20g
+  corpus_profile: v6_200m_en_45g
   episodic_mix_prob: 0.03
+  anneal_cap_prob: 0.45
   domain_weights:
-    0: 0.45
-    1: 0.20
+    0: 0.72
     2: 0.12
-    3: 0.15
-    4: 0.03
-    5: 0.05
+    3: 0.16
 
 hardware:
   amp: auto

@@ -366,6 +366,30 @@ PROFILES: dict[str, DataProfileSpec] = {
         domains="0,2,3",
         en_chat_sft=True,
     ),
+    "v6_200m_en_45g": DataProfileSpec(
+        name="v6_200m_en_45g",
+        description=(
+            "DCPA v6 200M Flagship (~44.3 GB pure English + Formal Logic + Python: ~38.4 GB pretrain + "
+            "~5.2 GB high-density WSD annealing cap_data + 700 MB natural EN chat/memory-overwrite SFT; "
+            "~12B+ unique BPE-equiv tokens, zero ZH/SQL/JS dilution, fits 225 GB Colab High-RAM NVMe)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=160.0,
+        stem_upgrade=True,
+        corpus_workers=3,
+        cap_reasoning_mb=1600.0,
+        cap_instruct_mb=1000.0,
+        cap_writing_mb=1200.0,
+        cap_toolcall_mb=400.0,
+        sft_train_mb=700.0,
+        sft_val_mb=16.0,
+        min_free_gb=110.0,
+        cognitive_v2=True,
+        cap_code_mb=1000.0,
+        v3_flat=True,
+        domains="0,2,3",
+        en_chat_sft=True,
+    ),
 }
 
 

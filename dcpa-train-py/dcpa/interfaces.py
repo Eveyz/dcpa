@@ -520,7 +520,7 @@ class DCPAV6Config:
 
     @classmethod
     def v6_200m(cls) -> DCPAV6Config:
-        """200M Scale-Up (SM80+ BF16 F.grouped_mm): True Ouro + Midpoint Episodic (3L Pre -> 512-slot Ep -> 3L Core x 4 -> 3L Coda, E=16, `210.16M`, 9L->18L depth)."""
+        """200M Scale-Up (SM80+ BF16 F.grouped_mm): True Ouro + Midpoint Episodic (3L Pre -> 512-slot Ep -> 3L Core x 4 -> 3L Coda, E=16 Top-2->3, `210.16M`, 9L->18L depth)."""
         return cls(
             grid_lanes=32,
             grid_bytes=4096,
@@ -556,7 +556,8 @@ class DCPAV6Config:
             ep_chunk_size=64,
             ep_writes_per_chunk=2,
             num_experts=16,
-            top_k_experts=1,
+            top_k_experts=2,
+            top_k_surprise=3,
             shared_hidden=512,
             routed_hidden=512,
             lr=4e-4,

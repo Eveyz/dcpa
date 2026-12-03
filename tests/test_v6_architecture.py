@@ -30,6 +30,7 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
         sys.path.insert(0, _p)
 
 from data.episodic_mixer import inject_episodic_lanes, make_episodic_batch
+from data.prepare_vast_corpus import PROFILES as CORPUS_PROFILES
 from dcpa import (
     DCPAModelV6,
     DCPAV6Config,
@@ -41,7 +42,7 @@ from dcpa import (
 from dcpa.chat_v6 import O1ChatSession, load_v6_model
 from dcpa.modules.episodic_bank import EpisodicSlotBank
 from dcpa.modules.moe import DecoupledMoE
-from train.train_v6 import V6_PRESETS, load_v6_config_from_yaml, wsd_episodic_mix_prob
+from train.train_v6 import V6_PRESETS, load_v6_config_from_yaml, wsd_anneal_cap_prob, wsd_episodic_mix_prob
 
 
 def _make_batch(P: int, T: int, seed: int = 123, two_docs: bool = True) -> StaticGridBatch:
@@ -108,10 +109,16 @@ def test_v6_presets_and_yaml_configs():
     assert 52_000_000 <= p_ouro <= 54_500_000
     assert 52_000_000 <= p_loop <= 54_500_000
     assert p_full == p_ouro
+    c_200 = DCPAV6Config.v6_200m()
+    assert c_200.top_k_experts == 2 and c_200.top_k_surprise == 3
     assert 200_000_000 <= p_200["trainable_total"] <= 230_000_000
-    assert p_200["active_avg_per_patch"] / p_200["trainable_total"] < 0.30
+    assert p_200["active_avg_per_patch"] / p_200["trainable_total"] < 0.35
     assert 490_000_000 <= p_500["trainable_total"] <= 525_000_000
     assert p_500["active_avg_per_patch"] / p_500["trainable_total"] < 0.30
+
+    assert "v6_200m_en_45g" in CORPUS_PROFILES
+    p_en45 = CORPUS_PROFILES["v6_200m_en_45g"]
+    assert p_en45.domains == "0,2,3" and p_en45.en_chat_sft is True and p_en45.sft_train_mb >= 700.0
 
 
 def test_strict_causality_full_model():
@@ -461,6 +468,39 @@ def test_deep_loop_top0_moe_and_zero_drift_plugins():
     assert (lg_plug - lg_base).abs().max().item() == 0.0, "Dead-zone plugin must have exact 0.0 drift"
     assert model.unmount_expert_pack("sleep_test") is True
 
+    # 6. Generalized Top-2 -> Top-3 anti-starvation MoE (`v6_200m`): exact 2 active on low surprise,
+    #    exact 3 active on high surprise, 0.0 drop on realistic 75/25 mix with default cap=1.68,
+    #    and exact <1e-5 train<->eval parity!
+    moe23 = DecoupledMoE(
+        d_model=64,
+        shared_hidden=32,
+        routed_hidden=32,
+        num_experts=8,
+        top_k=2,
+        use_surprise_adaptive=True,
+        top_k_surprise=3,
+        surprise_threshold=1.0,
+        capacity_factor_base=1.68,
+    )
+    x23 = torch.randn((2, 16, 64))
+    s_lo23 = torch.full((2, 16), -2.0)
+    s_mix23 = torch.full((2, 16), -2.0)
+    s_mix23[:, :4] = 4.0  # 25% high-surprise -> Top-3; 75% normal -> Top-2 (exact expected 2.25/tok)
+    s_hi23 = torch.full((2, 16), 4.0)
+    moe23.train()
+    with torch.no_grad():
+        y_lo_tr, c_lo, _, d_lo = moe23(x23, surprise=s_lo23, allow_top0=False)
+        y_mix_tr, c_mix, _, d_mix = moe23(x23, surprise=s_mix23, allow_top0=False)
+        _, c_hi, _, _ = moe23(x23, surprise=s_hi23, allow_top0=False)
+    assert float(c_lo.sum().item()) == pytest.approx(2.0 * 32.0)
+    assert float(c_mix.sum().item()) == pytest.approx(2.0 * 24.0 + 3.0 * 8.0)
+    assert float(c_hi.sum().item()) == pytest.approx(3.0 * 32.0)
+    assert float(d_lo.item()) == 0.0 and float(d_mix.item()) == 0.0
+    moe23.eval()
+    with torch.no_grad():
+        y_mix_ev, _, _, _ = moe23(x23, surprise=s_mix23, allow_top0=False)
+    assert torch.allclose(y_mix_tr, y_mix_ev, atol=1e-5), "Top-2->3 static-bucket BMM must match eval"
+
 
 def test_huginn_truncated_bptt_gradient_flow():
     torch.manual_seed(23)
@@ -646,13 +686,18 @@ def test_episodic_mixer_and_ddp_step_sync():
                 assert valid_ids.numel() > 0 and int(valid_ids.min().item()) > max_orig_doc
     assert 65 <= total_injected <= 130, f"Expected ~96 injected lanes over 200 steps (E=0.48/step), got {total_injected}"
 
-    # Verify WSD cooldown smoothly lowers episodic mix rate during the final decay window
+    # Verify WSD cooldown smoothly lowers episodic mix rate & ramps capability annealing during final decay
     assert wsd_episodic_mix_prob(0, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)
     assert wsd_episodic_mix_prob(4000, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)
     mid_cool = wsd_episodic_mix_prob(4550, 5000, 400, 0.18, 0.03)
     end_cool = wsd_episodic_mix_prob(5000, 5000, 400, 0.18, 0.03)
     assert 0.0075 < mid_cool < 0.03
     assert end_cool == pytest.approx(0.03 * 0.25)
+
+    assert wsd_anneal_cap_prob(0, 10000, 400, 0.18, 0.45) == 0.0
+    assert wsd_anneal_cap_prob(8199, 10000, 400, 0.18, 0.45) == 0.0
+    assert 0.0 < wsd_anneal_cap_prob(8380, 10000, 400, 0.18, 0.45) < 0.45
+    assert wsd_anneal_cap_prob(9000, 10000, 400, 0.18, 0.45) == pytest.approx(0.45)
 
 
 def test_train_v6_smoke_chat_and_two_rank_gloo_ddp(tmp_path):

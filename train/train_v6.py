@@ -515,20 +515,24 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         else:
             dom_w = {int(k): float(v) for k, v in (data_cfg.get("domain_weights") or {}).items()}
 
+        train_dom_w: Optional[dict[int, float]] = (
+            dom_w if (args.domain_weights or not bin_prefix.startswith("sft")) else None
+        )
         train_seed = args.seed + resume_salt + dist_ctx.rank * 997
         train_loader = build_static_grid_dataloader(
             bin_path=train_bin,
             idx_path=train_idx,
             grid_lanes=cfg.grid_lanes,
             grid_bytes=cfg.grid_bytes,
-            domain_weights=dom_w or None,
+            domain_weights=train_dom_w or None,
             num_batches=None,
             seed=train_seed,
         )
         train_iter: Iterator[StaticGridBatch] = iter(train_loader)
         if dist_ctx.is_primary:
             print(
-                f"[Data] Continuous full-corpus stream enabled (num_batches=None, start_step={start_step}, seed={train_seed})",
+                f"[Data] Continuous full-corpus stream enabled (num_batches=None, start_step={start_step}, "
+                f"seed={train_seed}, domain_weights={train_dom_w or 'natural'})",
                 flush=True,
             )
 
@@ -539,12 +543,13 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             r_dir = Path(args.replay_data_dir)
             if (r_dir / "train.bin").exists() and (r_dir / "train.idx").exists():
                 replay_dom_w = {int(k): float(v) for k, v in (data_cfg.get("replay_domain_weights") or {}).items()}
+                eff_replay_dom_w = replay_dom_w or dom_w or None
                 replay_loader = build_static_grid_dataloader(
                     bin_path=r_dir / "train.bin",
                     idx_path=r_dir / "train.idx",
                     grid_lanes=cfg.grid_lanes,
                     grid_bytes=cfg.grid_bytes,
-                    domain_weights=replay_dom_w or None,
+                    domain_weights=eff_replay_dom_w,
                     num_batches=None,
                     seed=args.seed + 54321 + resume_salt + dist_ctx.rank * 997,
                 )
@@ -639,7 +644,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     idx_path=val_idx,
                     grid_lanes=cfg.grid_lanes,
                     grid_bytes=cfg.grid_bytes,
-                    domain_weights=dom_w or None,
+                    domain_weights=train_dom_w or None,
                     num_batches=_val_n,
                     seed=args.seed + 12345 + dist_ctx.rank * 997,
                 )

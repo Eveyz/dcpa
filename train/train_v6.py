@@ -437,9 +437,10 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     val_idx = data_dir / f"{bin_prefix}val.idx"
     use_real_data = (not args.smoke) and train_bin.exists() and train_idx.exists()
 
-    ep_seed_counter = [0]
+    resume_salt = int(start_step) * 1000003
+    ep_seed_counter = [int(start_step) * max(grad_accum, 1)]
     current_step_ref = [start_step]
-    mix_rng = _py_random.Random(args.seed + 7777 + dist_ctx.rank * 997)
+    mix_rng = _py_random.Random(args.seed + 7777 + resume_salt + dist_ctx.rank * 997)
 
     if use_real_data:
         if args.domain_weights:
@@ -452,15 +453,22 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         else:
             dom_w = {int(k): float(v) for k, v in (data_cfg.get("domain_weights") or {}).items()}
 
+        train_seed = args.seed + resume_salt + dist_ctx.rank * 997
         train_loader = build_static_grid_dataloader(
             bin_path=train_bin,
             idx_path=train_idx,
             grid_lanes=cfg.grid_lanes,
             grid_bytes=cfg.grid_bytes,
             domain_weights=dom_w or None,
-            seed=args.seed + dist_ctx.rank * 997,
+            num_batches=None,
+            seed=train_seed,
         )
         train_iter: Iterator[StaticGridBatch] = iter(train_loader)
+        if dist_ctx.is_primary:
+            print(
+                f"[Data] Continuous full-corpus stream enabled (num_batches=None, start_step={start_step}, seed={train_seed})",
+                flush=True,
+            )
 
         replay_prob = float(args.replay_prob if args.replay_prob is not None else data_cfg.get("replay_prob", 0.0))
         replay_loader = None
@@ -475,7 +483,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     grid_lanes=cfg.grid_lanes,
                     grid_bytes=cfg.grid_bytes,
                     domain_weights=replay_dom_w or None,
-                    seed=args.seed + 54321 + dist_ctx.rank * 997,
+                    num_batches=None,
+                    seed=args.seed + 54321 + resume_salt + dist_ctx.rank * 997,
                 )
                 replay_iter = iter(replay_loader)
 
@@ -494,7 +503,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                             grid_lanes=cfg.grid_lanes,
                             grid_bytes=cfg.grid_bytes,
                             domain_weights=None,
-                            seed=args.seed + 88001 + c_idx * 131 + dist_ctx.rank * 997,
+                            num_batches=None,
+                            seed=args.seed + 88001 + resume_salt + c_idx * 131 + dist_ctx.rank * 997,
                         )
                         anneal_loaders.append(c_ld)
                         anneal_iters.append(iter(c_ld))
@@ -555,6 +565,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                         grid_lanes=cfg.grid_lanes,
                         grid_bytes=cfg.grid_bytes,
                         domain_weights=dom_w or None,
+                        num_batches=64,
                         seed=args.seed + 12345 + dist_ctx.rank * 997,
                     )
                 )

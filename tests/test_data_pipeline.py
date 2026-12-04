@@ -423,3 +423,32 @@ def test_5_dataloader_throughput_benchmark(corpus_dir: Path):
     )
     assert results[0] >= 20.0, f"Single-process throughput {results[0]:.1f} MB/s < 20 MB/s"
     assert results[4] >= 20.0, f"4-worker throughput {results[4]:.1f} MB/s < 20 MB/s"
+
+
+def test_6_static_grid_no_epoch_repeat_and_infinite_stream(corpus_dir: Path):
+    """Test 6: StaticGridByteDataset advances seed across re-iterations and streams continuously when num_batches=None."""
+    from data.ragged_dataloader import build_static_grid_dataloader
+
+    loader_finite = build_static_grid_dataloader(
+        corpus_dir / "train.bin",
+        corpus_dir / "train.idx",
+        grid_lanes=4,
+        grid_bytes=512,
+        num_batches=2,
+        seed=42,
+    )
+    ep0_first = next(iter(loader_finite)).x_bytes.clone()
+    ep1_first = next(iter(loader_finite)).x_bytes.clone()
+    assert not torch.equal(ep0_first, ep1_first), "Re-iterating StaticGridByteDataset must advance epoch seed!"
+
+    loader_inf = build_static_grid_dataloader(
+        corpus_dir / "train.bin",
+        corpus_dir / "train.idx",
+        grid_lanes=4,
+        grid_bytes=512,
+        num_batches=None,
+        seed=42,
+    )
+    it = iter(loader_inf)
+    seen = [next(it).x_bytes.clone() for _ in range(5)]
+    assert not torch.equal(seen[0], seen[1]) and not torch.equal(seen[0], seen[4])

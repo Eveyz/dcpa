@@ -904,6 +904,7 @@ class StaticGridByteDataset(IterableDataset):
         self.max_stage_tier = max(0, int(max_stage_tier))
         self.num_batches = int(num_batches) if (num_batches is not None and num_batches > 0) else None
         self.seed = int(seed)
+        self._iter_epoch = 0
         self.pool_fill_ratio = float(pool_fill_ratio)
         self.return_dict = bool(return_dict)
         self._explicit_domain_weights = domain_weights is not None
@@ -1121,7 +1122,9 @@ class StaticGridByteDataset(IterableDataset):
             if worker_batches <= 0:
                 return
 
-        w_seed = self.seed + worker_id * 1000003
+        epoch = self._iter_epoch
+        self._iter_epoch += 1
+        w_seed = self.seed + epoch * 10000019 + worker_id * 1000003
         rng = random.Random(w_seed)
         np_rng = np.random.default_rng(w_seed)
 

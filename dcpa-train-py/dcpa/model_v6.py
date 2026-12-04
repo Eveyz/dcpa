@@ -171,6 +171,61 @@ class DCPAModelV6(nn.Module):
     def unmount_expert_pack(self, pack_id: str) -> bool:
         return any(layer.unmount_expert_pack(pack_id) for layer in self.all_unique_layers)
 
+    def freeze_base_for_plugin_training(self) -> None:
+        """Freeze 100% of base model parameters read-only so only mounted plugins receive gradients."""
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+    def list_mounted_plugins(self) -> list[str]:
+        if not self.all_unique_layers:
+            return []
+        return list(self.all_unique_layers[0].moe._plugin_packs.keys())
+
+    def mounted_plugin_count(self) -> int:
+        return len(self.list_mounted_plugins())
+
+    def get_mounted_plugin_summary(self) -> list[dict[str, Any]]:
+        """Inspect mounted Additive Dead-Zone plugin packs across all unique MoE layers."""
+        out: list[dict[str, Any]] = []
+        layers = self.all_unique_layers
+        for pid in self.list_mounted_plugins():
+            taus: list[torch.Tensor] = []
+            alphas: list[torch.Tensor] = []
+            params = 0
+            e_p = 0
+            h_p = 0
+            for layer in layers:
+                entry = layer.moe._plugin_packs.get(pid)
+                if entry is None:
+                    continue
+                taus.append(entry["tau"].detach().float().cpu())
+                alphas.append(entry["alpha"].detach().float().cpu())
+                e_p = int(entry["proto_keys"].shape[0])
+                h_p = int(entry["w_d"].shape[2])
+                params += int(
+                    entry["proto_keys"].numel()
+                    + entry["tau"].numel()
+                    + entry["alpha"].numel()
+                    + entry["w_gu"].numel()
+                    + entry["w_d"].numel()
+                )
+            tau_cat = torch.cat(taus, dim=0) if taus else torch.zeros(1)
+            alpha_cat = torch.cat(alphas, dim=0) if alphas else torch.zeros(1)
+            out.append(
+                {
+                    "pack_id": pid,
+                    "n_layers": len(taus),
+                    "experts_per_layer": e_p,
+                    "hidden_dim": h_p,
+                    "params": params,
+                    "tau_min": float(tau_cat.min().item()),
+                    "tau_mean": float(tau_cat.mean().item()),
+                    "tau_max": float(tau_cat.max().item()),
+                    "alpha_mean": float(alpha_cat.mean().item()),
+                }
+            )
+        return out
+
     @torch.no_grad()
     def update_churn_stats(
         self,

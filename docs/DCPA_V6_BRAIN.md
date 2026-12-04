@@ -76,14 +76,15 @@ LocalByteDecoder (W_byte=32 SDPA, weight-tied) ──► Next-byte logits
 
 *\*Evaluated under strict post-`W_swa=128` overwrite probe (`[UPDATE] → [ANS]` gap `780–920` bytes > `W=128 ≈ 768B`).*
 
-### Milestone 2 Design Invariant (Long-Term Sleep Plugin Compaction)
-- High-surprise awake episodes are consolidated offline via mixed replay into a single atomically-swapped `personal_sleep.dcpa_expert.safetensors` Additive Dead-Zone plugin (`0.0` drift on orthogonal inputs), preventing dead-zone overlap and routing drift over months of continual learning.
+### Milestone 2 — Offline Sleep Consolidation & Additive Dead-Zone Plugins (`dcpa/sleep_v6.py`)
+- **Awake High-Surprise Capture (`SleepReplayRing`)**: `O1ChatSession` monitors causal reflex surprise per turn and captures high-surprise interactions + explicit `/remember` / `/teach <q> => <a>` pins into a crash-safe bounded 4 MB JSONL ring (`episodes.jsonl`).
+- **Single-Plugin Mixed-Replay Compaction**: Offline sleep (`train/train_sleep_plugin_v6.py` or live `/sleep` in `scripts/chat_v6.py`) freezes 100% of base weights & non-grad buffers, solves whitened-LDA discriminative prototypes across all unique layers & Ouro Core loops, locks dual-precision hard dead-zone thresholds `tau >= max(tau_min, max_anchor_cos + margin)` across verified loop depths, runs locked-`tau` polish, and atomically swaps a single `personal_sleep.dcpa_expert.safetensors` (`0.0` drift on orthogonal inputs, retained Night-1 + Night-2 recall with cleared `EpisodicSlotBank`, and `< 1e-4` batch↔streaming parity).
 
 ## Quick Commands
 
 ```bash
-# 1. Full v6 verification suite (19 tests: causality, multi-doc isolation, batch<->stream parity, Full BPTT Ouro, lane mixer, DDP)
-dcpa-train-py/.venv/bin/pytest -v tests/test_v6_architecture.py tests/test_data_pipeline.py
+# 1. Full v6 verification suite (causality, multi-doc isolation, batch<->stream parity, Ouro BPTT, Gate 5 sleep consolidation)
+dcpa-train-py/.venv/bin/pytest -v tests/test_v6_architecture.py tests/test_v6_sleep_plugin.py tests/test_data_pipeline.py
 
 # 2. Apples-to-apples speed comparison (Row A flat vs Route A flat_ep vs Flagship True Ouro v6_48m)
 PYTHONPATH=.:dcpa-train-py python scripts/benchmark_v6.py --compare-ablation --iters 8 --dtype auto
@@ -91,12 +92,15 @@ PYTHONPATH=.:dcpa-train-py python scripts/benchmark_v6.py --compare-ablation --i
 # 3. 4-step end-to-end smoke check (includes Gate 2 multi-depth eval & Gate 3 episodic overwrite probe)
 PYTHONPATH=.:dcpa-train-py python train/train_v6.py --smoke --out-dir /tmp/dcpa_v6_smoke
 
-# 4. 5k Flagship Ablation (True Ouro Full-BPTT + lane-level 3% episodic mixing + WSD cooldown)
-python train/train_v6.py --config configs/v6/dcpa_v6_48m.yaml --total-steps 5000 --episodic-mix-prob 0.03 --out-dir artifacts/v6_flagship_5k
+# 4. Milestone 2 Gate 5 smoke check (Awake Ring -> Offline Sleep Consolidation -> 0.0 drift + cleared-bank recall)
+PYTHONPATH=.:dcpa-train-py python train/train_sleep_plugin_v6.py --smoke
 
-# 5. Full 40k Flagship Pretraining (`v6_48m`, 3L Pre -> 256-slot Ep -> 2L Core x 4 -> 3L Coda)
-python train/train_v6.py --config configs/v6/dcpa_v6_48m.yaml --out-dir artifacts/v6_48m_brain
+# 5. Offline sleep consolidation from awake ring into compacted personal_sleep.dcpa_expert.safetensors
+python train/train_sleep_plugin_v6.py --mode sleep --ckpt artifacts/v6_200m/ckpt_latest.pt \
+    --ring-dir artifacts/plugins/sleep_ring --verify-loop-depths 1,2,4 \
+    --out-plugin artifacts/plugins/personal_sleep.dcpa_expert.safetensors
 
-# 6. O(1) Streaming Chat with controllable thinking depth (R=2 fast / R=4 deep) & read-only auto-ponder
-python scripts/chat_v6.py --ckpt artifacts/v6_48m_brain/ckpt_latest.pt --think-steps 4 --auto-ponder
+# 6. O(1) Streaming Chat with controllable thinking depth (R=2 fast / R=4 deep), /remember, /sleep & hot-mount plugins
+python scripts/chat_v6.py --ckpt artifacts/v6_200m/ckpt_latest.pt --think-steps 4 --auto-ponder \
+    --sleep-ring artifacts/plugins/sleep_ring --plugin artifacts/plugins/personal_sleep.dcpa_expert.safetensors
 ```

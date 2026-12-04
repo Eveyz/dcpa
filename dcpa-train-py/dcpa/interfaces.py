@@ -14,6 +14,7 @@ Preserves 100% compatibility with existing `.bin` / `.idx` (`<QIBBBB`) / `.loss_
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -616,6 +617,30 @@ class DCPAV6Config:
         d["loop_step_probs"] = list(self.loop_step_probs)
         return d
 
+    def arch_fingerprint(self) -> str:
+        """Stable 16-hex SHA-256 fingerprint of plugin-relevant architectural geometry."""
+        sig = {
+            "schema_version": 6,
+            "vocab_size": self.vocab_size,
+            "d_byte": self.d_byte,
+            "d_model": self.d_model,
+            "n_heads": self.n_heads,
+            "prelude_layers": list(self.prelude_layers),
+            "core_layers": list(self.core_layers),
+            "coda_layers": list(self.coda_layers),
+            "swa_window": self.swa_window,
+            "delta_heads": self.delta_heads,
+            "delta_dk": self.delta_dk,
+            "delta_dv": self.delta_dv,
+            "use_episodic_bank": self.use_episodic_bank,
+            "ep_num_slots": self.ep_num_slots,
+            "ep_dk": self.ep_dk,
+            "ep_dv": self.ep_dv,
+            "num_experts": self.num_experts,
+        }
+        payload = json.dumps(sig, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()[:16]
+
     def save_json(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
 
@@ -674,10 +699,58 @@ class PluginExpertPack:
     w_d: torch.Tensor         # [n_unique_layers, E_p, D, H_p]
 
     def validate(self, n_layers: int, d_model: int, tau_min: float = 0.35) -> None:
+        if not str(self.pack_id).strip():
+            raise ValueError("Plugin pack_id must be a non-empty string")
         if self.proto_keys.ndim != 3 or self.proto_keys.shape[0] != n_layers or self.proto_keys.shape[2] != d_model:
-            raise ValueError(f"Invalid proto_keys shape {tuple(self.proto_keys.shape)}")
+            raise ValueError(
+                f"Invalid proto_keys shape {tuple(self.proto_keys.shape)}; expected ({n_layers}, E_p, {d_model})"
+            )
+        e_p = int(self.proto_keys.shape[1])
+        if e_p <= 0:
+            raise ValueError("Plugin pack must have experts_per_layer >= 1")
+        if tuple(self.tau.shape) != (n_layers, e_p):
+            raise ValueError(f"Invalid tau shape {tuple(self.tau.shape)}; expected ({n_layers}, {e_p})")
+        if tuple(self.alpha.shape) != (n_layers, e_p):
+            raise ValueError(f"Invalid alpha shape {tuple(self.alpha.shape)}; expected ({n_layers}, {e_p})")
+        if self.w_d.ndim != 4 or tuple(self.w_d.shape[:3]) != (n_layers, e_p, d_model):
+            raise ValueError(f"Invalid w_d shape {tuple(self.w_d.shape)}; expected ({n_layers}, {e_p}, {d_model}, H_p)")
+        h_p = int(self.w_d.shape[3])
+        if tuple(self.w_gu.shape) != (n_layers, e_p, 2 * h_p, d_model):
+            raise ValueError(
+                f"Invalid w_gu shape {tuple(self.w_gu.shape)}; expected ({n_layers}, {e_p}, {2 * h_p}, {d_model})"
+            )
+        for name, t in (
+            ("proto_keys", self.proto_keys),
+            ("tau", self.tau),
+            ("alpha", self.alpha),
+            ("w_gu", self.w_gu),
+            ("w_d", self.w_d),
+        ):
+            if not bool(torch.isfinite(t).all()):
+                raise ValueError(f"Plugin tensor {name!r} contains non-finite values")
         if bool((self.tau < tau_min - 1e-6).any()):
             raise ValueError(f"Plugin tau below tau_min={tau_min}")
+        if bool((self.alpha < 0.0).any()):
+            raise ValueError("Plugin alpha must be non-negative")
+
+    def num_parameters(self) -> int:
+        return int(
+            self.proto_keys.numel()
+            + self.tau.numel()
+            + self.alpha.numel()
+            + self.w_gu.numel()
+            + self.w_d.numel()
+        )
+
+    def to(self, device: torch.device | str) -> PluginExpertPack:
+        return PluginExpertPack(
+            pack_id=self.pack_id,
+            proto_keys=self.proto_keys.to(device=device),
+            tau=self.tau.to(device=device),
+            alpha=self.alpha.to(device=device),
+            w_gu=self.w_gu.to(device=device),
+            w_d=self.w_d.to(device=device),
+        )
 
 
 # ---------------------------------------------------------------------------

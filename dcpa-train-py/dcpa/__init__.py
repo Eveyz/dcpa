@@ -16,6 +16,14 @@ from dcpa.model_v6 import (
     sample_aux_exit_for_step,
     sample_loop_steps_for_step,
 )
+from dcpa.sleep_v6 import (
+    AwakeEpisode,
+    SleepConsolidationReport,
+    SleepReplayRing,
+    load_plugin_pack_safetensors,
+    save_plugin_pack_safetensors,
+    train_v6_sleep_plugin,
+)
 
 __all__ = [
     "DCPAV6Config",
@@ -30,4 +38,10 @@ __all__ = [
     "DCPAV6ForwardOutput",
     "sample_loop_steps_for_step",
     "sample_aux_exit_for_step",
+    "AwakeEpisode",
+    "SleepConsolidationReport",
+    "SleepReplayRing",
+    "train_v6_sleep_plugin",
+    "save_plugin_pack_safetensors",
+    "load_plugin_pack_safetensors",
 ]

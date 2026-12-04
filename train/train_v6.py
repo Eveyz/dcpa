@@ -14,15 +14,19 @@ Features:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
 import random as _py_random
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+import numpy as np
 import torch
 import yaml
 
@@ -33,7 +37,7 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
         sys.path.insert(0, _p)
 
 from data.episodic_mixer import inject_episodic_lanes, make_episodic_batch
-from data.ragged_dataloader import build_static_grid_dataloader
+from data.ragged_dataloader import IDX_DTYPE, build_static_grid_dataloader
 from dcpa.compile_utils import get_clean_state_dict
 from dcpa.interfaces import DCPAV6Config, StaticGridBatch
 from dcpa.model_v6 import DCPAModelV6, sample_aux_exit_for_step, sample_loop_steps_for_step
@@ -174,6 +178,29 @@ def compile_v6_submodules(model: DCPAModelV6) -> None:
         model.coda[i] = torch.compile(model.coda[i], dynamic=False)  # type: ignore[assignment]
 
 
+def _atomic_copy_with_retry(src_local: Path, dst_final: Path, *, retries: int = 3) -> None:
+    """Copy a local NVMe staged file onto `dst_final` (e.g. Google Drive FUSE) with atomic rename & retries."""
+    dst_tmp = dst_final.with_name(f".{dst_final.name}.tmp")
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max(1, int(retries)) + 1):
+        try:
+            dst_final.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_local, dst_tmp)
+            os.replace(dst_tmp, dst_final)
+            return
+        except OSError as exc:
+            last_exc = exc
+            try:
+                if dst_tmp.exists():
+                    dst_tmp.unlink()
+            except OSError:
+                pass
+            if attempt < retries:
+                time.sleep(3.0 * attempt)
+    assert last_exc is not None
+    raise last_exc
+
+
 def save_checkpoint(
     out_dir: Path,
     model: DCPAModelV6,
@@ -182,10 +209,15 @@ def save_checkpoint(
     cfg: DCPAV6Config,
     tag: str = "latest",
     scaler: Optional[torch.amp.GradScaler] = None,
-) -> Path:
+    *,
+    export_safetensors: bool = True,
+    strict: bool = True,
+) -> Optional[Path]:
+    """Stage checkpoint on fast local NVMe first, then atomically sync to `out_dir` with FUSE retries."""
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / f"ckpt_{tag}.pt"
-    tmp_path = out_dir / f".ckpt_{tag}.pt.tmp"
+    stage_dir = Path(tempfile.gettempdir())
+    local_stage = stage_dir / f"dcpa_v6_ckpt_{tag}_{os.getpid()}.pt"
     payload: dict[str, Any] = {
         "step": step,
         "config": cfg.to_dict(),
@@ -194,26 +226,51 @@ def save_checkpoint(
     }
     if scaler is not None and scaler.is_enabled():
         payload["grad_scaler"] = scaler.state_dict()
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, ckpt_path)
-    cfg.save_json(out_dir / "config.json")
-    try:
-        from safetensors.torch import save_file as st_save_file
 
-        st_tensors = {
-            k: (
-                v.detach().to("cpu", dtype=torch.float16).contiguous().clone()
-                if v.is_floating_point()
-                else v.detach().cpu().contiguous().clone()
-            )
-            for k, v in payload["model"].items()
-        }
-        st_tmp = out_dir / f".weights_{tag}_fp16.safetensors.tmp"
-        st_dst = out_dir / f"weights_{tag}_fp16.safetensors"
-        st_save_file(st_tensors, str(st_tmp))
-        os.replace(st_tmp, st_dst)
-    except Exception:
-        pass
+    try:
+        torch.save(payload, local_stage)
+        _atomic_copy_with_retry(local_stage, ckpt_path, retries=3)
+        cfg_tmp = stage_dir / f"dcpa_v6_cfg_{os.getpid()}.json"
+        cfg.save_json(cfg_tmp)
+        _atomic_copy_with_retry(cfg_tmp, out_dir / "config.json", retries=2)
+        cfg_tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        if strict:
+            raise
+        fallback = stage_dir / f"dcpa_v6_ckpt_fallback_{tag}.pt"
+        try:
+            if local_stage.is_file():
+                os.replace(local_stage, fallback)
+        except OSError:
+            pass
+        print(
+            f"  [WARN] Periodic checkpoint sync to {ckpt_path} failed after retries ({exc}); "
+            f"continuing training (local backup: {fallback})",
+            flush=True,
+        )
+        return None
+    finally:
+        local_stage.unlink(missing_ok=True)
+
+    if export_safetensors:
+        st_local = stage_dir / f"dcpa_v6_weights_{tag}_{os.getpid()}.safetensors"
+        try:
+            from safetensors.torch import save_file as st_save_file
+
+            st_tensors = {
+                k: (
+                    v.detach().to("cpu", dtype=torch.float16).contiguous().clone()
+                    if v.is_floating_point()
+                    else v.detach().cpu().contiguous().clone()
+                )
+                for k, v in payload["model"].items()
+            }
+            st_save_file(st_tensors, str(st_local))
+            _atomic_copy_with_retry(st_local, out_dir / f"weights_{tag}_fp16.safetensors", retries=3)
+        except Exception:
+            pass
+        finally:
+            st_local.unlink(missing_ok=True)
     return ckpt_path
 
 
@@ -377,6 +434,11 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 if dist_ctx.is_primary:
                     print(f"[Resume][WARN] GradScaler state skipped ({sc_exc})", flush=True)
         start_step = int(ck.get("step", 0))
+        if args.lr is not None:
+            for pg in optimizer.param_groups:
+                pg["base_lr"] = float(cfg.lr) * (0.3 if pg.get("name") == "patch_router" else 1.0)
+        del ck
+        gc.collect()
         if dist_ctx.is_primary:
             print(f"[Resume] Loaded v6 checkpoint {resume_path} at step {start_step}", flush=True)
     elif (not args.smoke) and args.init_from:
@@ -497,12 +559,24 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 for c_idx, c_bin in enumerate(sorted(cap_dir.glob("cap_*_train.bin"))):
                     c_idx_p = c_bin.with_suffix(".idx")
                     if c_idx_p.is_file() and c_bin.stat().st_size > 0:
+                        cap_dom_w: Optional[dict[int, float]] = None
+                        if dom_w:
+                            # Restrict capability shards strictly to configured training domains (e.g. EN+Formal+Python)
+                            # while preserving each shard's natural intra-domain proportions!
+                            idx_mm = np.memmap(c_idx_p, dtype=IDX_DTYPE, mode="r")
+                            lids, cnts = np.unique(idx_mm["lang_id"], return_counts=True)
+                            del idx_mm
+                            cap_dom_w = {
+                                int(l): float(c) for l, c in zip(lids.tolist(), cnts.tolist()) if int(l) in dom_w and int(c) > 0
+                            }
+                            if not cap_dom_w:
+                                continue
                         c_ld = build_static_grid_dataloader(
                             bin_path=c_bin,
                             idx_path=c_idx_p,
                             grid_lanes=cfg.grid_lanes,
                             grid_bytes=cfg.grid_bytes,
-                            domain_weights=None,
+                            domain_weights=cap_dom_w,
                             num_batches=None,
                             seed=args.seed + 88001 + resume_salt + c_idx * 131 + dist_ctx.rank * 997,
                         )
@@ -557,18 +631,22 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
         val_exists = val_bin.exists() and val_idx.exists()
         if val_exists:
-            def val_iter_fn():
-                return iter(
-                    build_static_grid_dataloader(
-                        bin_path=val_bin,
-                        idx_path=val_idx,
-                        grid_lanes=cfg.grid_lanes,
-                        grid_bytes=cfg.grid_bytes,
-                        domain_weights=dom_w or None,
-                        num_batches=64,
-                        seed=args.seed + 12345 + dist_ctx.rank * 997,
-                    )
+            # Materialize fixed CPU validation batches ONCE at startup (exhausting generator cleanly -> 0 lingering mmaps!)
+            _val_n = 2 if args.smoke else 8
+            _val_cached = list(
+                build_static_grid_dataloader(
+                    bin_path=val_bin,
+                    idx_path=val_idx,
+                    grid_lanes=cfg.grid_lanes,
+                    grid_bytes=cfg.grid_bytes,
+                    domain_weights=dom_w or None,
+                    num_batches=_val_n,
+                    seed=args.seed + 12345 + dist_ctx.rank * 997,
                 )
+            )
+
+            def val_iter_fn():
+                return iter(_val_cached)
         else:
             def val_iter_fn():
                 yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 999 + dist_ctx.rank * 997)
@@ -619,6 +697,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     t_log = t_run_start
     steps_since_log = 0
     last_completed_step = start_step
+    saved_at_wallclock = False
     max_wall_sec = float(args.max_wall_hours) * 3600.0 if args.max_wall_hours > 0.0 else 0.0
 
     for step in range(start_step, total_steps):
@@ -723,18 +802,19 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 cfg.grad_clip_norm,
             )
         )
+        loss_ok = bool(last_out is not None and torch.isfinite(last_out.loss_total.detach()).all().item())
         if use_fp16:
             scale_before = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
             opt_stepped = scaler.get_scale() >= scale_before
-        elif math.isfinite(grad_norm):
+        elif math.isfinite(grad_norm) and loss_ok:
             optimizer.step()
             opt_stepped = True
         else:
             if dist_ctx.is_primary:
                 print(
-                    f"[WARN] Non-finite grad_norm={grad_norm} at step {step + 1}; skipping optimizer.step()",
+                    f"[WARN] Non-finite step (grad_norm={grad_norm}, loss_ok={loss_ok}) at step {step + 1}; skipping optimizer.step()",
                     flush=True,
                 )
             optimizer.zero_grad(set_to_none=True)
@@ -835,23 +915,66 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 print(f"  [eval @ {step + 1}] " + " ".join(shown), flush=True)
 
         if dist_ctx.is_primary and (step + 1) % save_every == 0:
-            ckpt = save_checkpoint(out_dir, model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
-            print(f"  [saved] {ckpt}", flush=True)
+            ckpt = save_checkpoint(
+                out_dir,
+                model,
+                optimizer,
+                step + 1,
+                cfg,
+                tag="latest",
+                scaler=scaler,
+                export_safetensors=False,
+                strict=False,
+            )
+            if ckpt is not None:
+                print(f"  [saved] {ckpt}", flush=True)
 
         if max_wall_sec > 0.0:
             local_hit = (time.perf_counter() - t_run_start) >= max_wall_sec
             hit = sync_bool_any(local_hit, dist_ctx, device) if dist_ctx.world_size > 1 else local_hit
             if hit:
                 if dist_ctx.is_primary:
-                    ckpt = save_checkpoint(out_dir, model, optimizer, step + 1, cfg, tag="latest", scaler=scaler)
+                    ckpt = save_checkpoint(
+                        out_dir,
+                        model,
+                        optimizer,
+                        step + 1,
+                        cfg,
+                        tag="latest",
+                        scaler=scaler,
+                        export_safetensors=True,
+                        strict=True,
+                    )
                     print(f"[WallClock] Reached {args.max_wall_hours:.2f}h limit at step {step + 1}; saved {ckpt}.", flush=True)
+                saved_at_wallclock = True
                 break
 
     final_step = min(total_steps, last_completed_step)
     if dist_ctx.is_primary:
-        save_checkpoint(out_dir, model, optimizer, final_step, cfg, tag="latest", scaler=scaler)
+        if not saved_at_wallclock:
+            save_checkpoint(
+                out_dir,
+                model,
+                optimizer,
+                final_step,
+                cfg,
+                tag="latest",
+                scaler=scaler,
+                export_safetensors=True,
+                strict=True,
+            )
         if final_step >= total_steps:
-            save_checkpoint(out_dir, model, optimizer, final_step, cfg, tag="final", scaler=scaler)
+            save_checkpoint(
+                out_dir,
+                model,
+                optimizer,
+                final_step,
+                cfg,
+                tag="final",
+                scaler=scaler,
+                export_safetensors=True,
+                strict=True,
+            )
         (out_dir / "summary.json").write_text(json.dumps(p_stats, indent=2), encoding="utf-8")
     tracker.finish()
     if dist_ctx.world_size > 1:

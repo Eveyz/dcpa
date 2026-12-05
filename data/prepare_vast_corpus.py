@@ -59,6 +59,13 @@ class DataProfileSpec:
     v3_flat: bool = False
     domains: Optional[str] = None
     en_chat_sft: bool = False
+    cap_brain_stress_mb: float = 0.0
+    corpus_loss_mask: Optional[bool] = None
+    flagship_500m_mix: bool = False
+
+    @property
+    def effective_corpus_loss_mask(self) -> bool:
+        return bool(self.v3_flat) if self.corpus_loss_mask is None else bool(self.corpus_loss_mask)
 
 
 PROFILES: dict[str, DataProfileSpec] = {
@@ -390,6 +397,57 @@ PROFILES: dict[str, DataProfileSpec] = {
         domains="0,2,3",
         en_chat_sft=True,
     ),
+    "v6_500m_en_115g": DataProfileSpec(
+        name="v6_500m_en_115g",
+        description=(
+            "DCPA v6 500M Flagship Pure-EN (~115 GB unique text: ~94 GiB pretrain [Wikipedia EN + Cosmopedia-v2 + "
+            "StackExchange Q&A + FineWeb-Edu>=3 + OpenMathInstruct-2 + FineMath-4plus + OpenWebMath + CommitPackFT + "
+            "OpenCodeReasoning-1/2 + Swallow-Code-v2 + python-edu] + ~11.6 GB 6-shard cap_data incl. cap_brain_stress + "
+            "2 GB EN chat/memory-overwrite SFT; pretrain omits .loss_mask.bin -> ~130 GB unpacked fits 225 GB Colab NVMe)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=400.0,
+        stem_upgrade=True,
+        corpus_workers=3,
+        cap_reasoning_mb=2400.0,
+        cap_instruct_mb=1800.0,
+        cap_writing_mb=1800.0,
+        cap_toolcall_mb=800.0,
+        sft_train_mb=2000.0,
+        sft_val_mb=32.0,
+        min_free_gb=145.0,
+        cognitive_v2=True,
+        cap_code_mb=2400.0,
+        cap_brain_stress_mb=2400.0,
+        v3_flat=True,
+        domains="0,2,3",
+        en_chat_sft=True,
+        corpus_loss_mask=False,
+        flagship_500m_mix=True,
+    ),
+    "v6_500m_smoke": DataProfileSpec(
+        name="v6_500m_smoke",
+        description="Fast smoke test of the full v6_500m_en_115g pipeline (no pretrain loss_mask + cap_brain_stress + pure EN 0,2,3).",
+        smoke_quota=True,
+        corpus_scale_factor=1.0,
+        stem_upgrade=True,
+        corpus_workers=2,
+        cap_reasoning_mb=2.0,
+        cap_instruct_mb=2.0,
+        cap_writing_mb=2.0,
+        cap_toolcall_mb=2.0,
+        sft_train_mb=1.0,
+        sft_val_mb=0.125,
+        min_free_gb=2.0,
+        cognitive_v2=True,
+        cap_code_mb=2.0,
+        cap_brain_stress_mb=2.0,
+        v3_flat=True,
+        domains="0,2,3",
+        en_chat_sft=True,
+        corpus_loss_mask=False,
+        flagship_500m_mix=True,
+    ),
 }
 
 
@@ -444,6 +502,7 @@ def verify_all_shards(
     nvme_root: Path,
     *,
     include_cap_code: bool = False,
+    include_cap_brain_stress: bool = False,
     corpus_has_loss_mask: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Verify shard groups (`data`, `cap_reasoning`, `cap_instruct`, `cap_writing`, `cap_toolcall`, optional `cap_code`, `sft`)."""
@@ -526,6 +585,19 @@ def verify_all_shards(
                 cap_dir / "cap_code_val.loss_mask.bin",
             ),
         ]
+    if include_cap_brain_stress:
+        checks["cap_brain_stress"] = [
+            (
+                cap_dir / "cap_brain_stress_train.bin",
+                cap_dir / "cap_brain_stress_train.idx",
+                cap_dir / "cap_brain_stress_train.loss_mask.bin",
+            ),
+            (
+                cap_dir / "cap_brain_stress_val.bin",
+                cap_dir / "cap_brain_stress_val.idx",
+                cap_dir / "cap_brain_stress_val.loss_mask.bin",
+            ),
+        ]
     checks["stage5_sft"] = [
         (
             sft_dir / "sft_train.bin",
@@ -591,7 +663,10 @@ def build_job_plan(
     if spec.cognitive_v2:
         corpus_cmd.append("--cognitive-v2")
     if spec.v3_flat:
-        corpus_cmd.extend(["--v3-flat", "--write-loss-mask"])
+        corpus_cmd.append("--v3-flat")
+        corpus_cmd.append("--write-loss-mask" if spec.effective_corpus_loss_mask else "--no-loss-mask")
+    if spec.flagship_500m_mix:
+        corpus_cmd.append("--flagship-500m-mix")
     if spec.domains:
         corpus_cmd.extend(["--domains", spec.domains])
     if offline_synthetic:
@@ -648,6 +723,22 @@ def build_job_plan(
     }
     if spec.cap_code_mb > 0.0:
         jobs["cap_code"] = _cap_cmd("build_cap_code_v2.py", spec.cap_code_mb, seed + 15)
+    if spec.cap_brain_stress_mb > 0.0:
+        bs_cmd = [
+            python_bin,
+            str(_REPO_ROOT / "data" / "build_cap_brain_stress.py"),
+            "--out-dir",
+            str(cap_dir),
+            "--train-mb",
+            str(spec.cap_brain_stress_mb),
+            "--seed",
+            str(seed + 16),
+        ]
+        if spec.smoke_quota:
+            bs_cmd.append("--smoke-quota")
+        if offline_synthetic:
+            bs_cmd.append("--offline")
+        jobs["cap_brain_stress"] = bs_cmd
     jobs["stage5_sft"] = sft_cmd
     return jobs
 
@@ -763,8 +854,15 @@ def prepare_vast_corpus(
     }
 
     has_cap_code = spec.cap_code_mb > 0.0
+    has_cap_brain_stress = spec.cap_brain_stress_mb > 0.0
+    corpus_mask = spec.effective_corpus_loss_mask
     existing_status = (
-        verify_all_shards(root, include_cap_code=has_cap_code, corpus_has_loss_mask=spec.v3_flat)
+        verify_all_shards(
+            root,
+            include_cap_code=has_cap_code,
+            include_cap_brain_stress=has_cap_brain_stress,
+            corpus_has_loss_mask=corpus_mask,
+        )
         if root.exists()
         else {}
     )
@@ -812,7 +910,12 @@ def prepare_vast_corpus(
     if from_archive:
         _restore_from_archive(from_archive, root)
 
-    status = verify_all_shards(root, include_cap_code=has_cap_code, corpus_has_loss_mask=spec.v3_flat)
+    status = verify_all_shards(
+        root,
+        include_cap_code=has_cap_code,
+        include_cap_brain_stress=has_cap_brain_stress,
+        corpus_has_loss_mask=corpus_mask,
+    )
     pending_jobs: list[tuple[str, list[str]]] = []
     for job_name, cmd in plan.items():
         if not force and status.get(job_name, {}).get("valid", False):
@@ -887,7 +990,12 @@ def prepare_vast_corpus(
                 msg_lines.append(f"  * {j_name} (exit={rc}, log={log_path}):\n    {tail}")
             raise RuntimeError("\n".join(msg_lines))
 
-    final_status = verify_all_shards(root, include_cap_code=has_cap_code, corpus_has_loss_mask=spec.v3_flat)
+    final_status = verify_all_shards(
+        root,
+        include_cap_code=has_cap_code,
+        include_cap_brain_stress=has_cap_brain_stress,
+        corpus_has_loss_mask=corpus_mask,
+    )
     invalid = [k for k, v in final_status.items() if not v["valid"]]
     if invalid:
         raise RuntimeError(f"Shard integrity verification failed for {invalid}: {json.dumps(final_status, indent=2)}")

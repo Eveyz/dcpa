@@ -566,9 +566,9 @@ class DCPAV6Config:
 
     @classmethod
     def v6_500m(cls) -> DCPAV6Config:
-        """500M Entry-Level Flagship (SM80+ BF16 F.grouped_mm): True Ouro + Midpoint Episodic (4L Pre -> 512-slot Ep -> 4L Core x 4 -> 4L Coda, 3:1, E=16, `510.71M`, 12L->24L depth)."""
+        """500M Pure-EN Flagship (SM80+ BF16 F.grouped_mm): True Ouro + Midpoint Episodic (4L Pre -> 512-slot Ep -> 4L Core x 4 -> 4L Coda, 3:1, E=16 Top-2->3, `510.71M` total / `153.87M` active, 12L->24L depth)."""
         return cls(
-            grid_lanes=32,
+            grid_lanes=16,
             grid_bytes=4096,
             grid_segs=768,
             d_byte=384,
@@ -602,7 +602,8 @@ class DCPAV6Config:
             ep_chunk_size=64,
             ep_writes_per_chunk=2,
             num_experts=16,
-            top_k_experts=1,
+            top_k_experts=2,
+            top_k_surprise=3,
             shared_hidden=704,
             routed_hidden=704,
             lr=3e-4,

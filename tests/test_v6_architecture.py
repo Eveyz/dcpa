@@ -113,12 +113,18 @@ def test_v6_presets_and_yaml_configs():
     assert c_200.top_k_experts == 2 and c_200.top_k_surprise == 3
     assert 200_000_000 <= p_200["trainable_total"] <= 230_000_000
     assert p_200["active_avg_per_patch"] / p_200["trainable_total"] < 0.35
+    c_500 = DCPAV6Config.v6_500m()
+    assert c_500.top_k_experts == 2 and c_500.top_k_surprise == 3
     assert 490_000_000 <= p_500["trainable_total"] <= 525_000_000
-    assert p_500["active_avg_per_patch"] / p_500["trainable_total"] < 0.30
+    assert p_500["active_avg_per_patch"] / p_500["trainable_total"] < 0.35
 
     assert "v6_200m_en_45g" in CORPUS_PROFILES
     p_en45 = CORPUS_PROFILES["v6_200m_en_45g"]
     assert p_en45.domains == "0,2,3" and p_en45.en_chat_sft is True and p_en45.sft_train_mb >= 700.0
+    assert "v6_500m_en_115g" in CORPUS_PROFILES
+    p_en115 = CORPUS_PROFILES["v6_500m_en_115g"]
+    assert p_en115.domains == "0,2,3" and p_en115.flagship_500m_mix is True
+    assert p_en115.corpus_loss_mask is False and p_en115.cap_brain_stress_mb >= 2000.0
 
 
 def test_strict_causality_full_model():

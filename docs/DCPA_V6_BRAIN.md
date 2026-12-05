@@ -60,7 +60,7 @@ LocalByteDecoder (W_byte=32 SDPA, weight-tied) ──► Next-byte logits
 | `v6_48m_flat_ep` | Route A Control | `4L + Ep + 4L`, `D=512, E=8` | `53.39M` | `21.54M` (`40.3%`) | `8L` | `264K` (`256×192`) | `2.31 MB` |
 | **`v6_48m`** | **53M Flagship** | **`3L + Ep + 2L×4 + 3L`**, `D=512, E=8` | **`53.12M`** | **`21.27M`** (`40.0%`) | **`8L → 14L`** | `264K` (`256×192`) | **`4.57 MB`** |
 | **`v6_200m`** | **200M Scale-Up** | **`3L + Ep + 3L×4 + 3L`**, `D=768, E=16 (Top-2→3)` | **`210.16M`** | **`64.18M`** (`30.5%`) | **`9L → 18L`** | `494K` (`512×256`) | **`7.84 MB`** |
-| **`v6_500m`** | **500M Entry Flagship** | **`4L + Ep + 4L×4 + 4L`** (`3:1`), `D=1024, E=16` | **`510.71M`** | **`127.92M`** (`25.0%`) | **`12L → 24L`** | `659K` (`512×256`) | **`11.82 MB`** |
+| **`v6_500m`** | **500M Entry Flagship** | **`4L + Ep + 4L×4 + 4L`** (`3:1`), `D=1024, E=16 (Top-2→3)` | **`510.71M`** | **`153.87M`** (`30.1%`) | **`12L → 24L`** | `659K` (`512×256`) | **`11.82 MB`** |
 
 *(Backward-compatible alias `v6_48m_ouro` maps identically to canonical `v6_48m`; legacy `v6_48m_loop` stays intact for TBPTT+Top-0 reference.)*
 

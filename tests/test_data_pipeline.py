@@ -452,3 +452,54 @@ def test_6_static_grid_no_epoch_repeat_and_infinite_stream(corpus_dir: Path):
     it = iter(loader_inf)
     seen = [next(it).x_bytes.clone() for _ in range(5)]
     assert not torch.equal(seen[0], seen[1]) and not torch.equal(seen[0], seen[4])
+
+
+def test_7_cap_brain_stress_and_v6_500m_no_loss_mask(tmp_path: Path):
+    """Test 7: Verify 4-category cap_brain_stress shard builder & --no-loss-mask pretrain DataLoader compatibility."""
+    from data.build_cap_brain_stress import build_cap_brain_stress
+    from data.build_corpus import build_corpus
+    from data.ragged_dataloader import build_static_grid_dataloader
+
+    # 1. Zero-cost brain-stress shard (implicit overwrite + 2/3-hop + noise immunity + honest refusal)
+    bs_dir = tmp_path / "cap_data"
+    meta = build_cap_brain_stress(bs_dir, smoke_quota=True, seed=77)
+    assert meta["train_docs"] > 100 and meta["val_docs"] > 5
+    for cat in ("implicit_overwrite", "multihop_chain", "noise_immunity", "honest_refusal"):
+        assert meta["category_counts"][cat] > 10, f"Missing category {cat} in cap_brain_stress"
+
+    ld_bs = build_static_grid_dataloader(
+        bs_dir / "cap_brain_stress_train.bin",
+        bs_dir / "cap_brain_stress_train.idx",
+        grid_lanes=4,
+        grid_bytes=4096,
+        num_batches=2,
+        seed=42,
+    )
+    b_bs = next(iter(ld_bs))
+    assert bool((b_bs.loss_weight == 0.0).any()) and bool((b_bs.loss_weight == 1.0).any())
+
+    # 2. v3_flat with write_loss_mask=False omits pretrain .loss_mask.bin (saves 50% NVMe!) and loads cleanly
+    pre_dir = tmp_path / "pre_data"
+    build_corpus(
+        out_dir=pre_dir,
+        smoke_quota=True,
+        v3_flat=True,
+        write_loss_mask=False,
+        flagship_500m_mix=True,
+        allowed_domains=(0, 2, 3),
+        offline=True,
+        workers=1,
+    )
+    assert (pre_dir / "train.bin").is_file() and (pre_dir / "train.idx").is_file()
+    assert not (pre_dir / "train.loss_mask.bin").exists()
+    ld_pre = build_static_grid_dataloader(
+        pre_dir / "train.bin",
+        pre_dir / "train.idx",
+        grid_lanes=4,
+        grid_bytes=4096,
+        num_batches=1,
+        seed=42,
+    )
+    b_pre = next(iter(ld_pre))
+    valid_w = b_pre.loss_weight[b_pre.doc_id_byte >= 0]
+    assert valid_w.numel() > 0 and float(valid_w.min().item()) == 1.0 and float(valid_w.max().item()) == 1.0

@@ -1,5 +1,6 @@
-# DCPA v6 500M Entry-Level Flagship (SM80+ BF16 F.grouped_mm, E=16 Fine-Grained MoE, True Ouro + Midpoint Episodic)
-# Exact footprint: 510.71M total | 127.92M active/pass (25.0%!) | 4L Pre -> 512-slot Ep -> 4L Core x 4 -> 4L Coda (3:1, 12L->24L depth!) | O(1) 11.82 MB fp32 (~5.9 MB bf16) state
+# DCPA v6 500M Pure-EN Flagship (SM80+ BF16 F.grouped_mm, E=16 Top-2->3 Anti-Starvation MoE, True Ouro + Midpoint Episodic)
+# Exact footprint: 510.71M total | 153.87M active/pass (30.1%!) | 4L Pre -> 512-slot Ep -> 4L Core x 4 -> 4L Coda (3:1, 12L->24L depth!) | O(1) 11.82 MB fp32 (~5.9 MB bf16) state
+# Concentrated Pure-EN (Wikipedia + Cosmopedia + StackExchange + FineWeb-Edu>=3) + Formal/OpenMathInstruct-2 + Python/CommitPackFT (`domains 0,2,3`, `v6_500m_en_115g`)!
 schema_version: 6
 architecture: dcpa_v6_brain
 experiment_name: dcpa_v6_500m
@@ -7,7 +8,7 @@ preset: v6_500m
 
 model:
   vocab_size: 256
-  grid_lanes: 32
+  grid_lanes: 16
   grid_bytes: 4096
   grid_segs: 768
   max_patch_len: 16
@@ -48,14 +49,14 @@ model:
   ep_sink_max: 5.5
   lambda_ep_ortho: 0.01
   num_experts: 16
-  top_k_experts: 1
+  top_k_experts: 2
   shared_hidden: 704
   routed_hidden: 704
   patcher_mode: surprise
   lambda_fast_ce: 0.10
   use_surprise_memory: true
   use_surprise_adaptive_moe: true
-  top_k_surprise: 2
+  top_k_surprise: 3
   surprise_moe_threshold: 1.0
   lr: 3.0e-4
   weight_decay: 0.05
@@ -63,15 +64,13 @@ model:
 
 data:
   idx_format: "<QIBBBB"
-  corpus_profile: v5_500m_50g
+  corpus_profile: v6_500m_en_115g
   episodic_mix_prob: 0.03
+  anneal_cap_prob: 0.45
   domain_weights:
-    0: 0.42
-    1: 0.22
+    0: 0.72
     2: 0.12
     3: 0.16
-    4: 0.04
-    5: 0.04
 
 hardware:
   amp: auto
@@ -88,7 +87,7 @@ wandb:
   log_every_steps: 10
 
 training:
-  total_steps: 100000
+  total_steps: 480000
   warmup_steps: 2500
   wsd_decay_fraction: 0.18
   min_lr_ratio: 0.05

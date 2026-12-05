@@ -1333,8 +1333,9 @@ def _populate_v3_flat_domain(
     offline: bool,
     seed: int = 2026,
     max_chunk_bytes: int = 3800,
+    flagship_500m_mix: bool = False,
 ) -> dict[str, Any]:
-    """Populate one DCPA-Flat v3.3 domain (`0..5`) using 2025-2026 sources, lossless pre-chunking & x10 loss masks."""
+    """Populate one DCPA-Flat v3.3 / v6-500M domain (`0..5`) with lossless pre-chunking & optional per-source caps."""
     t0 = time.perf_counter()
 
     def _emit_prechunked(raw_text: str, sid: int) -> None:
@@ -1353,38 +1354,72 @@ def _populate_v3_flat_domain(
                 return
 
     if not offline:
-        v3_repos_by_lang: dict[int, tuple[str, ...]] = {
-            0: (
-                "nvidia/Nemotron-CC-v2.1",
-                "HuggingFaceFW/fineweb-edu",
-                "HuggingFaceTB/smollm-corpus",
-            ),
-            1: (
-                "epfml/FineWeb2-HQ",
-                "opencsg/chinese-fineweb-edu-v2",
-                "opencsg/Fineweb-Edu-Chinese-V2.1",
-                "opencsg/chinese-cosmopedia",
-                "BAAI/CCI3-HQ",
-                "BAAI/Infinity-Instruct",
-            ),
-            2: (
-                "nvidia/Nemotron-CC-Math-v1",
-                "HuggingFaceTB/finemath",
-                "open-web-math/open-web-math",
-            ),
-            3: (
-                "tokyotech-llm/swallow-code-v2",
-                "nvidia/Nemotron-CC-Code-v1",
-                "nvidia/OpenCodeReasoning",
-                "nvidia/OpenCodeReasoning-2",
-            ),
-            4: (),
-            5: ("nvidia/Nemotron-CC-Code-v1", "bigcode/the-stack-smol-xl"),
-        }
-        for repo_id in v3_repos_by_lang.get(lang_id, ()):
+        total_target = acc.train_target + acc.val_target
+        if flagship_500m_mix:
+            # Explicit per-source sub-quotas guarantee every high-value source enters the 500M flagship corpus!
+            v3_plan_by_lang: dict[int, tuple[tuple[str, float], ...]] = {
+                0: (
+                    ("wikimedia/wikipedia", 0.22),
+                    ("HuggingFaceTB/smollm-corpus", 0.27),
+                    ("HuggingFaceH4/stack-exchange-preferences", 0.11),
+                    ("HuggingFaceFW/fineweb-edu", 1.00),
+                ),
+                2: (
+                    ("nvidia/OpenMathInstruct-2", 0.36),
+                    ("HuggingFaceTB/finemath", 0.42),
+                    ("open-web-math/open-web-math", 1.00),
+                ),
+                3: (
+                    ("bigcode/commitpackft", 0.05),
+                    ("nvidia/OpenCodeReasoning-2", 0.16),
+                    ("nvidia/OpenCodeReasoning", 0.09),
+                    ("tokyotech-llm/swallow-code-v2", 0.58),
+                    ("HuggingFaceTB/smollm-corpus:python-edu", 1.00),
+                ),
+            }
+            source_plan = v3_plan_by_lang.get(lang_id, ())
+        else:
+            v3_repos_by_lang: dict[int, tuple[str, ...]] = {
+                0: (
+                    "nvidia/Nemotron-CC-v2.1",
+                    "HuggingFaceFW/fineweb-edu",
+                    "HuggingFaceTB/smollm-corpus",
+                ),
+                1: (
+                    "epfml/FineWeb2-HQ",
+                    "opencsg/chinese-fineweb-edu-v2",
+                    "opencsg/Fineweb-Edu-Chinese-V2.1",
+                    "opencsg/chinese-cosmopedia",
+                    "BAAI/CCI3-HQ",
+                    "BAAI/Infinity-Instruct",
+                ),
+                2: (
+                    "nvidia/Nemotron-CC-Math-v1",
+                    "HuggingFaceTB/finemath",
+                    "open-web-math/open-web-math",
+                ),
+                3: (
+                    "tokyotech-llm/swallow-code-v2",
+                    "nvidia/Nemotron-CC-Code-v1",
+                    "nvidia/OpenCodeReasoning",
+                    "nvidia/OpenCodeReasoning-2",
+                ),
+                4: (),
+                5: ("nvidia/Nemotron-CC-Code-v1", "bigcode/the-stack-smol-xl"),
+            }
+            source_plan = tuple((r, 1.0) for r in v3_repos_by_lang.get(lang_id, ()))
+
+        for repo_id, share in source_plan:
             if acc.done:
                 break
-            print(f"  -> [v3_flat | lang_id={lang_id}] streaming {repo_id}...", flush=True)
+            src_start_bytes = acc.train_bytes + acc.val_bytes
+            src_cap_bytes = int(total_target * share) if share < 0.999 else total_target
+            tag = "v6_500m" if flagship_500m_mix else "v3_flat"
+            print(
+                f"  -> [{tag} | lang_id={lang_id}] streaming {repo_id} "
+                f"(cap={src_cap_bytes / (1024*1024):.1f} MB)...",
+                flush=True,
+            )
             for doc_b, mask_b, sid, depth in stream_v3_flat_source(repo_id, max_chunk_bytes=max_chunk_bytes):
                 if lang_id in (3, 5):
                     acc.code_candidates += 1
@@ -1396,7 +1431,7 @@ def _populate_v3_flat_domain(
                     emit_fn(acc, doc_b, sid, v_depth, mask_b)
                 else:
                     emit_fn(acc, doc_b, sid, depth, mask_b)
-                if acc.done:
+                if acc.done or ((acc.train_bytes + acc.val_bytes) - src_start_bytes) >= src_cap_bytes:
                     break
 
         # Top up from v2 high-purity streams if any v3 source is gated or partial
@@ -1435,6 +1470,7 @@ def _populate_single_domain(
     offline: bool = False,
     seed: int = 2026,
     max_chunk_bytes: int = 3800,
+    flagship_500m_mix: bool = False,
 ) -> dict[str, Any]:
     """Populate a single `lang_id` (`0..5`) via `emit_fn(acc, doc_bytes, source_id, max_depth, [loss_mask_bytes])`."""
     if v3_flat:
@@ -1448,6 +1484,7 @@ def _populate_single_domain(
             offline=offline,
             seed=seed,
             max_chunk_bytes=max_chunk_bytes,
+            flagship_500m_mix=flagship_500m_mix,
         )
     if cognitive_v2:
         return _populate_cognitive_v2_domain(
@@ -1666,6 +1703,7 @@ def _worker_spool_domain(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
         write_loss_mask,
         max_chunk_bytes,
         offline,
+        flagship_500m_mix,
     ) = args_tuple
     spool_dir = Path(spool_dir_str)
     spool_dir.mkdir(parents=True, exist_ok=True)
@@ -1740,6 +1778,7 @@ def _worker_spool_domain(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
             offline=offline,
             seed=seed,
             max_chunk_bytes=max_chunk_bytes,
+            flagship_500m_mix=flagship_500m_mix,
         )
     return {
         "lang_id": lang_id,
@@ -1763,16 +1802,18 @@ def build_corpus(
     workers: int = 1,
     cognitive_v2: bool = False,
     v3_flat: bool = False,
-    write_loss_mask: bool = False,
+    write_loss_mask: Optional[bool] = None,
     max_chunk_bytes: int = 3800,
     offline: bool = False,
     hf_token: Optional[str] = None,
     allowed_domains: Optional[tuple[int, ...] | list[int] | set[int]] = None,
+    flagship_500m_mix: bool = False,
 ) -> dict[str, Any]:
     """Stream, filter, deduplicate, and write DCPA `.bin/.idx/.meta.json` (and optional `.loss_mask.bin`) shards."""
     if v3_flat:
         cognitive_v2 = True
-        write_loss_mask = True
+    eff_write_loss_mask = bool(v3_flat) if write_loss_mask is None else bool(write_loss_mask)
+    write_loss_mask = eff_write_loss_mask
     if not offline:
         configure_hf_auth(hf_token)
     out_path = Path(out_dir)
@@ -1934,6 +1975,7 @@ def build_corpus(
                         bool(write_loss_mask),
                         int(max_chunk_bytes),
                         bool(offline),
+                        bool(flagship_500m_mix),
                     )
                     for lid in active_ids
                 ]
@@ -2012,6 +2054,7 @@ def build_corpus(
                     offline=bool(offline),
                     seed=seed,
                     max_chunk_bytes=int(max_chunk_bytes),
+                    flagship_500m_mix=bool(flagship_500m_mix),
                 )
 
     def _file_blake2b(path: Path) -> str:
@@ -2181,8 +2224,21 @@ def main() -> None:
     )
     ap.add_argument(
         "--write-loss-mask",
+        dest="write_loss_mask",
         action="store_true",
+        default=None,
         help="Emit byte-aligned fixed-point x10 .loss_mask.bin alongside .bin/.idx.",
+    )
+    ap.add_argument(
+        "--no-loss-mask",
+        dest="write_loss_mask",
+        action="store_false",
+        help="Omit pretrain .loss_mask.bin (saves 50%% NVMe disk; DataLoader defaults to uniform 1.0 weights).",
+    )
+    ap.add_argument(
+        "--flagship-500m-mix",
+        action="store_true",
+        help="Use explicit per-source 500M flagship sub-quotas (Wikipedia + StackExchange + Cosmopedia + FineWeb-Edu + OpenMathInstruct-2 + FineMath + CommitPackFT + OpenCodeReasoning + Swallow-Code).",
     )
     ap.add_argument(
         "--max-chunk-bytes",
@@ -2229,6 +2285,7 @@ def main() -> None:
         offline=args.offline,
         hf_token=args.hf_token,
         allowed_domains=dom_list,
+        flagship_500m_mix=args.flagship_500m_mix,
     )
 
 

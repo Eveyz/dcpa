@@ -16,10 +16,12 @@ Implements `docs/DCPA_ROADMAP.md` Section 2.3 & 2.4 for `build_corpus.py --cogni
 from __future__ import annotations
 
 import gc
+import html
 import json
 import random
 import re
 import unicodedata
+import urllib.request
 from dataclasses import dataclass
 from typing import Iterator, Optional, Sequence
 
@@ -73,6 +75,12 @@ SID_OPENCODEREASONING_2 = 52
 SID_FINEWEB_EDU_100BT_V3 = 53
 SID_STACK_SMOL_XL_JS_V3 = 54
 SID_OPENWEBMATH_V3 = 55
+# DCPA v6 500M Flagship Pure-EN High-Density Sources (56..60)
+SID_WIKIPEDIA_EN_V6 = 56
+SID_STACKEXCHANGE_QA_V6 = 57
+SID_OPENMATHINSTRUCT2_V6 = 58
+SID_COMMITPACKFT_PY_V6 = 59
+SID_PYTHON_EDU_V6 = 60
 
 
 @dataclass(frozen=True)
@@ -263,6 +271,56 @@ V3_FLAT_SOURCE_DESCRIPTORS: dict[str, SourceDescriptor] = {
         config_name=None,
         split="train",
         data_dir="data/javascript",
+    ),
+    "wikimedia/wikipedia": SourceDescriptor(
+        repo_id="wikimedia/wikipedia",
+        source_id=SID_WIKIPEDIA_EN_V6,
+        lang_id=0,
+        stage_tier=2,
+        text_fields=("text",),
+        description="Ungated English Wikipedia encyclopedia articles (20231101.en) for high-density factual QA.",
+        config_name="20231101.en",
+        split="train",
+    ),
+    "HuggingFaceH4/stack-exchange-preferences": SourceDescriptor(
+        repo_id="HuggingFaceH4/stack-exchange-preferences",
+        source_id=SID_STACKEXCHANGE_QA_V6,
+        lang_id=0,
+        stage_tier=2,
+        text_fields=("question",),
+        description="Ungated StackExchange Q&A pairs (HTML-cleaned, top pm_score accepted answers).",
+        config_name="default",
+        split="train",
+    ),
+    "nvidia/OpenMathInstruct-2": SourceDescriptor(
+        repo_id="nvidia/OpenMathInstruct-2",
+        source_id=SID_OPENMATHINSTRUCT2_V6,
+        lang_id=2,
+        stage_tier=3,
+        text_fields=("problem", "generated_solution"),
+        description="Ungated large-scale step-by-step mathematical problem & verified solution chains.",
+        config_name="default",
+        split="train",
+    ),
+    "bigcode/commitpackft": SourceDescriptor(
+        repo_id="bigcode/commitpackft",
+        source_id=SID_COMMITPACKFT_PY_V6,
+        lang_id=3,
+        stage_tier=3,
+        text_fields=("new_contents",),
+        description="Permissive-licensed Python commit refactor/bugfix files streamed directly from HF JSONL.",
+        config_name="python",
+        split="train",
+    ),
+    "HuggingFaceTB/smollm-corpus:python-edu": SourceDescriptor(
+        repo_id="HuggingFaceTB/smollm-corpus",
+        source_id=SID_PYTHON_EDU_V6,
+        lang_id=3,
+        stage_tier=1,
+        text_fields=("text", "content"),
+        description="Ungated clean educational Python modules (SmolLM Corpus python-edu).",
+        config_name="python-edu",
+        split="train",
     ),
 }
 
@@ -1164,6 +1222,65 @@ def prechunk_document(
     ]
 
 
+_RE_SE_CODE_BLOCK = re.compile(r"<pre[^>]*>\s*<code[^>]*>(.*?)</code>\s*</pre>", re.DOTALL | re.IGNORECASE)
+_RE_SE_INLINE_CODE = re.compile(r"<code[^>]*>(.*?)</code>", re.DOTALL | re.IGNORECASE)
+_RE_SE_PARA_BREAK = re.compile(r"</?(?:p|br|div|li|h[1-6]|blockquote)[^>]*>", re.IGNORECASE)
+_RE_SE_ANY_TAG = re.compile(r"<[^>]+>")
+_PERMISSIVE_CODE_LICENSES = frozenset(
+    {"mit", "apache-2.0", "bsd-2-clause", "bsd-3-clause", "isc", "cc0-1.0", "unlicense", "zlib"}
+)
+
+
+def _clean_stackexchange_html(raw_html: str) -> str:
+    """Convert StackExchange HTML question/answer bodies into clean readable UTF-8 prose + markdown code."""
+    s = _RE_SE_CODE_BLOCK.sub(lambda m: f"\n```\n{html.unescape(m.group(1)).strip()}\n```\n", raw_html)
+    s = _RE_SE_INLINE_CODE.sub(lambda m: f"`{html.unescape(m.group(1)).strip()}`", s)
+    s = _RE_SE_PARA_BREAK.sub("\n", s)
+    s = _RE_SE_ANY_TAG.sub("", s)
+    s = html.unescape(s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _stream_commitpackft_python_jsonl(
+    desc: SourceDescriptor,
+    *,
+    max_chunk_bytes: int,
+    min_chunk_bytes: int,
+) -> Iterator[tuple[bytes, bytes, int, int]]:
+    """Stream permissive-licensed Python files from `bigcode/commitpackft` JSONL without `trust_remote_code`."""
+    url = "https://huggingface.co/datasets/bigcode/commitpackft/resolve/main/data/python/data.jsonl"
+    headers = {"User-Agent": "dcpa-corpus/6.0"}
+    try:
+        from data.hf_auth import resolve_hf_token
+
+        tok = resolve_hf_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    except Exception:
+        pass
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        for raw_line in resp:
+            if not raw_line:
+                continue
+            try:
+                row = json.loads(raw_line.decode("utf-8", errors="strict"))
+            except Exception:
+                continue
+            lic = str(row.get("license") or "").strip().lower()
+            if lic and lic not in _PERMISSIVE_CODE_LICENSES:
+                continue
+            code = str(row.get("new_contents") or "").strip()
+            if not code or len(code) < 80 or len(code) > 40000:
+                continue
+            subj = str(row.get("subject") or "").strip().replace("\n", " ")[:140]
+            body = f"# {subj}\n{code}\n" if subj else f"{code}\n"
+            for pc in prechunk_document(body, lang_id=desc.lang_id, max_chunk_bytes=max_chunk_bytes):
+                if len(pc.raw_bytes) >= min_chunk_bytes:
+                    yield pc.raw_bytes, pc.loss_mask_bytes, desc.source_id, pc.max_depth
+
+
 def stream_v3_flat_source(
     repo_id: str,
     *,
@@ -1178,6 +1295,17 @@ def stream_v3_flat_source(
     desc = V3_FLAT_SOURCE_DESCRIPTORS.get(repo_id)
     if desc is None:
         raise KeyError(f"Unregistered v3 source descriptor: {repo_id!r}")
+    if repo_id == "bigcode/commitpackft":
+        try:
+            yield from _stream_commitpackft_python_jsonl(
+                desc, max_chunk_bytes=max_chunk_bytes, min_chunk_bytes=min_chunk_bytes
+            )
+        except Exception as exc:
+            print(f"  [INFO] v3 source {repo_id} skipped ({type(exc).__name__}); falling back.", flush=True)
+        finally:
+            gc.collect()
+        return
+
     try:
         from datasets import load_dataset
         from data.hf_auth import hf_token_kwargs
@@ -1196,21 +1324,56 @@ def stream_v3_flat_source(
             ds = load_dataset(*load_args, split=desc.split, streaming=True, **extra_kw, **hf_token_kwargs())
         for row in ds:
             text_val = ""
-            for field in desc.text_fields:
-                v = row.get(field)
-                if isinstance(v, str) and v.strip():
-                    text_val = v
-                    break
-                if field == "conversations" and isinstance(v, list):
-                    parts = [
-                        str(turn.get("value") or turn.get("content") or "").strip()
-                        for turn in v
-                        if isinstance(turn, dict)
+            if repo_id == "HuggingFaceFW/fineweb-edu":
+                sc = row.get("score")
+                if sc is not None and float(sc) < 3.0:
+                    continue
+                text_val = str(row.get("text") or "").strip()
+            elif repo_id == "wikimedia/wikipedia":
+                title = str(row.get("title") or "").strip()
+                body = str(row.get("text") or "").strip()
+                if len(body) >= 240:
+                    text_val = f"# {title}\n\n{body}\n" if title else body
+            elif repo_id == "HuggingFaceH4/stack-exchange-preferences":
+                q_raw = str(row.get("question") or "")
+                ans_list = row.get("answers") or []
+                if isinstance(ans_list, list) and ans_list:
+                    scored = [
+                        a
+                        for a in ans_list
+                        if isinstance(a, dict) and str(a.get("text") or "").strip()
                     ]
-                    joined = "\n\n".join(p for p in parts if p)
-                    if joined:
-                        text_val = joined
+                    if scored:
+                        best = max(
+                            scored,
+                            key=lambda a: (1 if a.get("selected") else 0, int(a.get("pm_score") or 0)),
+                        )
+                        if int(best.get("pm_score") or 0) >= 2 or bool(best.get("selected")):
+                            q_c = _clean_stackexchange_html(q_raw)
+                            a_c = _clean_stackexchange_html(str(best.get("text") or ""))
+                            if len(q_c) >= 40 and len(a_c) >= 80:
+                                text_val = f"Question:\n{q_c}\n\nAnswer:\n{a_c}\n"
+            elif repo_id == "nvidia/OpenMathInstruct-2":
+                prob = str(row.get("problem") or "").strip()
+                sol = str(row.get("generated_solution") or "").strip()
+                if prob and sol:
+                    text_val = f"Problem:\n{prob}\n\nSolution:\n{sol}\n"
+            else:
+                for field in desc.text_fields:
+                    v = row.get(field)
+                    if isinstance(v, str) and v.strip():
+                        text_val = v
                         break
+                    if field == "conversations" and isinstance(v, list):
+                        parts = [
+                            str(turn.get("value") or turn.get("content") or "").strip()
+                            for turn in v
+                            if isinstance(turn, dict)
+                        ]
+                        joined = "\n\n".join(p for p in parts if p)
+                        if joined:
+                            text_val = joined
+                            break
             if not text_val:
                 continue
             for pc in prechunk_document(text_val, lang_id=desc.lang_id, max_chunk_bytes=max_chunk_bytes):

@@ -108,6 +108,8 @@ class O1ChatSession:
         self.max_tool_steps: int = int(max_tool_steps)
         self.tools_header_absorbed: bool = False
         self.last_tool_trace: list[dict[str, Any]] = []
+        self.last_turn_raw_bytes: bytes = b""
+        self.last_turn_loss_mask: bytes = b""
         self._snapshots: dict[str, tuple[DCPAV6StreamState, int, int, bool]] = {}
 
         # Milestone 2 Awake Surprise Capture Ring & Hot-Mount Sleep Plugin Paths
@@ -380,9 +382,18 @@ class O1ChatSession:
         if tools_active:
             self._ensure_tool_header_absorbed()
 
+        rec_raw = bytearray()
+        rec_msk = bytearray()
+        if tools_active and self.turns == 0 and self.tool_registry is not None:
+            hdr_b = self.tool_registry.render_header().encode("utf-8", errors="strict")
+            rec_raw.extend(hdr_b)
+            rec_msk.extend(b"\x00" * len(hdr_b))
+
         clean_u = sanitize_raw_text(user_text).strip()
         u_bytes = clean_u.encode("utf-8", errors="ignore")
         turn_in = TURN_USER_PREFIX + u_bytes + b"\n" + TURN_ASST_PREFIX
+        rec_raw.extend(turn_in)
+        rec_msk.extend(b"\x00" * len(turn_in))
 
         peak_s, mean_s = (0.0, 0.0)
         if self.sleep_ring is not None and self.auto_capture_surprise:
@@ -431,6 +442,8 @@ class O1ChatSession:
 
             if nxt == TURN_EOT_BYTE:
                 self._absorb_bytes(TURN_EOT_SUFFIX)
+                rec_raw.extend(TURN_EOT_SUFFIX)
+                rec_msk.extend(bytes([25]) * len(TURN_EOT_SUFFIX))
                 break
 
             out.append(nxt)
@@ -447,10 +460,14 @@ class O1ChatSession:
             if tools_active and nxt == TOOL_CALL_BYTE:
                 in_tool_call = True
                 pending_utf8.clear()
+                rec_raw.append(nxt)
+                rec_msk.append(25)
                 continue
 
             if tools_active and nxt == TOOL_SUSPEND_BYTE and tool_steps < eff_max_tools:
                 assert self.tool_registry is not None
+                rec_raw.append(nxt)
+                rec_msk.append(25)
                 seg = bytes(out[last_call_end:])
                 c_pos = seg.rfind(TOOL_CALL_PREFIX)
                 if c_pos >= 0:
@@ -463,6 +480,14 @@ class O1ChatSession:
                 obs_b = format_tool_observation_after_suspend(obs_str)
                 self._absorb_bytes(obs_b)
                 self.flush_episodic()
+                if obs_b.startswith(b"\n"):
+                    rec_raw.append(0x0A)
+                    rec_msk.append(25)
+                    rec_raw.extend(obs_b[1:])
+                    rec_msk.extend(b"\x00" * (len(obs_b) - 1))
+                else:
+                    rec_raw.extend(obs_b)
+                    rec_msk.extend(b"\x00" * len(obs_b))
                 self.last_tool_trace.append({"call": call_str, "obs": obs_str, "ok": bool(ok)})
                 tool_steps += 1
                 last_call_end = len(out)
@@ -474,6 +499,8 @@ class O1ChatSession:
                     sys.stdout.flush()
                 continue
 
+            rec_raw.append(nxt)
+            rec_msk.append(25 if in_tool_call else 10)
             if not in_tool_call:
                 visible_out.append(nxt)
                 if stream_stdout:
@@ -490,6 +517,11 @@ class O1ChatSession:
                             pending_utf8.clear()
         else:
             self._absorb_bytes(TURN_EOT_SUFFIX)
+            rec_raw.extend(TURN_EOT_SUFFIX)
+            rec_msk.extend(bytes([25]) * len(TURN_EOT_SUFFIX))
+
+        self.last_turn_raw_bytes = bytes(rec_raw)
+        self.last_turn_loss_mask = bytes(rec_msk)
 
         if stream_stdout:
             if pending_utf8:

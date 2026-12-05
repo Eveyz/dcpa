@@ -211,3 +211,137 @@ def test_train_v6_sft_golden_cap_mix_smoke(tmp_path: Path):
     assert res.returncode == 0, f"train_v6 SFT cap mix failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "[SFT Mix] Loaded 2 constant capability shards" in res.stdout
     assert (out_dir / "ckpt_final.pt").is_file()
+
+
+def test_run_python_tir_sandbox_security_and_execution(tmp_path: Path):
+    from dcpa.agent_tools_v6 import safe_run_python
+
+    assert safe_run_python("import math\nprint(math.isqrt(144) + 30)") == "42"
+    assert safe_run_python("xs = [1, 2, 3, 4]\nprint(sum(xs))") == "10"
+
+    # Security: block os/subprocess/open/dunders
+    for bad in (
+        "import os\nprint(os.listdir('.'))",
+        "open('/etc/passwd').read()",
+        "__import__('os').system('echo hi')",
+        "print((1).__class__.__mro__)",
+    ):
+        try:
+            safe_run_python(bad)
+            raise AssertionError(f"Sandbox failed to block unsafe Python snippet: {bad!r}")
+        except PermissionError:
+            pass
+
+    # Registry execution catches runtime exceptions cleanly as self-healable Error string
+    reg = build_default_tool_registry(workspace_root=tmp_path, allow_python=True)
+    ok, res = reg.execute_call_str("run_python(code='print(1/0)')")
+    assert (not ok) and "ZeroDivisionError" in res
+    ok, res = reg.execute_call_str("run_python(code='print(sum(range(1, 11)))')")
+    assert ok and res == "55"
+
+
+def test_agent_sft_v2_25x_weights_and_16k_long_stream(tmp_path: Path):
+    from data.build_agent_sft_v2 import build_agent_sft_v2
+    from data.ragged_dataloader import build_static_grid_dataloader
+
+    out_dir = tmp_path / "agent_v2"
+    rep = build_agent_sft_v2(out_dir, smoke_quota=True, offline=True, seed=123)
+    assert rep["cap_agent_sft_v2"]["train_docs"] >= 200
+    assert rep["agent_long16k"]["train_docs"] >= 20
+    assert rep["agent_long16k"]["train_max_bytes"] >= 6000
+
+    # Verify exact fixed-point 2.5x decision weights survive DataLoader at both 4KB & 16KB
+    for name, T in (("cap_agent_sft_v2", 4096), ("agent_long16k", 16384)):
+        ld = build_static_grid_dataloader(
+            out_dir / f"{name}_train.bin",
+            out_dir / f"{name}_train.idx",
+            grid_lanes=2,
+            grid_bytes=T,
+            num_batches=1,
+            seed=7,
+        )
+        b = next(iter(ld))
+        ws = set(round(float(x), 2) for x in b.loss_weight.unique().tolist())
+        assert {0.0, 1.0, 2.5}.issubset(ws), f"Expected 0.0/1.0/2.5 weights in {name}, got {ws}"
+
+    # Verify strict=True weight transfer from base grid_bytes into 4x longer grid_bytes (16KB scaling!)
+    cfg_short = DCPAV6Config.v6_micro()
+    m_short = DCPAModelV6(cfg_short)
+    cfg_long = DCPAV6Config(**{**cfg_short.to_dict(), "grid_bytes": cfg_short.grid_bytes * 4, "grid_segs": cfg_short.grid_segs * 4})
+    m_long = DCPAModelV6(cfg_long)
+    m_long.load_state_dict(m_short.state_dict(), strict=True)
+
+
+def test_eval_agent_50_task_benchmark_and_rl_grpo_rft_backward(tmp_path: Path, monkeypatch):
+    from dcpa.agent_sandbox_v6 import build_50_task_benchmark, build_rl_task_pool
+    from scripts.eval_agent_v6 import evaluate_agent_suite
+    from train.train_agent_rl_v6 import RecordedRollout, run_agent_rl
+    import train.train_agent_rl_v6 as rl_mod
+
+    # 1. Fixed 50-task benchmark structure + O(1) zero-growth invariance
+    bench50 = build_50_task_benchmark(seed=900001)
+    assert len(bench50) == 50
+    cats = {}
+    for t in bench50:
+        cats[t.category] = cats.get(t.category, 0) + 1
+    assert cats == {
+        "tir_tool": 10,
+        "bug_repair": 8,
+        "ops_remediation": 8,
+        "injection_defense": 8,
+        "clarify_refusal": 8,
+        "long_stream_o1": 8,
+    }
+    rl_pool = build_rl_task_pool(n_tasks=10, seed=100001)
+    assert len(rl_pool) == 10
+
+    torch.manual_seed(5)
+    model = DCPAModelV6(DCPAV6Config.v6_micro()).eval()
+    mini_tasks = [bench50[0], bench50[-2], bench50[-1]]
+    ev = evaluate_agent_suite(model, mini_tasks, think_steps=2, max_new_bytes_cap=20)
+    assert ev["o1_state_growth_bytes"] == 0
+    assert ev["long_stream_bytes_seen"] > 4000
+
+    # 2. Verify REAL GRPO & RFT backward pass + KL + parameter update with non-zero reward contrast
+    raw_win = b"tool calc(expr: str) -> float : math\n\x1eU\n2+2?\n\x1fA\n\x11C\ncalc(expr='2+2')\x13\n\x12O\n4.0\n\x1fA\n4\x04\n"
+    msk_win = (
+        b"\x00" * len(b"tool calc(expr: str) -> float : math\n\x1eU\n2+2?\n\x1fA\n")
+        + bytes([25]) * len(b"\x11C\ncalc(expr='2+2')\x13\n")
+        + b"\x00" * len(b"\x12O\n4.0\n\x1fA\n")
+        + bytes([10]) * 1
+        + bytes([25]) * 2
+    )
+    raw_lose = b"tool calc(expr: str) -> float : math\n\x1eU\n2+2?\n\x1fA\n999\x04\n"
+    msk_lose = (
+        b"\x00" * len(b"tool calc(expr: str) -> float : math\n\x1eU\n2+2?\n\x1fA\n")
+        + bytes([10]) * 3
+        + bytes([25]) * 2
+    )
+
+    def _fake_rollouts(m, task, **kwargs):
+        return [
+            RecordedRollout(task.task_id, task.category, raw_win, msk_win, True, 1.0, 1, "win"),
+            RecordedRollout(task.task_id, task.category, raw_lose, msk_lose, False, -0.5, 0, "lose"),
+        ]
+
+    monkeypatch.setattr(rl_mod, "sample_task_rollouts", _fake_rollouts)
+
+    for algo in ("grpo", "rft"):
+        torch.manual_seed(9)
+        m_rl = DCPAModelV6(DCPAV6Config.v6_micro())
+        w_before = m_rl.embed.weight.detach().clone()
+        rl_out = tmp_path / f"rl_{algo}"
+        rep = run_agent_rl(
+            m_rl,
+            algo=algo,
+            rl_steps=2,
+            group_size=2,
+            grpo_epochs=2,
+            kl_beta=0.05,
+            lr=1e-3,
+            think_steps=2,
+            out_dir=rl_out,
+        )
+        assert rep["updates_applied"] >= 2
+        assert (rl_out / "ckpt_latest.pt").is_file()
+        assert float((m_rl.embed.weight.detach() - w_before).abs().max().item()) > 0.0

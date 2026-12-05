@@ -18,6 +18,9 @@ import json
 import math
 import operator
 import os
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -83,6 +86,95 @@ def safe_calc(expr: str) -> float:
     if not math.isfinite(val):
         raise ValueError("Non-finite arithmetic result")
     return round(val, 10)
+
+
+_ALLOWED_PY_IMPORTS: frozenset[str] = frozenset(
+    {
+        "math",
+        "statistics",
+        "json",
+        "re",
+        "datetime",
+        "collections",
+        "itertools",
+        "functools",
+        "decimal",
+        "fractions",
+        "csv",
+        "io",
+        "hashlib",
+        "random",
+        "string",
+        "heapq",
+        "bisect",
+    }
+)
+_BLOCKED_PY_NAMES: frozenset[str] = frozenset(
+    {
+        "__import__",
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "input",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "memoryview",
+    }
+)
+
+
+def _validate_safe_python_ast(code: str) -> None:
+    """Strictly allow pure computation + whitelisted stdlib modules before running sandboxed Python."""
+    if not code or len(code.encode("utf-8")) > 2048:
+        raise ValueError("Python snippet must be non-empty and <= 2048 bytes")
+    tree = ast.parse(code, mode="exec")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".")[0]
+                if root_mod not in _ALLOWED_PY_IMPORTS:
+                    raise PermissionError(f"Import '{alias.name}' is not allowed in sandbox")
+        elif isinstance(node, ast.ImportFrom):
+            root_mod = (node.module or "").split(".")[0]
+            if root_mod not in _ALLOWED_PY_IMPORTS:
+                raise PermissionError(f"Import from '{node.module}' is not allowed in sandbox")
+        elif isinstance(node, ast.Name) and (node.id in _BLOCKED_PY_NAMES or node.id.startswith("__")):
+            raise PermissionError(f"Identifier '{node.id}' is disallowed in sandbox")
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            raise PermissionError(f"Dunder attribute '{node.attr}' is disallowed in sandbox")
+
+
+def safe_run_python(code: str, *, timeout_sec: float = 2.5, max_out_bytes: int = 900) -> str:
+    """Execute a pure-Python TIR snippet in an isolated timed subprocess and return stdout (or concise error)."""
+    src = str(code).replace("\r\n", "\n").replace("\r", "\n")
+    _validate_safe_python_ast(src)
+    with tempfile.TemporaryDirectory(prefix="dcpa_pybox_") as tmp_dir:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", src],
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_sec),
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"},
+            check=False,
+        )
+    if proc.returncode != 0:
+        err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+        tail = " | ".join(err_lines[-2:]) if err_lines else f"exit code {proc.returncode}"
+        raise RuntimeError(tail[:300])
+    out = sanitize_raw_text(proc.stdout).strip()
+    if not out:
+        return "(no stdout)"
+    raw_b = out.encode("utf-8", errors="ignore")
+    if len(raw_b) > max_out_bytes:
+        return raw_b[:max_out_bytes].decode("utf-8", errors="ignore") + " ...[truncated]"
+    return out
 
 
 def _literal_from_ast(node: ast.AST) -> Any:
@@ -191,6 +283,7 @@ def build_default_tool_registry(
     workspace_root: Optional[str | Path] = None,
     *,
     allow_writes: bool = False,
+    allow_python: bool = True,
     max_obs_bytes: int = 1200,
 ) -> AgentToolRegistry:
     """Create the default workspace-jailed DCPA v6 Agent tool registry."""
@@ -321,6 +414,14 @@ def build_default_tool_registry(
         _unit_convert,
     )
     reg.register("hash_digest", (("algo", "str"), ("payload", "str")), "str", "compute hex cryptographic digest", _hash_digest)
+    if allow_python:
+        reg.register(
+            "run_python",
+            (("code", "str"),),
+            "str",
+            "execute pure python snippet in sandbox and return stdout",
+            safe_run_python,
+        )
     if allow_writes:
         reg.register(
             "write_patch",
@@ -336,6 +437,7 @@ __all__ = [
     "AgentToolSpec",
     "AgentToolRegistry",
     "safe_calc",
+    "safe_run_python",
     "parse_safe_tool_call",
     "build_default_tool_registry",
 ]

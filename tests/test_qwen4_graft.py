@@ -1,0 +1,414 @@
+"""Comprehensive unit & integration tests for DCPA × Qwen4-35B T0 Full-Suite Grafting."""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_TRAIN_PY = _REPO_ROOT / "dcpa-train-py"
+for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from dcpa.qwen4_graft import (
+    QWEN4_EPISODIC_FORMAT,
+    QWEN4_PLUGIN_FORMAT,
+    DCPA_Qwen4_GraftWrapper,
+    EpisodicMetadataSidecar,
+    GlassBoxSession,
+    Qwen4EpisodicSlotBank,
+    Qwen4PluginPack,
+    TrainableQwen4Plugin,
+    compute_true_sparse_plugin_residual,
+    load_qwen4_plugin_safetensors,
+    parse_layer_indices,
+    render_glassbox_html,
+    save_qwen4_plugin_safetensors,
+    train_qwen4_plugin,
+)
+from train.train_qwen4_t0 import _ByteStubTokenizer, _MockQwen4Model, tokenize_qa_batches
+
+
+def _make_distinct_domain_batches(
+    d_vocab: int = 256,
+) -> tuple[list[dict[str, torch.Tensor]], list[dict[str, torch.Tensor]], list[dict[str, torch.Tensor]]]:
+    """Create cleanly separable target vs anchor batches for fast deterministic unit tests."""
+    tok = _ByteStubTokenizer()
+    train_rows = [
+        {"prompt": "eGFR 24 metformin?", "response": "Contraindicated due to lactic acidosis risk; discontinue metformin."},
+        {"prompt": "HIT platelet drop heparin?", "response": "Stop all heparin immediately and start argatroban infusion."},
+        {"prompt": "Hyperkalemia peaked T waves?", "response": "Give IV calcium gluconate first to stabilize cardiac membrane."},
+        {"prompt": "STEMI antiplatelet loading?", "response": "Administer aspirin 325 mg plus P2Y12 inhibitor and urgent PCI."},
+    ]
+    val_rows = [
+        {"prompt": "eGFR 22 metformin check?", "response": "Contraindicated due to lactic acidosis; discontinue metformin."},
+        {"prompt": "Heparin induced thrombocytopenia?", "response": "Stop all heparin and initiate argatroban anticoagulation."},
+    ]
+    anchor_rows = [
+        {"prompt": "Python merge intervals", "response": "Sort by start time and merge overlapping bounds in O(N log N)."},
+        {"prompt": "SQL top 3 customers", "response": "SELECT customer_id, SUM(amount) FROM orders GROUP BY 1 LIMIT 3;"},
+        {"prompt": "Rust Vec capacity", "response": "Use Vec::with_capacity to avoid repeated heap reallocations."},
+        {"prompt": "Git rebase interactive", "response": "Run git rebase -i HEAD~3 to squash and clean local commits."},
+    ]
+    train_b = tokenize_qa_batches(train_rows, tok, batch_size=2, max_seq_len=128)
+    val_b = tokenize_qa_batches(val_rows, tok, batch_size=2, max_seq_len=128)
+    anchor_b = tokenize_qa_batches(anchor_rows, tok, batch_size=2, max_seq_len=128)
+    return train_b, val_b, anchor_b
+
+
+def test_introspection_and_layer_parsing() -> None:
+    """Auto-introspect a 40-layer Qwen4-like 3:1 hybrid multimodal backbone & parse specs."""
+    model = _MockQwen4Model(vocab_size=256, hidden_size=32, n_layers=40)
+    wrapper = DCPA_Qwen4_GraftWrapper(model, model_id="Qwen/Qwen4-35B-A3B-FP8", plugin_layers="back_half")
+    info = wrapper.info
+
+    assert info.model_type == "qwen4_moe"
+    assert info.n_total_layers == 40
+    assert info.hidden_size == 32
+    assert info.vocab_size == 256
+    assert len(info.linear_layer_indices) == 30
+    assert len(info.qsa_layer_indices) == 10
+    assert info.qsa_layer_indices == (3, 7, 11, 15, 19, 23, 27, 31, 35, 39)
+    assert info.plugin_layer_indices == tuple(range(20, 40))
+    assert info.episodic_write_layer == 19
+    assert info.episodic_read_layers[-1] == 39
+    assert len(info.arch_fingerprint()) == 16
+
+    assert parse_layer_indices("all", 8) == (0, 1, 2, 3, 4, 5, 6, 7)
+    assert parse_layer_indices("every_2", 8) == (0, 2, 4, 6)
+    assert parse_layer_indices("back_every_2", 8) == (4, 6)
+    assert parse_layer_indices("2..5", 8) == (2, 3, 4, 5)
+    assert parse_layer_indices("7,1,3", 8) == (1, 3, 7)
+
+
+def test_step0_exact_zero_parity_plugin_and_episodic() -> None:
+    """Zero-init plugin + zero-init Midpoint EpisodicSlotBank must match unmodified base 0.0 exactly."""
+    torch.manual_seed(7)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8).eval()
+    ids = torch.randint(1, 200, (2, 24), dtype=torch.long)
+    am = torch.ones_like(ids)
+
+    with torch.no_grad():
+        raw_logits = base(input_ids=ids, attention_mask=am).logits.clone()
+
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base,
+        plugin_layers="back_half",
+        enable_episodic=True,
+        ep_num_slots=16,
+        ep_dk=16,
+        ep_dv=32,
+        ep_chunk_size=8,
+    )
+    zero_plug = TrainableQwen4Plugin(
+        pack_id="zero_init",
+        layer_indices=wrapper.info.plugin_layer_indices,
+        d_model=64,
+        experts_per_layer=2,
+        hidden_dim=32,
+    )
+    wrapper.mount_plugin(zero_plug.to_pack())
+
+    with torch.no_grad():
+        graft_logits = wrapper(ids, attention_mask=am, use_cache=False).logits
+
+    assert float((graft_logits - raw_logits).abs().max().item()) == 0.0
+
+
+def test_true_sparse_plugin_zero_drift_multi_mount_and_attribution() -> None:
+    """True-sparse residual emits exact 0.0 when orthogonal, fires only on aligned tokens, supports multi-mount."""
+    D, H = 32, 16
+    e1 = torch.zeros((1, D))
+    e1[0, 0] = 1.0
+    e2 = torch.zeros((1, D))
+    e2[0, 1] = 1.0
+
+    w_gu = torch.ones((1, 2 * H, D)) * 0.5
+    w_d = torch.ones((1, D, H)) * 0.25
+
+    layer_packs = {
+        "med": {"proto_keys": e1, "tau": torch.tensor([0.5]), "alpha": torch.tensor([3.0]), "w_gu": w_gu, "w_d": w_d},
+        "priv": {"proto_keys": e2, "tau": torch.tensor([0.5]), "alpha": torch.tensor([3.0]), "w_gu": w_gu, "w_d": w_d},
+    }
+
+    # Token orthogonal to both prototypes (dim 5) -> exact 0.0 residual & 0.0 attribution
+    x_orth = torch.zeros((1, 4, D))
+    x_orth[..., 5] = 1.0
+    attr_orth: dict[str, float] = {}
+    y_orth = compute_true_sparse_plugin_residual(x_orth, layer_packs, plugin_top_k=2, record_attribution=attr_orth)
+    assert float(y_orth.abs().max().item()) == 0.0
+    assert attr_orth["med"] == 0.0 and attr_orth["priv"] == 0.0
+
+    # Token aligned strictly with `med` (dim 0) -> `med > 0`, `priv == 0.0` (non-leakage!)
+    x_med = torch.zeros((1, 4, D))
+    x_med[..., 0] = 1.0
+    attr_med: dict[str, float] = {}
+    y_med = compute_true_sparse_plugin_residual(x_med, layer_packs, plugin_top_k=2, record_attribution=attr_med)
+    assert float(y_med.abs().max().item()) > 0.0
+    assert attr_med["med"] > 0.5
+    assert attr_med["priv"] == 0.0
+
+    # Wrapper mount & unmount parity check
+    torch.manual_seed(11)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=D, n_layers=8).eval()
+    wrapper = DCPA_Qwen4_GraftWrapper(base, plugin_layers="back_half")
+    ids = torch.randint(1, 200, (1, 12))
+    with torch.no_grad():
+        base_out = wrapper(ids).logits.clone()
+
+    n_p = len(wrapper.info.plugin_layer_indices)
+    pack = Qwen4PluginPack(
+        pack_id="p1",
+        layer_indices=wrapper.info.plugin_layer_indices,
+        proto_keys=F.normalize(torch.ones((n_p, 1, D)), dim=-1),
+        tau=torch.full((n_p, 1), 0.35),
+        alpha=torch.full((n_p, 1), 2.0),
+        w_gu=torch.ones((n_p, 1, 2 * H, D)) * 0.2,
+        w_d=torch.ones((n_p, 1, D, H)) * 0.2,
+    )
+    wrapper.mount_plugin(pack)
+    assert wrapper.list_mounted_plugins() == ["p1"]
+    assert wrapper.unmount_plugin("p1") is True
+    assert wrapper.list_mounted_plugins() == []
+    with torch.no_grad():
+        after_unmount = wrapper(ids).logits
+    assert float((after_unmount - base_out).abs().max().item()) == 0.0
+
+
+def test_train_qwen4_plugin_gate5_and_base_immutability(tmp_path: Path) -> None:
+    """End-to-end Gate 5 plugin training: 0.0 anchor drift, positive gain, 100% immutable base, atomic safetensors."""
+    torch.manual_seed(42)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=128, n_layers=8)
+    base_snapshot = {k: v.detach().clone() for k, v in base.state_dict().items()}
+
+    wrapper = DCPA_Qwen4_GraftWrapper(base, model_id="Qwen/Qwen4-35B-A3B-TEST", plugin_layers="back_half")
+    train_b, val_b, anchor_b = _make_distinct_domain_batches()
+
+    pack, report = train_qwen4_plugin(
+        wrapper,
+        pack_id="med_unit",
+        train_batches=train_b,
+        anchor_batches=anchor_b,
+        val_batches=val_b,
+        mode="domain",
+        steps=25,
+        polish_steps=10,
+        experts_per_layer=2,
+        hidden_dim=32,
+        lr=8e-3,
+        use_bf16=False,
+        log_every=0,
+    )
+
+    assert report.passed_zero_drift is True
+    assert report.anchor_max_logit_drift == 0.0
+    assert report.anchor_active_rate == 0.0
+    assert report.active_layers > 0
+    assert report.train_nll_after < report.train_nll_before
+    assert report.val_nll_before is not None and report.val_nll_after is not None
+
+    # Base weights must be 100% bit-for-bit untouched
+    for k, orig in base_snapshot.items():
+        assert torch.equal(base.state_dict()[k], orig), f"Base weight {k} mutated!"
+
+    # Atomic safetensors save/load roundtrip + strict fingerprint check
+    out_p = save_qwen4_plugin_safetensors(
+        pack,
+        tmp_path / "med_unit.dcpa_expert.safetensors",
+        backbone_info=wrapper.info,
+        save_dtype=torch.float32,
+    )
+    reloaded, meta = load_qwen4_plugin_safetensors(
+        out_p, expected_info=wrapper.info, strict_fingerprint=True
+    )
+    assert meta["format"] == QWEN4_PLUGIN_FORMAT
+    assert reloaded.pack_id == "med_unit"
+    assert torch.allclose(reloaded.proto_keys, pack.proto_keys, atol=1e-6)
+    assert torch.allclose(reloaded.tau, pack.tau, atol=1e-6)
+    assert torch.allclose(reloaded.w_d, pack.w_d, atol=1e-6)
+
+    # Mismatched backbone fingerprint must fail loudly under strict_fingerprint=True
+    other_wrapper = DCPA_Qwen4_GraftWrapper(_MockQwen4Model(vocab_size=256, hidden_size=128, n_layers=12), plugin_layers="2..5")
+    with pytest.raises(ValueError):
+        load_qwen4_plugin_safetensors(out_p, expected_info=other_wrapper.info, strict_fingerprint=True)
+
+
+def test_episodic_conflict_overwrite_sidecar_grad_and_o1_kv_cap(tmp_path: Path) -> None:
+    """Verify conflict overwrite + Host Sidecar provenance, Tier-2 grad flow, save/load, and O(1) KV cap."""
+    torch.manual_seed(13)
+    bank = Qwen4EpisodicSlotBank(d_model=64, n_slots=16, d_k=16, d_v=32, chunk_size=4, writes_per_chunk=1)
+    sidecar = EpisodicMetadataSidecar(n_slots=16)
+    state = bank.init_state(batch_size=1)
+
+    # Construct two nearly identical hidden vectors -> identical normalized write key -> cosine >= 0.82 overwrite!
+    h_fact1 = torch.randn((1, 4, 64))
+    h_fact2 = h_fact1 + 1e-3 * torch.randn_like(h_fact1)
+    surp = torch.tensor([[0.1, 3.5, 0.2, 0.1]])
+
+    state = bank.streaming_absorb_tokens(
+        h_fact1,
+        surp,
+        state,
+        sidecar=sidecar,
+        source_label="Policy_v1.pdf",
+        token_texts=["old ", "rate ", "= ", "5%"],
+        base_offset=0,
+        flush_end=True,
+    )
+    assert int(state.slot_valid.sum().item()) == 1
+    first_slot = int(torch.nonzero(state.slot_valid[0], as_tuple=False)[0].item())
+    prov1 = sidecar.lookup(first_slot)
+    assert prov1 is not None and prov1.source == "Policy_v1.pdf" and prov1.overwritten_prev is None
+
+    # Second write with matching key must overwrite the SAME slot (still 1 valid slot!) and keep overwritten_prev
+    state = bank.streaming_absorb_tokens(
+        h_fact2,
+        surp,
+        state,
+        sidecar=sidecar,
+        source_label="Policy_v2_Update.pdf",
+        token_texts=["new ", "rate ", "= ", "8%"],
+        base_offset=4,
+        flush_end=True,
+    )
+    assert int(state.slot_valid.sum().item()) == 1
+    prov2 = sidecar.lookup(first_slot)
+    assert prov2 is not None
+    assert prov2.source == "Policy_v2_Update.pdf"
+    assert prov2.overwritten_prev is not None
+    assert "5%" in prov2.overwritten_prev
+
+    # Verify Tier-2 parallel sequence training propagates non-zero gradients to `gate_out` & bank weights
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8)
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base, enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=4, swa_window_cap=32
+    )
+    wrapper.freeze_base()
+    assert wrapper.episodic_bank is not None
+    ids = torch.randint(1, 200, (1, 16))
+    surp_seq = torch.randn((1, 16))
+    out = wrapper(ids, token_surprise=surp_seq, use_cache=False)
+    loss = F.cross_entropy(out.logits[:, :-1, :].reshape(-1, 256), ids[:, 1:].reshape(-1))
+    if wrapper.last_ortho_loss is not None:
+        loss = loss + 0.01 * wrapper.last_ortho_loss
+    loss.backward()
+    assert wrapper.episodic_bank.gate_out.grad is not None
+    assert float(wrapper.episodic_bank.gate_out.grad.abs().item()) > 0.0
+
+    # Episodic bank safetensors save/load roundtrip
+    ep_file = wrapper.save_episodic_bank(tmp_path / "episodic_bank.safetensors")
+    w2 = DCPA_Qwen4_GraftWrapper(_MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8), enable_episodic=False)
+    meta = w2.load_episodic_bank(ep_file)
+    assert meta["format"] == QWEN4_EPISODIC_FORMAT
+    assert w2.episodic_bank is not None
+    assert torch.allclose(w2.episodic_bank.w_k.weight, wrapper.episodic_bank.w_k.weight)
+
+    # Strict O(1) KV cache sliding-window capping (DynamicCache-style AND tuple-style)
+    class _FakeDynamicCache:
+        def __init__(self) -> None:
+            self.key_cache = [torch.randn(1, 4, 128, 16) for _ in range(4)]
+            self.value_cache = [torch.randn(1, 4, 128, 16) for _ in range(4)]
+
+    dc = wrapper.enforce_o1_kv_cache_cap(_FakeDynamicCache())
+    assert all(k.shape[-2] == 32 for k in dc.key_cache)
+    assert all(v.shape[-2] == 32 for v in dc.value_cache)
+
+    legacy = tuple((torch.randn(1, 4, 100, 16), torch.randn(1, 4, 100, 16)) for _ in range(3))
+    capped = wrapper.enforce_o1_kv_cache_cap(legacy)
+    assert all(k.shape[-2] == 32 and v.shape[-2] == 32 for k, v in capped)
+
+
+def test_glassbox_session_heartbeat_and_causal_knockout() -> None:
+    """Verify GlassBoxSession Heartbeat BPM, provenance citation, causal knock-out KL > 0, and HTML export."""
+    torch.manual_seed(21)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8).eval()
+    tok = _ByteStubTokenizer()
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base, enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=8, swa_window_cap=64
+    )
+    assert wrapper.episodic_bank is not None
+    # Open gate_out and lower b_sink so episodic slot actively influences logits for counterfactual KL verification
+    with torch.no_grad():
+        wrapper.episodic_bank.gate_out.fill_(1.5)
+        wrapper.episodic_bank.b_sink.fill_(-1.5)
+        wrapper.episodic_bank.w_o.weight.mul_(5.0)
+
+    sess = GlassBoxSession(wrapper, tok)
+    ing = sess.ingest_reference("Protocol 77: target port is 9443 on prod cluster.", source_label="Runbook_P77")
+    assert ing["ingested_tokens"] > 0 and ing["slots_valid"] > 0
+
+    resp, events = sess.generate_with_glassbox(
+        "Protocol 77 target port?", max_new_tokens=8, verify_episodic_causality=True, use_bf16=False
+    )
+    assert len(events) > 0
+    assert all(e.heartbeat_bpm >= 66.0 for e in events)
+    assert any(e.episodic_slot is not None and e.episodic_source == "Runbook_P77" for e in events)
+    kl_vals = [e.episodic_causal_kl for e in events if e.episodic_causal_kl is not None]
+    assert len(kl_vals) > 0 and max(kl_vals) > 0.0
+
+    html_doc = render_glassbox_html("Protocol 77 target port?", resp, events)
+    assert "<svg" in html_doc and "Runbook_P77" in html_doc
+
+
+def test_offline_data_forge_and_notebook_integrity(tmp_path: Path) -> None:
+    """Validate offline data generator CLI outputs AND verify Colab notebook JSON + Python AST syntax."""
+    subprocess.run(
+        [
+            sys.executable,
+            str(_REPO_ROOT / "data" / "build_qwen4_graft_data.py"),
+            "--offline",
+            "--out-dir",
+            str(tmp_path),
+            "--tier2-train",
+            "40",
+            "--tier2-val",
+            "12",
+            "--tier2-filler-chars",
+            "400",
+        ],
+        check=True,
+    )
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["offline"] is True
+    assert manifest["episodic_tier2_train"] == 40
+    assert manifest["episodic_tier2_val"] == 12
+    for fname in (
+        "medical_train.jsonl",
+        "medical_val.jsonl",
+        "medical_eval_qa.jsonl",
+        "anchors_general.jsonl",
+        "borderline_med_python.jsonl",
+        "episodic_tier2_train.jsonl",
+        "episodic_tier2_val.jsonl",
+        "personal_facts.txt",
+        "manifest.json",
+    ):
+        assert (tmp_path / fname).is_file(), f"Missing generated file: {fname}"
+
+    # Verify all 4 Tier-2 conditioning families exist in episodic_tier2_train.jsonl
+    t2_rows = [json.loads(line) for line in (tmp_path / "episodic_tier2_train.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    fams = {r["family"] for r in t2_rows}
+    assert fams == {"conflict_overwrite", "two_hop", "anti_distractor_recall", "honest_abstention"}
+
+    # Validate Colab notebook JSON schema and AST-parse EVERY code cell!
+    nb_path = _REPO_ROOT / "notebooks" / "Colab_DCPA_Qwen4_T0.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) == 4
+    all_src = ""
+    for idx, cell in enumerate(code_cells):
+        src = "".join(cell["source"])
+        ast.parse(src)  # Raises SyntaxError if any Colab code cell has a Python syntax issue!
+        all_src += "\n" + src
+    for mode in ("cpu_setup_download", "tier1_medical_plugin", "tier1_personal_sleep", "tier2_episodic_o1", "interactive_demo"):
+        assert mode in all_src

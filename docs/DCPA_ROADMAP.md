@@ -1,293 +1,197 @@
-# DCPA 演进路线图（v1 → v2 → v3）：全科分步认知发育与下一代算子蓝图
+# DCPA 演进路线图：从 v1–v5 迭代归档到 DCPA v6 Brain 全栈蓝图
 
-> **文档定位**：本文件确立 DCPA（Developmental Concept-Predictive Architecture）完整三代演进坐标。核心战略调整为：**将原本跨度过大、耦合度过高的重型算子扩参方案后移至 v3，而将 DCPA v2 直接重构为基于 `moe_210m`（单卡主力、多卡弹性兼容）的「逻辑思维 35% + 深度写作 35% + 编程工程 30%」五阶段全科分步认知发育体系**——在不改动现行双栈核心算子与 `dcpa-core-rs` 本地引擎的前提下，率先把“像人类一样分步学习”的认知课程与数据炼金跑通。
-
----
-
-## 0. 三代演进坐标与核心设计哲学
-
-| 代际与状态 | 版本代号与主力模型 | 慢权重 / 单步激活 | 核心状态与记忆配置 | 核心使命（单代只攻坚一个主变量） |
-| :--- | :--- | :--- | :--- | :--- |
-| **第一代（当前在训）** | **DCPA v1 / v1.1**<br>`proto_48m`（8 专家 Top-2） | `47.6M` / `~14M` | `K = 8` 概念图（`17.5 KB`）+ `7.52 MB` 海马体快权重 + `~22 KB` `BrainSnapshot` | **物理与双栈闭环验证**：跑完当前 `100k` 步，验证 `V=256` 字节流、Watchdog 自愈、`1↔N` GPU 弹性断点续跑及 Python/Rust 双端对齐 |
-| **第二代（当前主攻）** | **DCPA v2（全科认知发育版）**<br>**`moe_210m`**（32 专家 Top-2）<br>*单卡主力 / 多卡弹性加速* | **`208.7M` / `~22.9M`** | 同上（100% 兼容 `dcpa-core-rs`）+ **Stage 5.5 零初始化外挂 `48 KB` 词素精确拷贝环（`W_lex = 128`）** | **认知课程与数据炼金突破**：落地五阶段「逻辑 35% + 写作 35% + 代码（Python/JS/SQL）30%」分步发育、三大数据炼金术、正交 `6×5` 语域文风开关与多稿自审/沙箱闭环 |
-| **第三代（远期储备）** | **DCPA v3（底层算子重构版）**<br>`moe_650m` – `moe_2_6b`<br>（`1 Shared + 64 Routed`） | `0.65B–2.66B` / `~63M–198M` | 对数收缩图 SSM（`K = 8..10`）+ `128 KB` 宏块解包池 + 原生拷贝环 + 二级海马体分页 | **数学算子与规模放大**：在 **v2 已验证固化的黄金认知语料包（`.tar.zst`）** 上，重构七大底层结构算子、价值头 `V(G)` 与全脑快照 MCTS 树搜索 |
-
-### 核心设计哲学（绝不走偏的三条铁律）
-1. **三域脑区完全同构，绝不搞“一锅炖”统计硬背**：逻辑推演（命题因果有向边）、深度写作（`Slot-0` 立意统领与段落起承转合）与编程工程（边界守卫、Best Practice 与状态不变量）在 `BCG-PC` 的 `K = 8` 有向概念图上是同一套神经符号运算。慢权重专注内化**语法本能、通用推理算子、修辞审美与工程 Best Practice**；临时公理、人物设定集（World-Bible）与陌生业务 API 一律走海马体快权重。
-2. **正视固定状态模型物理短板，以恒定微小缓存定向补齐**：纯 `K = 8` 概念归并天然存在**字面精确拷贝有损（Exact Token Copying Bottleneck）**。v2 在后训练阶段通过零初始化外挂 **`48 KB` 词素精确拷贝环（`R_lex`）** 负责抄准变量名、专有术语与长数字，把海马体彻底解放出来记忆**人物关系、临时规则与业务接口契约**，严守 `O(1)` 内存红线。
-3. **把“零 KV Cache”转化为单卡训练与推理期搜索的降维优势**：`moe_210m` 慢权重扩至 `48M` 的 **4.4 倍**（32 专家足够分科），但单步激活仅 `~22.9M`，单张 24GB–80GB GPU 即可高效跑完全周期；推理期单分支活跃状态仅 **`~22 KB`**，微秒级 `fork` 数十个平行推演快照不到 `2 MB` CPU L3 缓存。
+> **文档定位**：本文件是 DCPA（Developmental Concept-Predictive Architecture）的**单一真相源主路线图**（Single Source of Truth，更新于 `2026-12` / 分支 `feat/dcpa-v6-brain`）。历史 v1–v5 架构细节已分别归档于 [DCPA_FLAT_V3_3_SPEC.md](DCPA_FLAT_V3_3_SPEC.md)、[DCPA_V5_MINIMAL.md](DCPA_V5_MINIMAL.md)、[DCPA_V5_SURPRISE.md](DCPA_V5_SURPRISE.md)；当前全部研发与生态演进统一收敛到 **DCPA v6 Brain**。
 
 ---
 
-## 1. 已完成里程碑归档（DCPA v1 / `proto_48m` 双栈底座）
+## 0. 代际演进总览（v1 → v3.3 → v5 → v6）与核心第一性原理
 
-以下基础设施已在当前仓库验证落地，`48M` 正基于该底座完成 `100k` 步基线训练，`v2 (moe_210m)` 将 **100% 直接继承**：
-1. **训练稳定性与数值安全红线**：
-   * **唤醒 Pondering MoE 容量**：`tau_skip = 0.32`、`tau_halt = 0.22`、`lambda_act = 0.01`，配合 SM80+ `F.grouped_mm` 零同步稀疏分派（32 专家减少 16 倍无效专家计算）。
-   * **谱安全 `0.5` 循环阻尼与归并器 `detach`**：在 v1/v2 的 `RMSNorm + Gumbel-STE` 结构下保持 `_DampedBoundedCarry(0.5, 0.25)` 与 `s_tilde.detach()`，彻底杜绝长序列雅可比爆炸饿死 `W_gen`（无损长程梯度留待 v3 对数收缩门解决）。
-   * **尾部对齐 `Broca CQ`** 与 **单卡 ↔ 多卡无缝弹性续跑（`scripts/train.sh` + `configs/v1/dcpa_unified.yaml`）**：支持 `--gpus=1` 与 `--gpus=N` 共享同一套 Checkpoint 无缝切换，内置 `phys_offset` 单调游标与双向 `sqrt` 学习率自动缩放。
-2. **本地 Rust 推理与睡眠巩固运行时（`dcpa-core-rs` + `dcpa-sleep-daemon`）**：
-   * Python 与纯静态 `no_std` Rust 双端统一采用 Mode-1 闭环流式生成，原生支持 `\x1dS...\x1dE` 草稿帧、`Slot-0 Thesis Pinning`、`128B` 多帧下推栈自动清零、4-Row SIMD `BF16` 微内核以及 `0` 堆分配 `BrainSnapshot` 快照捕获/恢复。
+| 代际与状态 | 核心架构范式 | 历史贡献与被 v6 继承的资产 |
+| :--- | :--- | :--- |
+| **v1 / v2** *(✅ 已归档)* | `SGSC + BCG-PC (K=8 概念图) + PMD` | 验证了 `V=256` 原生字节流、`0` 堆分配 Rust 引擎、Watchdog 自愈及 `<QIBBBB` `.bin/.idx/.loss_mask.bin` 数据契约（被 v6 100% 沿用） |
+| **v3.3 Flat** *(✅ 已归档)* | 静态网格 `S+1` 垃圾槽 + 双收缩载体 + 局部 `W=128` + 加性死区插件契约 | 确立了 `S+1` 零溢出静态编译、加性死区插件 `0.0` 漂移原理与 Python ↔ `dcpa-core-rs` 双栈 `< 1e-5` 对齐范式 |
+| **v5 Minimal / Surprise** *(✅ 已结项)* | 砍掉 90% 串行复杂度 → `LocalByteCodec + 3:1 GatedDeltaNet/SWA + DecoupledMoE + Unified Surprise` | 4 路同参消融证实**统一因果反射惊奇度**相对固定 6B 与 H-Net 全面 Pareto 占优（`-0.0469 / -0.0558 bpb` 且压缩率更高）；并行验证了开源强基座嫁接（MOHAWK 蒸馏 + MoE Upcycling）可行性 |
+| **v6 Brain** *(🔄 **当前主线**)* | **True Ouro Full-BPTT 循环深度 × 中点 `EpisodicSlotBank` × 统一惊奇度 × 零同步 MoE × Milestone 2 离线睡眠** | **M1**（53M 消融双杀 `8L Flat` 与 `4L+Ep+4L`）与 **M2**（白化 LDA + 双精度硬死区睡眠插件）已落地；当前主力推进 **`v6_200m`（45 GB 语料）** 全量训练 |
 
----
-
-## 2. 当前主攻路线：DCPA v2（`moe_210m` 单卡全科分步认知发育体系）
-
-### 2.1 单卡算力标尺与模型容量规格（`moe_210m`）
-
-`moe_210m`（`d_s=192, d_concept=768, K=8, d_r=32, num_experts=32, top_k=2, expert_hidden=1344, l_max=8, d_h=4096`）总慢权重 `208.65M`（`BF16` 模型 + `FP32` 优化器状态仅占 **`~3.4 GB` 显存**），单卡即可吃满算力，同时保留随时切多卡冲刺的弹性：
-
-| 硬件档位 | 启动参数（`scripts/train.sh`） | 微批次 × 梯度累积 | 全局步预算（预训练 + Stage 5） | 预训练总字节流 / 去重语料库体积 | 预计单轮全周期耗时 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **单卡主力 A**<br>`1× H100 / A100 80G` | `--gpus=1 --preset=moe_210m` | `128 KB × 1`<br>（峰值显存 `< 36 GB`，零重算开销） | `100,000 + 15,000` 步 | `13.1 GB` 流<br>（建库 **`~5.2 GB`**，约 `2.5` epochs） | **~20 – 32 小时** |
-| **单卡主力 B**<br>`1× RTX 4090 / L4 24G`<br>或 `A100 40G` | `--gpus=1 --preset=moe_210m` | `32 KB × 4`（24G）<br>`64 KB × 2`（40G） | `100,000 + 15,000` 步 | 同上（建库 **`~5.2 GB`**，数学轨迹与 80G 卡完全等价） | **~2.2 – 3.2 天**（4090）<br>**~1.6 天**（A100 40G） |
-| *多卡弹性冲刺（可选）*<br>*`2×` 或 `4× A100`* | *`--gpus=4 --preset=moe_210m`* | *`128 KB/GPU × 4 = 512 KB/step`* | *`75,000 + 10,000` 步* | *`~38 GB` 流（建库 `~15 GB`）* | ***~9 – 13 小时*** |
+### DCPA v6 三条第一性原理铁律
+1. **三轴动态变频（*Surprise Is All You Need*）**：用一条严格因果且 `detach` 的香农反射惊奇度信号 $s_t$（叠加深层循环变化率 `churn_z`）作为总触发器，在**时间轴**（~6× 字节跳步）、**宽度轴**（MoE 软斜坡升档 + 死区插件按需唤醒）和**深度轴**（Ouro `R=1..4` + `--auto-ponder` 睿频）同步动态分配算力。
+2. **类 CPU 多级认知存储金字塔（严格 $O(1)$ 状态）**：告别随上下文线性爆炸的全局 KV Cache，按 **L0 `LocalByteCodec (W=32)` → L1 `SWA 环形小窗` → L2 `Gated DeltaNet 矩阵 M_t` → L3 `EpisodicSlotBank 关联槽（Tag+覆写+LRU）` → 外存翻书索引 → 只读基座 + 热插拔驱动 + 夜间刷盘** 构建完整分层体系。
+3. **「Reasoning OS 基座」与「垂直知识插件」彻底解耦**：基座不和巨头卷冷门百科记忆，算力 100% 集中于最强逻辑、代码、指令遵循与记忆协同；重型垂直专业知识、私有企业资产与个人长期记忆全部封装进零漂移 **Pluggable MoE（`.dcpa_expert.safetensors`）** 生态。
 
 ---
 
-### 2.2 五阶段发育总控与三域动态配比固化表（全局严格收敛 `35% : 35% : 30%`）
+## 1. v6 当前基线进展与先行硬验证大考（M1–M3）
 
-模拟人类**「先练字词语法本能 → 再搭论证与篇章/代码骨架 → 再结合审美与 Best Practice 慢思考重构 → 再学现场绑定陌生设定/接口 → 最后做多稿打磨与沙箱实战」**的真实学习路径：
+### 已结项底座（M1 & M2，详见 [DCPA_V6_BRAIN.md](DCPA_V6_BRAIN.md)）
+* **M1（核心架构与零同步工程 ✅）**：`0` 定制 Triton Kernel（SM80+ `(E+1)` 垃圾组 `F.grouped_mm` 根治尾 NaN；非 SM80 走 Time-Major 因果静态桶 `bmm`，实测 `drop = 0.000`）；全链路批训练 ↔ $O(1)$ 流式推理 `< 1e-4` 等价、多文档零泄漏。53.1M / 5k 步 2×T4 同台消融：`v6_48m` 达到 **`val_bpb = 1.5389`**（双杀 `8L Flat 1.5431` 与 `4L+Ep+4L 1.5496`），思考深度严格单调（`R1=1.5532 → R2=1.5426 → R3=1.5394 → R4=1.5389`），超窗（`> W=128`）冲突覆写探针 **`val_ep_ow_bpb = 0.7367`**（Flat 为 `6.0597`）。
+* **M2（离线睡眠巩固与零漂移插件 ✅）**：[sleep_v6.py](../dcpa-train-py/dcpa/sleep_v6.py) + [train_sleep_plugin_v6.py](../train/train_sleep_plugin_v6.py) 打通「清醒 4 MB 高惊奇 `SleepReplayRing` 捕获 → 100% 冻结基座 → 跨全层/多深度白化 LDA 原型校准 → AMP+FP32 双精度硬锁 $\tau$ → Locked-$\tau$ 精修 → 单文件原子热替换」，Gate 5 验收严格 `0.0` 锚点漂移（`< 1e-6`）且清空 `EpisodicSlotBank` 后保留 Night-1 + Night-2 记忆。
 
-* **动态配比守恒**：Stage 1 向纯净文学语感倾斜（`45%` 写作，校准中英 UTF-8 脉冲率 `ρ ≈ 9.5x`），Stage 2 向逻辑边与模块化代码倾斜（`37%` 逻辑 + `32%` 代码，塑造 `72` 对归并器），Stage 3–5 保持 `35:35:30`。**在 `0–100k` 预训练与 `0–115k` 全周期两个尺度上，步数加权积分均精确等于 `35.0% 逻辑 : 35.0% 写作 : 30.0% 代码`**。
-* **`Slot-0` 渐进开启保护律**：一旦 `Slot-0` 锁定，`pin_mask_72` 会屏蔽涉及槽位 0 的 16 个归并对。因此 **Stage 2 前 20k 步严禁锁 `Slot-0`**（仅后 10k 步以 `15%` 预热），确保全部 72 个归并对先在自然段落与 AST 上充分受训，Stage 3 再拉升至 `45%`。
-
-| 阶段与单卡步数区间 | 激活训练器官（硬冻结其余） | 窗口上限 `max_doc_bytes` | `\x1dS...\x1dE` 锁 `Slot-0` 比例 | 逻辑思维配比 | 深度写作配比 | 编程工程配比 | 核心认知发育目标 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Stage 1：语感、韵律与语法肌肉期**<br>`0 – 12k` | `SGSC + PMD`<br>（绕过 `BCG-PC` 与海马体） | `512 B` | `0%` | **30%** | **45%** | **25%** | 训稳 `ρ ≈ 9.5x` 零乱码切分、中英引号破折号嵌套、Python/JS 括号栈 `Xi_t` 闭合与基础词法肌肉记忆 |
-| **Stage 2：论证骨架与篇章/AST 期**<br>`12k – 42k` | `SGSC + BCG-PC + PMD` | `512 → 1024 → 2048 B` | `0% → 15%`<br>*(仅 32k–42k 预热)* | **37%** | **31%** | **32%** | 塑造 `K=8` 前提→结论有向边、`72` 对句法归并、文章段落起承转合与干净模块化代码结构 |
-| **Stage 3：慢思考思辨与重构爆发期**<br>`42k – 78k` | `SGSC + BCG-PC(32MoE) + Broca CQ + PMD` | `4096 B` | **45%**<br>*(显隐混合 iCoT)* | **35%** | **35%** | **30%** | 分化 32 专家：逻辑谬误识别、逆向提纲统领长文、去 AI 腔病文改好文、Python/JS 反模式→Best Practice 重构 |
-| **Stage 4：设定集与陌生契约绑定期**<br>`78k – 100k` | **解冻**：海马体门控 + 适配器<br>**冻结**：`SGSC / BCG-PC / PMD` | `2048 → 4096 B`<br>*(扩容 `W_max=64`)* | **40%**<br>*(55% 新绑定 + 45% 回放)* | **35%** | **35%** | **30%** | 单次扫描锁死临时公理、长篇人物设定集（World-Bible）与私有 Python/JS SDK 契约，零吃书零串名 |
-| **Stage 5 / 5.5：多稿打磨与外挂精修期**<br>`100k – 115k` | **解冻**：`BCG-PC + PMD + 外挂 R_lex`<br>**冻结**：`SGSC` + 海马体写门 | `4096 B` | **60%**<br>*(复杂任务强制立意)* | **35%** | **35%** | **30%** | 挂载零初始化 `48 KB` 精确拷贝环；走通审题→初稿→自审精修、认知边界拒答与真实仓库排错闭环 |
-| **全周期步数加权总计** | — | — | — | **35.0%** | **35.0%** | **30.0%** | **逻辑（因果边）× 写作（统领与张力）× 代码（精确与规范）同构收敛** |
+### 当前主线与 4 项先行硬验证大考（M3：在全面扩张生态前先拿铁证）
+当前主力运行 **`v6_200m`**（`210.2M` 总参 / `64.2M` 单步激活，`80k` 步 ≈ `21 GB` 纯英文 + 形式逻辑 + Python 语料流，`45 GB` 语料库）。完训后按顺序打通 4 项硬验收：
+* [ ] **M3.1 Iso-Wallclock 同墙钟算力对照**：在相同训练墙钟时间下（将 `v6_48m_flat_ep` 多跑约 `1.7×` 步数，并拉入同算力标准 BPE Transformer 基线），与 `v6_48m`（`R=4` Full-BPTT）对比 `val_bpb` 与推理准确率，量化循环深度的净算力回报。
+* [ ] **M3.2 `v6_200m` 医学垂直 MoE 插件 PoC 盲测**：给 `--mode domain` 放开当前 8-batch 上限并接入独立验证集，以 `50–200 MB` 临床医学/药理语料（如 MedQA Textbooks + PubMedQA）训出 `E_p=4, H_p=512`（`~85 MB` BF16）的 `medical.dcpa_expert.safetensors`；严格对比未见 `med_val_bpb`、医学选择题准确率、原有 Python/逻辑 `0.0` 漂移（对照常规 LoRA 微调遗忘）以及「含医学词汇的 Python 编程题」跨界防误伤表现。
+* [ ] **M3.3 非模板自然语言长程回忆与覆写评测**：脱离 `[MEM] / [UPDATE] / [QUERY]` 合成模板，在真实多轮对话的同义改写、隐式指代、密集实体更新场景下验证 `EpisodicSlotBank`（`sim ≥ 0.82`、`C_ep=64 Top-2`）的真实召回与覆写鲁棒性。
+* [ ] **M3.4 多夜睡眠容量压测**：向 `SleepReplayRing` 连续注入 `50–100` 条异质事实（`10+ Nights` 连续压实）并用跨措辞问法评测，定位单级白化 LDA + 硬锁 $\tau$ 在「严格 `0.0` 漂移 vs 开放域泛化召回」间的容量拐点。
 
 ---
 
-### 2.3 五阶段开源数据集精确寻址与子配额固化清单（聚焦 EN/ZH + Python/JS/SQL，零 Rust 负担）
+## 2. 五档规模与 `W_swa` 缩放规划（`200M → 32B` 平台基座蓝图）
 
-> **选材总则**：彻底砍掉训练语料中的 Rust 源码，将 32 专家中的工程容量 100% 集中于 **Python + JavaScript/TypeScript + SQL/JSON**；所有代码强制过 `tree-sitter` 零错与括号深度 `1..16` 校验；小体量精品集（`FOLIO`、`Crownelius/*`、`logical-fallacy`）固化 **`<= 3 epochs` 采样上限**防背题。
+> **设计原则**：所有配置严格满足 `grid_segs % swa_window == 0`、`grid_segs % 64 == 0` 与 $O(1)$ 状态约束（BF16 推理下 SWA 存 BF16、DeltaNet/Episodic 保持 FP32）。
 
-#### Stage 1（`0 – 12k` 步，窗口 `64–512 B`，强制从句首/函数首完整切片）
-| 维度（阶段占比） | 固化数据源（Hugging Face Repo ID / 来源） | 阶段内子配额 | 选材与字节清洗规范 |
-| :--- | :--- | :---: | :--- |
-| **逻辑与科普（30%）** | • `HuggingFaceFW/fineweb-edu` (`sample-10BT`, `int_score >= 4`)<br>• `opencsg/Fineweb-Edu-Chinese-V2.1` (`4_5/*.parquet`) | `15%`<br>`15%` | 仅取定义清晰、因果/条件连词规范的完整独立自然段（`120–512 B`），严禁半腰截断 |
-| **语感与文学（45%）** | • `HuggingFaceFW/finephrase`（经提纯改写的零语病结构化短篇）<br>• `storytracer/US-PD-Books`（公版非虚构与文学精校自然段）<br>• `opencsg/Fineweb-Edu-Chinese-V3`（出版物分包）+ 中文现当代名家散文精校短段 | `15%`<br>`12%`<br>`18%` | 重点保留成语典故、破折号与多层引号嵌套样本，夯实 `SGSC` 脉冲边界与 `PMD` 标点栈 |
-| **纯净基础代码（25%）** | • `HuggingFaceTB/smollm-corpus` (`python-edu` 高分子集) + Python `cpython/Lib` 纯标准库短函数<br>• `TinyPixel/tiny-codes` 精选纯净 ES6+ JavaScript 短函数与合法 JSON/SQL 基础语句 | `14%`<br>`11%` | 剔除第三方重框架与复杂异步业务逻辑，仅留 `<= 512 B` 语法覆盖完备的最小可运行单元 |
+| 档位与产品定位 | 总参 / 单次激活 | 骨干拓扑（3:1 `Δ:SWA`, `R=4`） | 宽度 $D$ & MoE | 训练窗口 `T` / `S` | **`W_swa`（单层精确窗）** | 多层接力跨度 | 海马体槽位 | 单会话 $O(1)$ 状态 | 适配插件规模 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :--- |
+| **`v6_200m`**<br>*当前 PoC 验证机* | `210M` / **`64M`**<br>*(30.5%)* | `3 + 3×4 + 3` = **`18L`** | `D=768`, MHA<br>`E=16 (2→3)` | `4 KB` (`S=768`) | **`128`**<br>*(~0.75 KB / ~25行代码)* | `~4.6 KB` | `512` 槽 | **`5.4 MB`** | `10–100 MB` |
+| **`v6_500m`**<br>*手机/轻量端侧 Edge* | `511M` / **`154M`**<br>*(30.1%)* | `4 + 4×4 + 4` = **`24L`** | `D=1024`, MHA<br>`E=16 (2→3)` | `4–8 KB` (`S=768/1536`) | **`256`**<br>*(~1.5 KB / ~50行代码 / 500汉字)* | `~9.2 KB` | `512` 槽 | **`11.6 MB`** | `20–150 MB` |
+| **`v6_1.5b`**<br>*类 Codex 桌面免费本地档* | `1.55B` / **`323M`**<br>*(20.8%)* | `4 + 4×4 + 4` = **`24L`** | `D=1536`, **GQA 2:1**<br>`E=24 (2→3)` | `8 KB` (`S=1536`) | **`256`**<br>*(~1.5 KB / ~50行代码 / 500汉字)* | `~9.2 KB` | `768` 槽 | **`16.7 MB`** | `50–300 MB` |
+| **`v6_7b`**<br>*云端主力高并发 Pro* | `6.90B` / **`1.06B`**<br>*(15.4%)* | `8 + 4×4 + 4` = **`28L`** | `D=2560`, **GQA 4:1**<br>`E=36 (2→3)`, `W_byte=64` | `16 KB` (`S=3072`) | **`512`**<br>*(~3.0 KB / ~100行代码 / 1000汉字)* | `~21.5 KB` | `1024` 槽 | **`38.8 MB`** | `200 MB – 2 GB` |
+| **`v6_32b`**<br>*平台旗舰 Ultra (对标 30B-A3B)* | `32.0B` / **`3.35B`**<br>*(10.5%)* | `8 + 4×4 + 8` = **`32L`** | `D=3840`, **GQA 4:1**<br>`E=64 (3→4)`, `W_byte=64` | `32 KB` (`S=6144`) | **`1024`**<br>*(~6.0 KB / ~200行整文件 / 2000汉字)* | `~49.0 KB` | `2048` 槽<br>*(chunk=128)* | **`84.3 MB`** | `500 MB – 4 GB` |
 
-#### Stage 2（`12k – 42k` 步，窗口 `512 → 1024 → 2048 B`）
-| 维度（阶段占比） | 固化数据源（Hugging Face Repo ID / 来源） | 阶段内子配额 | 选材与字节清洗规范 |
-| :--- | :--- | :---: | :--- |
-| **论证骨架（37%）** | • `tasksource/folio`（`yale-nlp/FOLIO` 免审批版，`<= 3 epochs`）+ `tasksource/proofwriter` + 双语一阶逻辑状态机合成器<br>• `lucasmccabe/logiqa`（中英行测逻辑）+ `metaeval/reclor`（复杂论证阅读）<br>• `HuggingFaceTB/finemath` (`finemath-4plus` 文字证明与推导段落) | `12%`<br>`13%`<br>`12%` | 将前提与结论排成连贯推导段，直接驱动 `BCG-PC` 学习实体槽位绑定与蕴含/互斥有向边 `A_{ij}` |
-| **篇章与修辞（31%）** | • `HuggingFaceTB/cosmopedia-v2`（历史、哲学、修辞学与社会科学教材章节）<br>• `BAAI/CCI3-HQ`（头部商业评论、学术导论、人物传记；无审批 Token 时自动回退 `Fineweb-Edu-Chinese-V2.1` 5 分长文） | `14%`<br>`17%` | 保留 `800–2048 B` 完整跨段论述（立论 → 论据展开 → 转折过渡），禁止切碎单句 |
-| **模块化代码（32%）** | • `tokyotech-llm/swallow-code-v2`（经 SGCR/SCOR 风格与自包含优化重写的高分 Python 模块）<br>• 模块化现代 JS/TS 工具库切片 + 带表结构约束的规范 SQL 查询对（`b-mc2/sql-create-context` 精洗） | `18%`<br>`14%` | 保留顶部 Docstring/JSDoc 设计契约与下方实现的完整对应，训练按作用域归并 |
-
-#### Stage 3（`42k – 78k` 步，窗口 `4096 B`）
-| 维度（阶段占比） | 固化数据源（Hugging Face Repo ID / 来源） | 阶段内子配额 | 选材与字节清洗规范 |
-| :--- | :--- | :---: | :--- |
-| **慢思考与谬误（35%）** | • `PleIAs/SYNTH`（原生含 `→` 推导、`↺` 回溯、`∴` 结论与置信度 `●/◐/○` 的高密度推理链）<br>• `facebook/natural_reasoning`（跨经济、社科、人文与理工因果问答，离线蒸馏 `< 240 B` 符号链入 `\x1dS`）<br>• `m-a-p/COIG-CQIA`（`zhihu` 深度思辨高赞长答 + `ruozhiba` 语义逻辑陷阱）<br>• `causalNLP/logical-fallacy` + 双语 13 类逻辑谬误诊断合成集（`<= 3 epochs`） | `11%`<br>`10%`<br>`10%`<br>`4%` | 彻底剥离千字口语 `<think>` 废话！统一压缩进 `<= 240 B` `\x1dS...\x1dE` 草稿帧锁定 `Slot-0` 后再输出论述 |
-| **名篇提纲与改稿（35%）** | • **逆向提纲名篇库**（从顶级中英评论、研报与经典散文反推 `150–240 B` 立意蓝图前置入 `\x1dS...\x1dE`）<br>• `Crownelius/Creative-Writing-High-Quality-1300x` + `Crownelius/Novel-Crafting-250x`（Shadow & Skeleton 叙事骨架，`<= 3 epochs`）+ 中文高审美叙事精选<br>• **「去 AI 腔」病文重构对**（离线向名家好文注入套话/因果倒置生成粗糙初稿置于 `mask=0`，`\x1dS` 病因诊断 + 原版精炼定稿置于 `mask=1`） | `14%`<br>`10%`<br>`11%` | 根治“总而言之/值得注意的是/delve/tapestry”塑料文风；训练稀疏 MoE 成为删繁就简的“文字总编” |
-| **算法与 Best Practice（30%）** | • `nvidia/OpenCodeReasoning-2`（提取 Python 算法 `guard \| bp \| complex \| flow` 紧凑骨架入 `\x1dS`）+ `cruxeval-org/cruxeval` 状态追踪<br>• `bigcode/commitpackft`（Python/JS/SQL 缺陷根因修复）+ **反模式→Best Practice 重构对比库**（`Bad Code [mask=0] -> \x1dS smell+fix \x1dE -> Idiomatic Code [mask=1]`） | `15%`<br>`15%` | 重点覆盖 Python 可变默认参数/`O(N^2)` 查找/裸 `except`、JS 隐式相等/未处理异常/异步竞态、SQL 注入与索引友好写法 |
-
-#### Stage 4（`78k – 100k` 步，窗口 `2048 → 4096 B`）：`55%` 新绑定 + `45%` 熟语抗误写回放
-| 维度（阶段占比） | 固化数据源与海马体快权重训练管线 | 阶段内子配额 | 快权重绑定与掩码规范 |
-| :--- | :--- | :---: | :--- |
-| **临时公理与合同（35%）** | • 反直觉虚构桌游规则 / 临时运算公理 / 陌生合规合同条款审阅合成器 + Stage 3 熟语逻辑回放 | `19%` 新绑定<br>+ `16%` 回放 | 顶置临时规则区 `mask = 0` 单次扫入快权重；判决区 `mask = 1`，强制抑制慢皮层常识干扰 |
-| **设定集与材料写作（35%）** | • **World-Bible 长篇设定集续写**（全新人物关系、性格禁忌、器物伏笔）+ **陌生行业调研纪要 → 研报撰写** + 熟语写作回放 | `19%` 新绑定<br>+ `16%` 回放 | 跨越 `1500–3000 B` 校验专有名字、伏笔细节与调研数字（锚点字节 `3.0x` 权重），零吃书零串行 |
-| **私有业务 SDK 契约（30%）** | • **多接口合成 Python/JS 业务微 SDK（Code-Wug v2）**（随机数据结构 + 3–4 个带状态先后依赖的 OOV 接口 + 干扰接口 + 双轮规则变更覆写）+ 熟语代码回放 | `17%` 新绑定<br>+ `13%` 回放 | 验证陌生接口签名记忆、前置调用顺序守恒，以及 Turn 2 规则修改时的 Householder 擦写更新 |
-
-#### Stage 5 & 5.5（`100k – 115k` 步，窗口 `4096 B`）：外挂拷贝环、多稿打磨与沙箱实战
-| 维度（阶段占比） | 固化数据源与闭环管线 | 阶段内子配额 | 后训练与交互行为规范 |
-| :--- | :--- | :---: | :--- |
-| **苏格拉底思辨与边界（35%）** | • 多轮前提缺失追问、反方辩驳与认知边界诚实拒答集（对齐 `SYNTH` 不确定性标记）<br>• `teknium/OpenHermes-2.5` + `COIG-CQIA` 中英高分逻辑拆解与多约束指令（`cap_instruct`） | `20%`<br>`15%` | 绝不闭卷编造未知百科或私有数据；主动请求用户用一句话投喂事实入快权重或发射 `0x11` 调工具 |
-| **作家式多稿打磨（35%）** | • **三步作家改稿闭环轨迹**（`Turn 1: 审题 + \x1dS 立意提纲 -> 初稿`；`Turn 2: 审校指出套话/节奏问题 -> \x1dS 修订方案 -> 精修定稿`）<br>• `Crownelius/Creative-Writing-Multiturn_Enhanced`（中英双语脱敏精洗） | `23%`<br>`12%` | 固化自我审校改稿能力，严格检验同一命题在 5 档 `style_id` 下文风零串味 |
-| **真实仓库与工具闭环（30%）** | • `SWE-bench/SWE-smith-py`（单文件 `<= 3072 B` 缺陷定位与补丁生成轨迹）+ Python↔JS 跨语言重构<br>• `0x11/0x13/0x12` 本地安全 AST 沙箱工具链调用、报错自愈与 OOV 参数精确传递集 | `18%`<br>`12%` | 前 `2,000` 步先单独预热零初始化 `R_lex` 拷贝旁路，后 `13,000` 步联训 `BCG-PC + PMD + R_lex`（可选再接 `2k` 步轻量沙箱 GRPO） |
+### 缩放与双轨生态演进铁律
+* **`S ≥ 3 × W_swa` 与 `W_swa ≤ 1024` 铁律**：确保训练时至少 2/3～5/6 跨度落在 SWA 窗外以持续训练 DeltaNet 与海马体；`W=1024 (~6 KB)` 封顶单层精确窗，更远跨度交给多层接力 + DeltaNet + 海马体 + 外部翻书索引。
+* **纯血原生 vs 开源强基座嫁接（双轨互补）**：
+  * **原生纯血线（`200M → 500M → 1.5B → 7B/32B`）**：守住无分词器统一惊奇度与 True Ouro 循环深度的终极架构天花板；
+  * **生态加速线（可选验证）**：在 `200M` 验证完 Pluggable MoE 有效后，可将同一套零漂移插件与睡眠协议直接挂到现成开源强基座（如 Qwen3-8B / 30B，按需叠加 MOHAWK 线性化）快速检验商业产品体验与市场留存，待算力到位后无缝收敛回原生强基座。
+* [ ] **SWA 支持 GQA（`2:1 / 4:1`）**：在 `1.5B+` 为 `CausalSlidingWindowAttn` 引入 GQA，将 `32B` 旗舰 SWA 缓存压缩 4 倍（总状态控在 `84.3 MB`，较同级 128K KV Cache 小 >100 倍）。
+* [ ] **`v6_500m` 预设对齐升级**：正式启训 `v6_500m` 时从当前 `Top-1→2, W_swa=128` 同步升至 `Top-2→3, W_swa=256`。
+* [ ] **LTS ABI 稳定与跨档位插件重编译（Cross-Tier Plugin Compiler）**：每代平台基座锁定至少 12–18 个月 `arch_fingerprint` ABI 不变；云端托管训练的插件支持基座升档/换代时一键自动蒸馏重编译至 `Local / Pro / Ultra` 多档权重，防止生态碎片化。
 
 ---
 
-### 2.4 `PMD` `6 × 5` 正交语域与文风控制坐标固化表（100% 兼容现有编号）
+## 3. DCPA v6 架构原生定制训练法与靶向数据体系
 
-直接复用现有 `d_l = 64`（`32D lang_embed ⊕ 32D style_embed`），**完全保留现有代码已使用的 `0=en, 1=zh, 3=python, 5=javascript` 及 `style_id 1..4` 编号**，同时将闲置的 `lang_id=2, 4` 与 `style_id=0` 赋予高价值正交语义，彻底隔离“代码说明书味”与“文学张力”：
+> **核心原则**：摒弃老式多阶段硬冻结与标准 Transformer「第 0 步盲跑全深度」的粗放训法，采用 **「1 条三段式渐进预训练 → 1 轮轻 SFT → 无限冻结热插拔插件」**，每一阶段精准对齐 v6 器官发育节奏。
 
-| ID | `lang_id`（模态与语法域，控制词法与括号栈 `Xi_t`） | `style_id`（表达与审美域，控制节奏、修辞与信息密度） | 典型正交组合坐标示例 `(lang_id, style_id)` |
-| :---: | :--- | :--- | :--- |
-| **`0`** | **`en`**：英文自然语言 *(对齐现网)* | **`rigorous`**：严谨思辨、学术导论与深度政论（高因果密度） | • `(1, 0)`：中文深度商业评论 / 硬核思辨长答<br>• `(0, 3)`：英文文学叙事 / 具象白描短篇 |
-| **`1`** | **`zh`**：中文自然语言 *(对齐现网)* | **`concise_memo`**：极简符号草稿、金字塔备忘与研报摘要 *(对齐 `memo`)* | • `(1, 3)`：中文名家散文风 / 长篇设定集小说续写<br>• `(0, 1)`：麦肯锡式英文决策备忘录 |
-| **`2`** | **`formal`**：形式化逻辑、数学证明与纯符号演算 *(激活原闲置槽 2)* | **`expository`**：教学科普、循序引导与清晰阐释 *(对齐 `expository`)* | • `(2, 0)`：一阶逻辑推演 / 数学引理证明<br>• `(1, 2)`：苏格拉底式中文科普拆解 |
-| **`3`** | **`python`**：Python 算法、工程与数据科学 *(对齐现网)* | **`literary`**：文学叙事、散文随笔与意象留白 *(对齐 `narrative`)* | • `(3, 4)`：零坏味道生产级 Python 实现 + AST 沙箱<br>• `(3, 2)`：带教学推导的算法详解 |
-| **`4`** | **`sql_struct`**：SQL 查询、JSON Schema 与结构化协议 *(激活原闲置槽 4)* | **`strict_eng`**：生产级工程规范、API 契约与工具协议 *(对齐 `strict_code_tool`)* | • `(5, 4)`：现代模块化 JS/TS 工程实现<br>• `(4, 4)`：严格 Schema 约束的 SQL / JSON 提取 |
-| **`5`** | **`javascript`**：JavaScript / TypeScript 现代工程代码 *(对齐现网)* | — *(共 5 档：`0..4`)* | — |
+### 3.1 渐进深度与器官发育三段式预训练（Progressive Loop & Organ Curriculum）
 
----
+| 训练阶段 | 步数占比 | Ouro 循环深度 `R` | 训练窗口 `T` | 核心训练目标与算力收益 |
+| :--- | :---: | :---: | :---: | :--- |
+| **Phase A：感官与骨架预热期** | `0% – 15%` | **`R = 1 → 2`** | 完整短中文档（`2K–4K B`） | 避开早期 Patcher 切分抖动时硬跑 `R=4` 的算力浪费（吞吐提速 `~1.7×`）；保持**全科多域均衡（含 `10–15%` 干净代码）**防 MoE 早期偏食并让切分器认准定界符；稳住 `LocalByteCodec`、`s_ema / b_rate` 与 `b_bal` |
+| **Phase B：主干推理与条件反射期** | `15% – 80%` | **`R = 4` (Full BPTT)** | 渐进拉长完整长文（`4K → 16K/32K B`） | 全量激活无偏随机早退监督（`0.30`）、长程 `S ≥ 3×W_swa` 记忆压力（严禁腰斩长文档，锻造 DeltaNet 遗忘门 `gamma` 平衡），并以 **3%–8% 车道级平滑混合** 注入五大靶向数据（含 `1–2%` **2-Hop/3-Hop 多跳海马体数据**） |
+| **Phase C：WSD 退火与推理 OS 精修期** | `80% – 100%` | **`R = 4` → 尾段 `80% R=4 + 20% R=6`** | 目标满窗 + 长文锚点 | 将合成混合率线性退火至 `0.25×` 保纯正语感，拉高精品教科书/推理链/干净代码占比；**尾段引入 `R=(4, 6)` 混合驯服 `--auto-ponder` 深度外推**，并收紧 `b_sink` 诚实拒答边界 |
 
-### 2.5 入库三大「数据炼金」封装规范与 v2 最小代码升级清单
+### 3.2 五类 Surprise 条件反射与多跳靶向数据（200–500 MB 精品靶向库）
 
-#### A. 三大高杠杆数据炼金模板（100% 兼容 `utils/chat_protocol.py`）
-1. **逆向提纲 + `Slot-0` 统领**（`\x1dS` 严格限制在 `120–240 B`，全段 `mask = 1`）：
-   * **议论/研报**：`\x1fA\n\x1dS\n立意:... | 质疑:... | 递进:A->B->C | 落点:...\x1dE\n{正文}\x04\n`
-   * **叙事/小说**：`\x1fA\n\x1dS\n动机:... | 冲突:... | 伏笔物:... | 转折:...\x1dE\n{正文}\x04\n`
-   * **算法/工程**：`\x1fA\n\x1dS\nguard:... | bp:... | flow:A->B->C\x1dE\n{代码}\x04\n`
-2. **病文 / 坏味道代码重构对**（反面输入严格置 `mask = 0`，绝不让 `PMD` 学习生成烂文或烂代码）：
-   * `\x1eU\n{指令 + 稀释病文或坏味道代码}\n\x1fA\n\x1dS\n诊断:{套话/因果倒置/O(n^2)隐患} -> 修正策略\x1dE\n{精炼定稿或地道代码}\x04\n`
-3. **设定集 / 临时公理 / 私有 SDK 顶置快权重扫入**（顶置区与提问区 `mask = 0`，回答区 `mask = 1`，关键实体/接口命中字节 `3.0x` 权重）：
-   * `{顶置 World-Bible 人物表 / 临时公理 / OOV SDK 签名}\n\x1eU\n{任务}\n\x1fA\n\x1dS\n召回锚点:...\x1dE\n{输出}\x04\n`
+> **铁律**：保持 `s_t` 诚实预测误差且严格 `detach`；采用 **60% 开源白嫖 + 0 成本程序化合成 + 40% 廉价大模型基于真实种子改写与沙箱验真**（严禁裸生成），以定点 `.loss_mask.bin`（`10=1.0x / 15=1.5x / 30=3.0x`）精准训练模型收到惊奇后的条件反射：
 
-#### B. 跑通 DCPA v2（`moe_210m`）仅需实施的 4 项轻量非破坏性改造
-1. **解除 Stage 1–3 单池混抽与半腰截断**（`train/train_dcpa.py` + `data/ragged_dataloader.py`）：利用 `.idx` 的 `source_id` 标记阶段难度层级（`Stage 1` 仅抽 `tier=1` 且强制 `w_start=0` 从段首切片，杜绝半截代码污染 `SGSC+PMD`）。
-2. **修复海马体训练缓冲与 Stage 5 写门阈值**（`configs/` + `train/train_stage5_sft.py`）：Stage 4 窗口扩至 `2048–4096 B`、`householder_max_writes: 32 -> 64`，并在 Stage 5 显式传入 `write_threshold_override=0.08`，消除长对话下 `CompactHouseholderState` FIFO 挤出顶置设定的训推失配。
-3. **Stage 5.5 零初始化外挂 `48 KB` 词素精确拷贝环（`R_lex`）**：维护 `W_lex = 128`（过滤纯空白词素后有效跨度 `> 1800 B`）的 `f_stem` 环形缓存，以 `< 0.3M` 参数、全零初始化输出投影 `W_copy_out = 0` 叠加至 `PMD` `f_out`，无损继承 `100k` 底座并根治 OOV 变量名/专有名词抄写失真。
-4. **扩展 `prepare_vast_corpus.py` 新增 `v2_cognitive_5g` 单卡精炼档**：并发构建上述五阶段分片并支持一键打包 `.tar.zst`。
-
----
-
-### 2.6 DCPA v2 新增全科验收门禁（Gates 7 – 10）
-
-在现有 `gates/gate1..gate6` 全部绿灯基础上，新增四道全科能力硬门禁：
-* **Gate 7（逻辑谬误诊断与临时公理服从门禁）**：在 13 类逻辑谬误测试集与反常识虚构规则集上，谬误定位与严格按临时公理推演准确率 `>= 90%`（零慢皮层常识抢答）。
-* **Gate 8（`3000 B` 长文 `Slot-0` 统领、零吃书与反塑料文风门禁）**：给定全新 World-Bible 人物禁忌与逆向提纲撰写 `3000 B` 文章/章节，人物设定召回准确率 `>= 95%`，AI 套话黑名单命中率 `== 0.0%`，5 档 `style_id` 盲测区分度显著。
-* **Gate 9（陌生 Python/JS SDK 零抄错与 Best Practice 门禁）**：给定未见过的多接口业务微 SDK 与边界陷阱题，`tree-sitter` 语法合法率 `>= 99.5%`，OOV 接口拼写与调用顺序准确率 `>= 98%`，AST 反模式静态检查（零可变默认参数、零裸 `except` 等）通过率 `>= 98%`。
-* **Gate 10（`22 KB` 快照两段式搜索与认知边界门禁）**：验证先并行 `fork` 4 个 `\x1dS...\x1dE` 立意/骨架快照再展开正文或代码的端到端增益；面对超纲私有事实提问，诚实拒答或主动请求快权重教学触发率 `>= 95%`。
-
----
-
-## 3. 远期算子演进储备：DCPA v3（`moe_650m – moe_2_6b` 七大底层重构）
-
-当 **DCPA v2（`moe_210m`）** 完成全科分步课程验证并将 `.tar.zst` 黄金数据资产包彻底固化后，DCPA v3 将在**保持数据变量恒定**的前提下，突破 v1/v2 固定架构的物理天花板（需同步升级 v3 `dcpa-core-rs` 张量格式）：
-
-```mermaid
-flowchart TD
-    B["Raw UTF-8 Bytes (V=256)"] --> SGSC["Module 1: SGSC v3\nCausal Conv1d(k=4) + Gated Scan + 6-Head Intra-Seg RoPE"]
-    SGSC --> RING["Native O(1) Morpheme Copy Ring (W_lex=128, ~48KB)"]
-    SGSC --> HIP["Module 3: 二级海马体 v3\n谱归一化可学习正交 DG 路由 + 多词素全息跨度绑定\n+ 关系契约快权重 & 0x14 外部文献/仓库分页总线"]
-    HIP <--> BCG["Module 2: 双尺度对数收缩 BCG-PC v3\nLog-Space 真收缩门控 + 概念惯性滑行门 (Syntax Glide)\n+ Fold/Unpack 宏块池 (128KB) + 8-Head 图交叉读出\n+ Grouped-GEMM MoE (1 Shared + 64 Routed) + 价值头 V(G)"]
-    BCG --> MCTS["O(1) 全脑快照 MCTS 树搜索控制器 (Fork ~48KB/branch)"]
-    RING --> PMD["Module 4: PMD v3\n8-Head 图交叉检索 + 指针拷贝融合\n+ 上下文感知并行下推栈 (32x4) + 沙箱验证总线"]
-    MCTS --> PMD
-```
-
-1. **对数空间真收缩图 SSM + 语法惯性滑行门 + `8-Head` 图交叉读出 + `Fold/Unpack` 宏块池（BCG-PC v3）**：
-   * 移除人工 `_DampedBoundedCarry`，引入前向/反向完全一致的对数空间衰减门 $\Lambda_m \in [0.97, 0.999]$；
-   * 增加**语法惯性滑行门（Syntax Glide Gate）**：在低惊奇语法胶水区挂起 `K+1 -> K` 槽位归并与显著性衰减，让 1 个高层概念意图自然驱动 `PMD` 滑行展开整段代码/句式，将 `K=8..10` 槽位的有效逻辑跨度放大 3–5 倍；
-   * 以 **8 头图交叉注意力读出** 替代单向量 `g_ctx` 均值瓶颈，并配 `128 KB` 会话宏块池支持高惊奇子命题按需 `Unpack` 回查。
-2. **上下文感知感官核与抗干扰 `O(log T)` 并行下推栈（SGSC v3 & PMD v3）**：
-   * `SGSC` 前置轻量 `CausalConv1d(k=4)` 与 6 头段内 RoPE 抽取；
-   * `PMD` 栈动作门升级为依赖 `Conv1d_k4(u_{t-3:t}) + d_drive + l_reg`（不依赖循环态 $m_{t-1}$，100% 保留 `O(log T)` `parallel_stack_scan` 并行训练速度），原生学会在代码字符串字面量与注释中自动挂起 `p_hold = 1.0`，栈深扩至 `32 × 4`。
-3. **谱归一化可学习正交海马体路由、关系契约绑定与 `0x14` 二级分页总线（Hippocampus v3）**：
-   * 引入可学习对比白化齿状回键与多词素全息跨度绑定，拉开近似变量名/人名的正交距离；支持存储 `(前置状态, 关系边) -> 后置契约`，并增设 `0x14` 外部仓库/文献按需分页帧。
-4. **`1 Shared + 64 Routed` 无辅助损失均衡 MoE + 原生价值头 `V(G)` + 量化多核 Rust 引擎**：
-   * 常驻共享专家专门沉淀跨领域基础语法、修辞底色与工程 Best Practice，路由专家专精细分推理算子；挂载价值头 `V(G)` 驱动 `~48 KB` 快照 MCTS 搜索；`dcpa-core-rs` 升级 `Q8_0 / Q4_K` 慢权重 + 多核专家并行调度，实现笔记本 CPU 零 GPU 高速推演。
-5. **原生情节记忆查找层（`Episodic Memory Lookup Layer`，O(1) 显存 + 无限精确上下文） `[TODO / v3 核心演进]`**：
-   * **动机与局限**：v2 架构的 L1 共享环（`W=128` 概念 ≈ 1.2 KB）负责近距精确拷贝、L2 `K=8` 概念图负责有损语义压缩、L3 海马体快权重（`max_writes=64`）负责高 ACh 显著新实体绑定；对于超长文档中**滑出 1.2 KB 且编码当下未触发高 ACh 的无预兆随机细节（大海捞针 / 远距精确拷贝）**，固定压缩态存在物理容量上限。
-   * **类脑机制（Hippocampal Indexing + 主动翻书）**：
-     * **0 显存外部情节索引库（Host RAM / NVMe）**：流式读取长文时，直接复用 `SGSC` 已切分的概念段，将 `(c_slow 压缩语义键, 轻量字面倒排/哈希键 -> 原文偏移 offset / c_kv 切片)` 异步写入主机内存或 NVMe 索引表（100 MB 原文仅占数十 MB RAM，**GPU 显存严格保持 O(1)**）。
-     * **`Surprisal` 门控自动触发检索**：解码/推演过程中，当模型内生 `surprisal`（预测不确定性）超过可学习门控阈值时，自动用当前概念查询向量 + 词素线索向外部索引发起 `< 1 ms` Top-K 快速查找。
-     * **直写 `ring_kv` 复用现有精确拷贝通路**：将召回的 Top-K 原文片段 `c_kv`（附带 retrieved 标记/坐标）直接写入或拼接至 `CorticalSandwich` 的 `ring_kv` 查找槽位，由现有 Upper Cortical Decoder + `w_copy_out` 指针拷贝通路原样精确输出，实现 **O(1) GPU 显存 + 无限精确上下文**。
-   * **分阶段 TODO 落地路线**：
-     * [ ] **Phase A（v2 零重训过渡）**：复用现有 Stage 5 `cap_toolcall`，在推理侧 / `dcpa-core-rs` 挂接亚毫秒级本地内存 `lookup(query)` 检索工具，先行解锁超长文档大海捞针精确查找。
-     * [ ] **Phase B（v3 原生模块）**：在 `dcpa/modules/` 新增可学习门控 `EpisodicMemoryLookup` 层，支持训练期模拟外部索引检索 + `surprisal` 触发门控稀疏正则，以及推理期直写 `ring_kv` 零 KV Cache 膨胀。
-     * [ ] **Phase C（验收门禁 Gate 11）**：新增 **Gate 11（超长文档大海捞针与远距精确拷贝门禁）**——在 `100 KB – 1 MB` 无预兆随机针 / 跨文件代码引用测试集上，以 O(1) GPU 显存达到 `>= 98%` 逐字节精确召回率。
-
----
-
-### 3.1 DCPA v3 全龄螺旋发展课程体系（K-12 → 大学 CS → 工程实战）`[TODO]`
-
-> **核心理念**：模仿人类从幼童启蒙到大学专精的认知发育规律——先打牢**文字语言、基础数学与逻辑骨架**，再拓展**物理/化学/生物**等自然科学世界模型，继而进阶**大学离散数学、数据结构与算法理论**，最后才切入**工程级代码实现**；让模型写代码时用的是前面建立的逻辑与算法思维，而非死记语法模板。
-
-#### 三大工程防呆铁律
-1. **螺旋滚雪球防遗忘（Cumulative Replay）**：严禁“学完新学科就丢掉旧学科”。每个进阶阶段采用 **50–60% 新学科主力 + 40–50% 前序全科回放**，防止灾难性遗忘（Catastrophic Forgetting）。
-2. **感官层早期符号启蒙（5–10% Syntax Exposure）**：在 Phase 1 训练底层字节分段器（`SGSC + PMD`）阶段，保留 `5–10%` 极简数学符号与入门伪代码/干净语法样本，避免底层切词器将代码定界符（`{}()[]:;`）误判为噪声。
-3. **容量与语料匹配**：配合 v3 `moe_650m`（6.5 亿参数 / 32–64 专家自然按学科分化）及 `20–30 GB+` 去重高质量教科书/百科/理化生/CS 理论/工程语料，满足 Chinchilla 缩放配比。
-
-#### 六阶段全龄发育课程表
-
-| 成长阶段 | 对应“学龄” | 主力学科语料（50–60%） | 累积复习回放（40–50%） | 对应大脑模块发育 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Phase 1** | **小学启蒙** | 高质量中英阅读/故事、清晰句法、小学算术与基础常识、5–10% 极简符号/伪代码启蒙 | — | `SGSC + PMD`（感官认字、拼写与断句节律成型） |
-| **Phase 2** | **初中思维** | 形式逻辑（因果/三段论/FOLIO/ProofWriter）、初中代数几何证明、清晰说明文写作 | Phase 1 语言与基础算术 | 解冻 `BCG-PC`（学会将句子压缩为因果概念图） |
-| **Phase 3** | **高中理科** | **物理、化学、生物**教材、公式推导与实验因果机制（建立多变量自然世界模型） | Phase 1–2 语言与逻辑 | `BCG-PC` 窗口扩大，MoE 专家按学科初步分化 |
-| **Phase 4** | **大学 CS 理论** | 高等数学（线代/概率/离散数学）、**数据结构与算法**（树/图/DP/复杂度分析）、系统原理 | Phase 1–3 语言/逻辑/理化生 | System-2 `Pondering` 与抽象建模能力成熟 |
-| **Phase 5** | **工程实战** | Python / JS / SQL 工程代码、AST 规范、反模式重构、调试与长文多稿写作（45% 能力炼金） | Phase 1–4 全科防遗忘 | 解冻 `Broca CQ`（将算法与逻辑落地为工程代码） |
-| **Phase 6** | **社会实践（在线学习）** | 海马体现场绑定新公理/新 SDK + v3 原生 `Episodic Memory Lookup` 翻书 + Stage 5 对话/工具 SFT | 反误写常规回放 | `Hippocampus + Episodic Lookup + Sleep Daemon`（终身学习体） |
-
-#### Phase 1 – 6 实操数据源清单（Hugging Face / 开源教材仓）
-
-| 阶段 | 英文主力数据源（开源可流式拉取） | 中文主力数据源 | 说明 |
+| 靶向数据类型 | 重点激活的参数与机制 | 开源种子与低成本构建方案 | 锚点 Loss 权重策略 |
 | :--- | :--- | :--- | :--- |
-| **Phase 1 小学启蒙** | `roneneldan/TinyStories`、`HuggingFaceTB/cosmopedia`（`stories`）、`storytracer/US-PD-Books`、`openai/gsm8k`、5% `HuggingFaceTB/smollm-corpus`（`python-edu` 短函数） | `adam89/TinyStoriesChinese`、`opencsg/Fineweb-Edu-Chinese-V2.1`（短篇清晰科普/散文筛选） | 立住双语句法与基础算术，5% 极简符号供 `SGSC` 启蒙 |
-| **Phase 2 初中思维** | `tasksource/folio`、`ProofWriter`、`LogiQA`、`HuggingFaceTB/cosmopedia`（`khanacademy`）、`HuggingFaceTB/finemath`（`finemath-4plus`）、`cosmopedia-v2` | `opencsg/Fineweb-Edu-Chinese-V3`（高分说明文与初高中数学逻辑分拣） | 逻辑推理 + 数学证明 + 清晰说明文 |
-| **Phase 3 高中理科** | `HuggingFaceTB/openstax_paragraphs`、`crumb/openstax-text`、`HuggingFaceTB/cosmopedia`（`openstax`）、`nvidia/Nemotron-Science-v1` / `Nemotron-SFT-Science-v2`、`HuggingFaceFW/fineweb-edu`（`int_score>=4` 理科筛出） | `opencsg/Fineweb-Edu-Chinese-V2.1/V3`（4–5 分桶按物理/化学/生物术语与公式密度分拣）+ 中文维基科学精选 | 真实 OpenStax 教材 + NVIDIA 科学机制推演 |
-| **Phase 4 大学 CS 理论** | `nvidia/Nemotron-Pretraining-Specialized-v1.1`（`Code-Concepts`，含 `algorithms.*`/`data-structures.*` 精确标签）、`open-phi/programming_books_llama`、`SciPhi/textbooks-are-all-you-need-lite`、`nvidia/Nemotron-CC-Math-v1` | `Fineweb-Edu-Chinese-V3`（算法/数据结构/离散数学分拣）+ 浅克隆 MIT/CC 开源算法教材仓（如 `krahets/hello-algo`、`OI-wiki/OI-wiki`） | 先懂数据结构、算法复杂度与离散数学，再写工程代码 |
-| **Phase 5 工程实战** | `tokyotech-llm/swallow-code-v2`、`b-mc2/sql-create-context` + CTE Schema、ES6+ 模块化 JS + 顶级开源工程仓、仓库自带 `data/build_cap_*.py` 520 MB 能力炼金 | 中文工程文档 + `build_cap_writing.py` 逆向提纲与反塑料文风炼金 | 完整复用现有 v2 AST 门控与能力炼金管线 |
-| **Phase 6 在线学习 & SFT** | `data/wug_generator.py`（World-Bible / 临时公理 / 陌生 SDK）、`data/build_sft_stage5.py`、新增 `100 KB` 合成大海捞针翻书样本 | 同左（中英双语） | 激活海马体快权重 + v3 翻书查找 + 工具调用 |
+| **① 自然改口 / 隐式冲突覆写** | `w_beta_surp`、`alpha_surp`、`EpisodicSlotBank` 覆写 | 升级 `episodic_mixer.py / wug_generator.py`（Slack 改需求 / PR Review / 合同补充条款骨架）+ 廉价大模型润色成自然口语与隐式指代；辅以 `KnowEdit / CounterFact` | 铺垫区 `0.0–0.5x`，新值召回锚点 `3.0x` |
+| **② 真·多跳关联检索（2-Hop / 3-Hop）** *(仅 Phase B `R=4` 开启后注入 `1–2%`)* | `True Ouro Core × 4` 多轮接力查 `EpisodicSlotBank` | 复用 `HotpotQA / MuSiQue / 2WikiMultiHopQA` 种子 + **0 成本 Python 合成**超窗分散线索长文（A→B 与 B→C 间隔 `> W_swa`），逼迫 `R=1→R=2→R=3` 接力查槽 | 铺垫区 `0.0–0.5x`，最终多跳结论锚点 `3.0x` |
+| **③ 表面顺口、暗藏陷阱（逻辑 & Bug）** | 深层 `churn_z`、`arousal_w_churn`、`Ouro R1→R4` 翻盘 | 白嫖 `bigcode/commitpackft`（95% 正常 + 1 行致命 Bug）、`CRUXEval`、`FOLIO`、`ReClor`、`GSM-Symbolic`；+ 大模型对干净代码**反向注 Bug 并经本地单测沙箱验真** | 常规代码 `0.5x`，Bug 定位与修复关键行 `2.5–3.0x` |
+| **④ 高惊奇垃圾干扰（抗诈惊）** | `EpisodicSlotBank` `w_sal`、`MoE` `arousal_u` | **0 美元纯 Python 合成**：往正常长文档/对话中程序化插入高惊奇但无关的随机 UUID / Hash 日志 / 杂音段，问题仅考主线事实，逼模型区分「真关键 vs 假噪声」 | 噪声段 `0.0x`，主线答案 `1.5–2.0x` |
+| **⑤ “查无此人”诚实拒答** | `b_sink` 沉默汇、幻觉刹车本能 | 直接复用 **`SQuAD 2.0`**（天然含大量不可回答样本）+ 从 ① 中随机抽取 30% 文档未提及字段，监督模型诚实拒答或反问确认 | 拒答/边界表态词 `2.0x` |
 
-#### 大模型教材蒸馏管线（「种子改写 + 沙箱验真」补齐稀缺学科）
-针对中文 K-12 理化生教材、中文大学数据结构/算法精讲、以及 v3 专属数据（`100 KB` 大海捞针翻书样本、Pluggable MoE 垂直专家语料），引入与现有 v2 数据底座无缝衔接的合成教材管线（`data/build_distill_textbooks.py`）：
-1. **真实种子抽取（Seed-Conditioned，严禁裸生成）**：直接复用现有语料池作为事实种子——从 `Fineweb-Edu-Chinese-V2.1/V3`（4–5 分教育桶）、`OpenStax`、`FineMath-4plus`、`Hello-Algo / OI-Wiki` 与 `swallow-code-v2` 抽取真实知识点/定理/题干，按笛卡尔网格随机指定 `(phase_tier ∈ 1..5, style_id ∈ 0..4, 教学体裁 ∈ {概念拆解, 常见误区反例, 分步推导, 对比总结})` 进行结构化重写。
-2. **反塑料文风与格式硬清洗**：全量复用 `data/cognitive_v2_sources.py` 的 `_clean_nfc` 与 `_CLICHE_BLACKLIST_RE`（零“总而言之/值得注意的是/delve into”等 AI 套话），并保留 `\x1dS..\x1dE` 慢思考草稿帧与监督 `loss_mask`（仅对干净推导/最终解答计损失）。
-3. **程序化沙箱硬验真（零老师幻觉污染）**：
-   * **数据结构与代码教材（Phase 4–5）**：强制通过 `tree-sitter` AST 语法/反模式门控 + Python/Node 隔离沙箱实跑单元测试，未通过直接丢弃；
-   * **数学与理化生计算（Phase 1–3）**：优先从带标准答案的真题/教科书例题种子出发，并用 Python / SymPy 脚本验算最终数值与量纲守恒，不一致即剔除。
-4. **防模型坍塌混配比例**：全课程严格保持 **50–70% 真实人类精品语料 + 30–50% 种子蒸馏教材**，兼顾词汇分布广度与教科书级教学梯度；支持 Batch API（Gemini Flash / DeepSeek / Qwen）或单卡 G4 本地开源模型批量离线蒸馏。
-
-#### TODO 实施拆解
-* [ ] **语料采集与分级标签体系（`data/build_corpus_v3_k12.py`）**：在 `.idx` 的 `source_id` 中扩充 `phase_tier ∈ {1..5}` 与学科域标签（新增自然科学 `science: physics/chem/bio` 与计算机理论 `cs_theory: algo/ds/discrete_math` 语料源，优先筛选 OpenStax / FineWeb-Edu 教科书级高分样本）。
-* [ ] **种子改写 + 沙箱验真蒸馏脚本（`data/build_distill_textbooks.py`）**：支持从现有 v2/v3 真实种子批量生成分龄中英理化生与算法教材，内置 `_CLICHE_BLACKLIST_RE` 清洗、`tree-sitter` + 沙箱单测验真、SymPy 验算及 `.bin/.idx/.loss_mask.bin` 直出。
-* [ ] **螺旋课程调度器（`train/curriculum_state_machine.py`）**：支持 `5–6` 阶段可配置边界与按阶段动态切换 `phase_tier` 滚雪球采样权重。
-* [ ] **同台基线对照实验（Benchmark Gate）**：在 `moe_210m` / `moe_650m` 上分别对比「混训 vs K-12→大学螺旋课程」以及「DCPA vs 同算力标准 Transformer」的各科 Val BPC 与推理准确率。
+### 3.3 高质量主力预训练语料资产与数据炼金规范（延续并升级）
+* **全科主力数据源**（按 Reasoning OS 定位精炼：英文通用与教材 `FineWeb-Edu` / `Cosmopedia-v2` / `OpenStax` / `Nemotron-Science`，逻辑与数学 `FineMath-4plus` / `FOLIO` / `ProofWriter` / `ReClor` / `SYNTH`，高质量工程代码 `swallow-code-v2` / `CommitPackFT` / `OpenCodeReasoning-2` / `SWE-smith-py` / `sql-create-context`；未来拓展双语时叠加 `FineWeb-Edu-Chinese-V2.1/V3` / `Hello-Algo` / `OI-Wiki`，并按有效信息密度而非纯 UTF-8 字节体积配比）。
+* **数据炼金与清洗硬标准**：全量保留 NFC 清洗、`_CLICHE_BLACKLIST_RE` 反塑料 AI 腔过滤、`tree-sitter` AST 语法/反模式门控；所有合成教材与注 Bug 样本必须走 **Seed-Conditioned + 沙箱/SymPy 硬验真**，严禁老师幻觉污染底座。
+* **TODO**：
+  * [ ] **渐进深度与长度调度器（`train_v6.py`）**：支持按训练进度自动切换 `loop_step_choices`（`R=1 → 2 → 4 → (4, 6)`）与完整长文窗口长度，实测墙钟加速比与 `R=6` 外推稳定性。
+  * [ ] **Surprise 条件反射与多跳数据工坊（`data/build_surprise_reflex_mix.py`）**：整合 `CommitPackFT + SQuAD 2.0 + GSM-Symbolic + HotpotQA` + 2-Hop 合成 + 抗诈惊噪声注入 + 沙箱验真注 Bug 管线。
 
 ---
 
-### 3.2 可插拔专家生态（Pluggable MoE / Expert Plugin Architecture）`[TODO]`
+## 4. 四大下一代核心能力扩展（翻书、Pluggable MoE 生态、视觉、玻璃箱）
 
-> **愿景（“Expert App Store”）**：冻结 DCPA Base（慢皮层共享基座 + 原生 32 路由专家），允许任何社区开发者在消费级显卡/Mac 上仅用自有垂直领域数据训练 **1–4 个轻量化新专家插件（`*.dcpa_expert.safetensors`）** 并自由分享；终端用户下载 Base 后，可按需同时热挂载任意多个社区专家（如 Rust 专家 + 法律专家 + 金融专家 + 医学专家），**零重训即插即用，且因为 Top-K 稀疏激活，挂载数十个专家推理速度几乎零下降！**
+### 4.1 外部无限上下文翻书索引（`Episodic Memory Lookup`，0 GPU 显存 + 无限精确上下文）
+* **解决物理短板**：GPU 内固定 $O(1)$ 状态（`SWA + DeltaNet + 512–2048 槽海马体`）对超长文档中当时极平淡、未触发高惊奇的随机角落细节（`100 KB – 10 MB` 大海捞针）存在容量上限。
+* **类 CPU 缺页中断机制**：流式读长文时，将 `patch_h` 语义键 + 轻量字面倒排索引异步写入主机 RAM / NVMe（100 MB 原文仅占数十 MB Host RAM，**GPU 显存严格保持 $O(1)$**）；推理期当海马体沉默汇 `b_sink` 偏高且 `s_t / churn_z` 显示不确定性时，发起 `< 1 ms` Top-K 外部翻书查找，将召回片段直接注入 `EpisodicSlotBank` 读取槽位供 `True Ouro Core` 多跳推理。
+* [ ] **Phase A（SFT 工具过渡）**：通过本地亚毫秒级内存 `lookup(query)` 工具先行解锁超长文档大海捞针。
+* [ ] **Phase B（原生翻书模块 + Gate 11）**：实现原生 `b_sink` 驱动的外部翻书索引模块；验收 Gate 11（`100 KB – 1 MB` 无预兆随机针与跨文件引用在 $O(1)$ GPU 显存下 `>= 98%` 召回）。
 
-#### 为什么 DCPA-Turbo 天生适合 Pluggable MoE？
-* `Cortical`（`SharedAndRoutedMoE`）与 `BCG-PC`（`SparseMicroMoE`）的路由专家均为完全独立的 3D 切片（`w_gu[e]`, `w_d[e]`, `router.weight[e]`），且通用语言底色已沉淀在常驻 `Shared Expert` 中。
-* **体积极度轻量化**：在 `moe_210m` 下，**1 个完整跨层专家插件仅约 `~5.9M` 参数**（BF16 仅 `~11.8 MB`，Q4 量化仅 `~3.5 MB`），单卡 T4 / L4 / Mac 几十分钟即可训完一个高质量垂直领域专家，文件体积极易分发且完全不泄露 Base 权重。
+### 4.2 Pluggable MoE 大规模扩展：真稀疏分发、GB 级「两级门控」插件与训练 SDK
 
-#### 必须解决的三大工程关键点
-1. **防路由劫持（Cosine Router + 温度校准）**：
-   * 不同开发者独立训练的插件 `router` 向量范数不同，直接拼接易导致某个插件抢占全部路由分数（Router Hijacking）。
-   * **解法**：插件路由键统一采用 **L2 归一化 Cosine Similarity**（`cos(norm(x), norm(k_plugin)) * scale + bias`）并配阈值/边际约束，保证仅当输入语义真正命中该插件领域时才被选中，对非本领域输入保持零干扰。
-2. **多插件无痛叠加（Zero-Init Plugin Gate + 隔离混合）**：
-   * 为每个挂载插件配备独立的零初始化残差缩放门控 `alpha_plugin`（训练起始等价于纯 Base，100% 不破坏原能力），推理期支持 `Base Top-2 + Plugin Top-1` 残差融合或显式插件权重调节（如 `--plugin rust.safetensors:0.9 --plugin legal.safetensors:1.0`）。
-3. **统一插件文件契约（`*.dcpa_expert.safetensors` + `plugin_manifest.json`）**：
-   * 仅存储新增专家的 `(router_keys, w_gu, w_d, alpha_plugin)` 张量 + `base_arch_hash`（校验 `d_concept / expert_hidden / n_layers` 匹配性），支持 Python 引擎与 Rust `dcpa-core-rs` 启动时动态拼接加载（`E_total = E_base + sum(E_plugins)`）。
+#### 容量数学规律与黄金边界
+跨全部唯一层 $L$、隐态维 $D$ 的单个 `PluginExpertPack` 参数量为 $N_{\text{plug}} \approx 3 \cdot L \cdot D \cdot E_p \cdot H_p$（`v6_200m` 单标准宽度专家约 `21 MB` BF16，`v6_500m` 约 `52 MB` BF16）。
+* **扩容铁律**：**严禁拉宽单专家 $H_p$**（破坏稀疏性且撞死基座 $D$-维瓶颈）；必须通过**增加稀疏专家数 $E_p=16..64+$、保持激活 `Top-2`** 构建 `500 MB – 4 GB` 重型行业插件。受限于冻结基座的表征宽度 $D$，单个大插件建议控制在基座参数量的 **`1× ~ 4×`**。
 
-#### TODO 实施拆解
-* [ ] **训练脚手架（`train/train_expert_plugin.py`）**：加载冻结 Base，按 `--num-plugin-experts K` 挂载可训练专家切片 + Cosine Router 键，支持在垂直领域数据上低成本单卡训练并导出纯插件 `.safetensors`（~12 MB/专家）。
-* [ ] **热插拔推理挂载器（`dcpa/plugin_loader.py` + `dcpa-core-rs`）**：实现多插件校验、动态张量拼接、Cosine 路由隔离及按需启用/禁用开关。
-* [ ] **零退化与多插件组合验收测试**：验证单插件垂直领域 BPC 显著下降、非目标领域 BPC 退化 `< 0.5%`、以及同时挂载 3 个不同领域插件无互相干扰。
+#### 核心架构升级（解锁多插件并发叠挂与 GB 级超级插件）
+* [ ] **插件分支真稀疏分发（消除稠密 OOM）**：重构 [moe.py#L275-L284](../dcpa-train-py/dcpa/modules/moe.py#L275-L284) 中 `for p in packs` 的全量 `expand + bmm` 稠密计算，改为仅对 `g_sel > 0` 活跃 `(token, plugin_expert)` 对执行零同步 `F.grouped_mm`，兑现挂数十个插件几乎零额外延迟。
+* [ ] **「两级插件路由（Hierarchical Plugin MoE）」**（面向 $E_p \ge 8$ 的中大型专业插件）：
+  * *外层域死区门（1–4 个域级白化 LDA 原型键）*：负责精准领域门禁，保证域外严格 `0.0` 零漂移并支持显式开关；
+  * *内层细粒度 MoE 路由（复用主干无偏置 Soft-Cap Router + `b_bal` 无辅助损失均衡）*：域门激活后驱动内部 `16–64` 个子专家充分分工，根治大插件专家坍塌与过度封印。
+* [ ] **多插件并发叠挂防串扰门禁**：为每层插件残差增加安全范数上限保护，建立「3–5 垂直插件并发叠挂 + 跨领域复合问题」验收测试。
+* [ ] **冷热分层加载与量化交付**：路由几何张量维持 FP32 保零漂移精度，专家 FFN 权重支持 **BF16 / FP8 / Q4 量化（4× 压缩）**；`5–50 MB` 轻插件经 PCIe `< 1 ms` 按请求热挂，`500 MB – 4 GB` 行业大包采用云端常驻 LRU 缓存或端侧按激活专家 `mmap` 按需分页加载。
+
+#### 面向开发者的 MoE 插件训练 SDK（`dcpa-plugin-sdk`）
+彻底屏蔽 `StaticGridBatch`、`.idx`、`Ouro R=4`、`Whitened-LDA` 等底层细节，提供 **「原始文档/代码目录输入 → 1 条 CLI / 3 行 Python → 带 Gate 5 体检合格证的 `.dcpa_expert.safetensors`」**，并按去重有效语料量自动防呆匹配三档容量：
+
+| 插件档位 | 适用有效语料规模 | 推荐规格与体量（BF16） | 路由架构 | 典型场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`micro / personal`** | `< 5 MB` | $E_p=1..2$，`5–20 MB` | 单级白化 LDA + 双精度硬死区锁 | 个人睡眠记忆、私有术语、轻量偏好 |
+| **`domain`** | `50 MB – 1 GB` | $E_p=4..8$，`50–300 MB` | 单级或两级门控 + `b_bal` | 私有代码仓、垂类 SDK、企业知识库 |
+| **`mega`** | `> 1 GB` | $E_p=16..64$，`500 MB – 4 GB`（Q4 可压至 `1 GB`） | 两级门控（域死区 + 内层 `b_bal` 稀疏 MoE） | 法律 / 金融 / 医学等重型行业专家包 |
+
+* [ ] **SDK v0.1（轻量与标准垂直插件闭环）**：基于现有 `train/train_sleep_plugin_v6.py` 与 `dcpa/sleep_v6.py` 封装 `dcpa plugin init / train / eval / export / mount` CLI 与声明式 Python API；支持 Markdown/PDF/代码仓/JSONL 自动清洗打包、消费级单卡（4090 / T4 / Apple Silicon MPS）梯度检查点自适应及自动 **Gate 5 体检报告**（未见验证集 BPB 降幅、`0.0` 锚点漂移、专家利用率、`arch_fingerprint` 签名）。
+* [ ] **SDK v1.0（GB 级超级插件与插件生态）**：集成两级门控稀疏训练器、BF16/FP8/Q4 一键量化导出、多插件冲突自动体检与云端插件注册表（Manifest + 权限隔离 + 按需冷热加载）。
+
+### 4.3 仿生多模态视觉前端（`Visual Frontend`：2D 惊奇压缩 + 直载海马体 + 零伤纯文本插件）
+* **天然汇流口**：v6 主干在 `DynamicBytePatcher` 之后只消费 `(patch_h [P, S, D], patch_surp [P, S])`，不依赖文本字节——新增平行视觉前端完全无需改动主干大脑。
+* **核心机制**：
+  1. 接入成熟冻结 2D 视觉主干（`SigLIP-2` / `DINOv2`），经 2D 空间坐标融合与 **2D 视觉惊奇压缩器**，将冗余背景大幅合并、把文字/图表/边缘高密度保留，压成 `32–96` 个视觉 patches 直入 `patch_h` 流（严禁将原始 RGB/PNG 字节喂进文本 `LocalByteEncoder`）。
+  2. **高清图/图表直载海马体工作板**：对高分辨率截图或密集文档，将 `64–256` 个区域特征直接装载进 `EpisodicSlotBank`（绕过文本 `Top-2` 限额），供 `True Ouro Core × 4` 在多轮思考及多轮后续对话中反复回查，全程零 KV Cache 膨胀。
+  3. **$O(1)$ 实时视频事件流**：利用帧间时间惊奇度跳过静态画面，仅对突变/新物体发射视觉脉冲，看数小时视频显存恒定几 MB。
+* [ ] **Step 1 视觉投影对齐**：冻结视觉主干与 v6 语言基座，仅训 `~5M` `VisualProjector + 2D SurprisalCompressor`。
+* [ ] **Step 2 零退化视觉插件**：挂载 `vision.dcpa_expert.safetensors`（纯文本输入时死区严格 `0.0` 激活，纯文本零退化），支持「视觉插件 + 医学/代码插件」组合推理。
+* [ ] **Step 3 跨模态海马体“一眼认物”**：验证 One-Shot Visual Fast-Mapping 与长视频 $O(1)$ 事件追踪。
+
+### 4.4 内置玻璃箱可解释性与 AI Safety 溯源体系（Glass-Box, Not Black-Box）
+
+> **核心理念**：用零额外开销、1:1 忠实于真实前向张量的 5 组内置认知遥测取代事后外挂的 Faithfulness Detection 与脆弱 Guardrails；严禁使用 Prompt 让模型编造假 CoT 旁白，同时诚实区分「显式全透明三层（情景槽 + 外部翻书 + 死区插件）」与「连续灰箱区（DeltaNet 压缩态 + 慢权重）」。
+
+| 遥测通道 | 底层真实张量（100% 忠实于前向计算） | App / UI 面向人类的实时呈现方式 | 解决的 AI Safety / 企业痛点 |
+| :--- | :--- | :--- | :--- |
+| **1. 惊奇度心电图（Surprise Heartbeat）** | `byte_surprise` / `patch_surp` + `churn_z` | 类真实心率波形：平静时 ~68 BPM 隐形呼吸；高惊奇时 R-Peak 瞬间蹦高、深度思考时心率加速，收敛后自然回落 | 极强“活人感”且不拿参数轰炸用户，直观暴露注意力触发点 |
+| **2. 真·思考演化轴** | True Ouro `R=1..4` 早退解码 + `churn_z` + `--auto-ponder` | 仅在关键决策翻盘点（`argmax(R1) ≠ argmax(R4)`）展开 `R1` 第一直觉 → `R2` 查记忆修正 → `R4` 最终定稿 | 基于无偏早退监督头的真实 Logit Lens，**杜绝假 CoT 演戏** |
+| **3. 翻书与记忆溯源（含因果核验）** | `EpisodicSlotBank` `probs` + Host 零显存 Metadata Sidecar + 轻量 `Coda` 反事实 Knock-out | 实时弹出引用卡片：`🔍 R=2 命中槽位 #47 (84% 因果✓) → 《指南》P.248 / 第 12 轮覆写` | 临时 mask 槽位重跑最后 `Coda` 核验 KL 变化，证明**因果采纳**（解决 Attention ≠ Explanation） |
+| **4. 插件归因与隐私锁** | `DecoupledMoE` 死区门控激活值 `g_all` | 每段输出附带归因徽章（如 `Base + medical_v2: 0.76`，`personal_sleep: 0.00`） | **内生 Guardrails**：敏感上下文异常亮灯即刻拦截，数学证明个人隐私插件零泄露 |
+| **5. 诚实幻觉预警灯** | `b_sink` 沉默汇概率（`> 95%`）+ 高 `s_t / churn_z` 联判 | 未命中记忆与外部文献且隐态震荡时，自动标黄提示“基于先验推测，无确切出处” | 取代外挂幻觉分类器，原生量化不确定性与诚实拒答边界 |
+
+* [ ] **零 GPU 显存 Host Metadata Sidecar & 轻量因果核验**：维护主机端 `[N_slots]` 槽位元数据表（书名/页码/偏移/覆写历史）及高敏引用的 `Coda` 反事实 KL 核验。
+* [ ] **结构化流式遥测协议（`GlassBoxTraceEvent`）与 Heartbeat UI**：推理引擎新增可选 `--emit-telemetry` 事件流，驱动类 Codex 桌面/Web App 实时渲染心跳波形与溯源侧边栏。
+* [ ] **内置企业级 Safety Guardrails & 合规审计账本**：基于 `g_all` 阈值与 `b_sink` 实现实时策略拦截，为高敏输出生成可归档 JSON 归因凭证（Compliance Provenance Receipt）。
 
 ---
 
-### 3.3 仿生多模态视觉前端（`Visual SGSC`：2D 惊奇度扫视与 O(1) 视频事件流）`[TODO]`
+## 5. 云端高并发 Serving 与端侧 Rust 双栈演进
 
-> **核心原则**：绝不将原始 RGB/PNG 字节直接以 1D 方式送入文本 `SGSC`（会破坏 2D 空间邻域且冗余度过高）；而是新增与文本 `SGSC` 对偶的 **Visual SGSC（仿生视网膜 + 中心凹扫视压缩器）**，将 2D 图像 / 3D 视频压缩为同维度 `(c_vis [D], f_vis [d_s])` 概念流，直接汇入共享的 `Cortical + BCG-PC + Hippocampus` 大脑！
+### 5.1 云端高并发 Serving 架构（无 KV Cache + $O(1)$ 有状态会话）
+`v6_200m` 单会话状态仅 `5.4 MB`、`v6_7b` 仅 `38.8 MB`、`v6_32b` 仅 `84.3 MB`：单张 80G GPU 可常驻数千路超长会话，冷热会话 `< 1 ms` 序列化换入/换出至 Host RAM / NVMe / Redis 实现**零 Re-prefill**，共享 System Prompt 可预计算状态快照并微秒级 `memcpy` 克隆。落地生产高并发需补齐 4 项改造：
+* [ ] **边界事件驱动稀疏合批（Sparse Sub-Batching）**：改造 `model_v6.py` 的 `is_boundary.any()` 全批掩码路径，每个字节步全批跑 `LocalByteDecoder`，仅将到达边界的 $\sim B/6$ 活跃请求压缩成紧凑子批送入主干，在高并发下完整兑现 `~6×` 跳步压缩红利。
+* [ ] **CUDA Graph / 原生引擎字节解码**：将 2 层轻量字节编解码器包进 CUDA Graph（或 C++/Rust 推理栈），消除逐字节步进的小核 Launch Latency。
+* [ ] **大并发 MoE 调度与变步长 `--auto-ponder` 队列**：以大并发池喂饱主干 `B/6` 活跃子批的 MoE Tensor Core，并对变深度思考请求做 step-level 连续批处理防长尾拖慢。
+* [ ] **请求级多租户插件隔离路由**：将 `DecoupledMoE` 插件调度从全局挂载升级为按 `request_id` 索引的 S-LoRA / Punica 式分组调度，支持单 Batch 混跑成百上千租户的私人/企业插件。
 
-#### 核心机制
-1. **成熟视网膜特征提取**：接入冻结的轻量 2D 视觉主干（如 `SigLIP-2` / `DINOv2`），免去从零重训底层视觉表征的巨额成本。
-2. **2D 视觉惊奇度压缩（Fovea / Saccade 中心凹扫视）**：
-   * 计算 2D patch 空间预测误差（**Visual Surprisal**）：纯色背景与重复纹理（低惊奇）合并为极少粗概念；文字、图表、物体边缘、关键细节（高惊奇）保留高密度概念；
-   * 将常规 `1024+` 视觉 tokens 压缩至 **`30–120` 个高纯度视觉概念**，附带 2D 空间坐标 `(x, y)`，直接复用 `Cortical` 多维 `Concept-RoPE`。
-3. **O(1) 显存视频事件流（Temporal Surprisal）**：
-   * 模仿生物视网膜与事件相机（Event Camera），连续视频仅对**帧间变化高惊奇区域**发放视觉脉冲更新 `BCG-PC` 与 `ring_kv`；静态画面近乎零算力，推理显存严格保持 O(1)。
-4. **零损伤三步接入（无需重训语言大脑）**：
-   * [ ] **Step 1 视觉投影对齐**：冻结视觉主干与 DCPA 语言底座，仅训练 `~5M` 参数的 `VisualProjector + SurprisalCompressor`（Caption / OCR 图文配对），将视觉概念对齐至文本 `c_slow` 语义空间。
-   * [ ] **Step 2 视觉专家插件（结合 3.2 Pluggable MoE）**：冻结语言底座，挂载 `2–4` 个视觉路由专家插件（`~24 MB`），在 VQA、图表推理、网页截图转 HTML/JS 代码数据上微调，零损伤纯文本能力。
-   * [ ] **Step 3 跨模态海马体“一眼认物”**：验证 One-Shot Visual Fast-Mapping（展示新物体/新角色照片并命名 → 海马体快权重绑定视觉概念与词干 → 换角度再识别准确率）。
+### 5.2 端侧 Rust 运行时迁移（`dcpa-core-rs` → v6）
+当前仓库内 `dcpa-core-rs` 与 `dcpa-sleep-daemon` 对齐的是归档版 `DCPA-Flat v3.3`。待 v6 基座架构与插件格式彻底定格为 LTS 版本后：
+* [ ] **迁移 `dcpa-core-rs` 至 DCPA v6 引擎**：支持无分词器 `LocalByteCodec`、`3:1 DeltaNet/SWA`、`True Ouro` 可控步数、`EpisodicSlotBank` 与热插拔 `.dcpa_expert.safetensors`（路由 FP32 + 权重 Q4/Q8 量化 + `0` 堆分配流式推理），赋能本地类 Codex 桌面 App 与移动端离线运行。
 
 ---
 
-## 4. 分阶段实验与验证总路径（一步一验证，绝不盲目扩规模）
+## 6. 全局里程碑总表（M0 → M7）
 
-> **统一指导思想（*Surprisal Is All You Need*）**：用统一的预测惊奇度信号（`Surprisal`）贯通感官切分（SGSC）、深度思考（Pondering）、快权重写入（Hippocampus）、外部翻书（Episodic Lookup）与视觉扫视（Visual SGSC）。每一阶段先拿硬数据验收，再解锁下一阶段：
-
-| 里程碑 | 阶段目标 | 核心实验与验收标准 | 状态 |
+| 里程碑 | 阶段目标 | 核心交付与验收标准 | 状态 |
 | :--- | :--- | :--- | :---: |
-| **M0** | **v1 `48M` 原理跑通** | 验证 4 模块前向/反向、因果律、BF16 精度岛、Watchdog 自愈闭环 | ✅ 已结项归档 |
-| **M1** | **v2 `moe_210m` 全科完训与体检** | 完成 100k 底座 + Stage 5 SFT；验收 4 域 `Val_BPC`、第 5 节真实自由续写、Gates 7–10（逻辑/写作/代码/海马体绑定） | 🔄 **当前主线进行中** |
-| **M2** | **同算力基线盲测（Scaling 锚点）** | **同一份 5.3 GB 语料 + 相同 GPU 耗时**，对比 `DCPA-210M` vs 同参数/同激活标准 Transformer 的 `Val_BPC`、端侧内存与吞吐 | ⏳ 待 M1 完成后启动 |
-| **M3** | **210M 低成本原型验证三大新能力** | 基于冻结 210M 底座低成本分别验证：① `Episodic Memory Lookup`（翻书 + Gate 11 大海捞针）；② 首个 `~12 MB` `Pluggable MoE` 专家插件；③ `Visual SGSC` 视觉插件 | ⏳ 待 M2 后启动 |
-| **M4** | **v3 全龄螺旋课程 + 教材蒸馏验证** | 实现 `build_corpus_v3_k12.py` + `build_distill_textbooks.py`（种子改写 + 沙箱验真），做「混训 vs K-12→物化生→算法→代码螺旋课程」消融实验 | ⏳ 规划完成 |
-| **M5** | **v3 架构升级与中尺度缩放（`650M → 3.5B`）** | 升级 Log-Space 并行图 SSM、多头读出、FSDP/EP 分布式；扩去重语料至 `20–100 GB`，画出 `210M → 650M → 3.5B` Scaling Law 曲线 | ⏳ 远期储备 |
-| **M6** | **高阶大模型（`7B → 70B+`）与生态发布** | 基于已验证的 Scaling Law 拓展 FSDP+EP+FP8 集群训练；发布端侧 Rust 引擎 + 开源 Pluggable MoE 专家生态 + *Surprisal Is All You Need* 技术报告 | ⏳ 远期愿景 |
+| **M0** | **v1–v5 架构演化与统一惊奇度验证** | 跑通字节流、静态网格、`0.0` 漂移插件原理，并经 4 路消融证实统一反射惊奇度 Pareto 占优 | ✅ 已结项归档 |
+| **M1** | **v6 Brain 核心架构落地** | True Ouro Full-BPTT + 中点 `EpisodicSlotBank` + 零同步 MoE（`0` Triton Kernel）；53M 消融双杀 `8L Flat` 与 `4L+Ep+4L` | ✅ 已完成 |
+| **M2** | **v6 Milestone 2 离线睡眠巩固闭环** | `dcpa/sleep_v6.py` + `chat_v6.py` 清醒捕获→离线睡眠→单文件多夜压实，Gate 5 严格 `0.0` 漂移 + 清空情景库召回 | ✅ 已完成 |
+| **M3** | **`v6_200m` 完训与 4 项硬验证大考** | 完成 `v6_200m`（45 GB 语料）训练；打通 **Iso-Wallclock 对照**、**医学 MoE 插件 PoC 盲测**、非模板长程覆写与多夜睡眠压测 | 🔄 **当前主线** |
+| **M4** | **真稀疏插件 + SDK v0.1 + 玻璃箱 Heartbeat 原型** | `moe.py` 插件分支改为真稀疏 `F.grouped_mm`；发布 `dcpa-plugin-sdk v0.1` CLI/API；落地 `GlassBoxTraceEvent` + Heartbeat & 翻书溯源 UI 原型（可选在开源强基座验证生态产品力） | ⏳ 下一阶段 |
+| **M5** | **v6 原生定制训练法 + `500M / 1.5B` 本地基座 + 视觉前端** | 落地渐进 `R=1→2→4→(4,6)` 训练法与五大 Surprise/多跳靶向数据工坊；训出桌面级 LTS 基座 `v6_1.5b`（GQA SWA）；接入冻结 `SigLIP-2` + 视觉插件 | ⏳ 规划完成 |
+| **M6** | **云端高并发 Serving + GB 级插件 + SDK v1.0 + Rust v6** | 落地边界稀疏合批 + CUDA Graph + 请求级多租户插件路由；升级「两级门控」支持 `500 MB–4 GB` 行业超级插件与 Q4/FP8 导出；迁通 `dcpa-core-rs` v6 与类 Codex 端云一体 App | ⏳ 中期目标 |
+| **M7** | **平台旗舰基座（`7B → 32B`）与 Pluggable MoE 生态发布** | 推出分档 Reasoning OS 旗舰基座（`Edge / Pro / Ultra`）、跨档位自动插件重编译（Cross-Tier Compiler）、开源插件市场与完整玻璃箱 AI Safety 审计体系 | ⏳ 远期愿景 |
+
+---
+
+## 7. 远期脑洞实验室：下一代仿生器官构想与冷静评估 `[BRAINSTORM / SPECULATIVE]`
+
+> **归类说明**：本节仅记录基于 DCPA v6 底座（$O(1)$ 状态 + Surprise + Episodic + Pluggable MoE）延伸出的**前瞻性脑洞构想**，**不属于当前 M3–M7 主线开发承诺**。牢记 v1–v4 → v5/v6 的教训：**严禁为了堆概念把核心骨干再次复杂化**；只优先孵化「零侵入主干、靠外挂/推理编排即可生效」的高性价比构想。
+
+| 脑洞器官 | 核心玩法构想 | 训练难度 & 数据量 | 主干复杂度增量 | 核心坏处 / 反噬风险 | 工程可行性排序 |
+| :--- | :--- | :--- | :---: | :--- | :---: |
+| **1. 脑胼胝体**<br>*海马体槽位隐态直传* | 同基座多大脑之间直接交换几百 KB `EpisodicSlotBank` 槽位（替代低效 Multi-Agent 写小作文聊天），或团队间空投项目踩坑记忆包 | **几乎零训练 / 零数据**<br>*(同基座隐空间天然对齐)* | **极低**<br>*(应用层合并逻辑)* | 存在跨人隐私泄漏与错误假设传染风险（需带来源签名 + 玻璃箱审核）；跨基座版本不可互通 | ⭐⭐⭐⭐⭐<br>*随时可在产品层试* |
+| **2. 杏仁核**<br>*亚毫秒本能安全刹车* | 紧贴 `Prelude` 挂反向死区插件（`Dead-Zone Brake`），隐态撞入红线（私钥泄露、高危命令、致命剂量、注入攻击）即物理熔断 | **低**<br>*(数百–数千条负样本 + 复用白化 LDA 硬死区)* | **极低**<br>*(只读侧挂检测)* | **误杀风险（False Positive）**：正常讨论安全/毒理问题易被误拦截，需设计“黄灯确认”而非一刀切封死 | ⭐⭐⭐⭐☆<br>*适合企业 Safety 插件* |
+| **3. 前扣带皮层 ACC**<br>*元认知四选一中枢* | 汇总 `s_t + churn_z + b_sink` 输出显式动作：`SPEAK / PONDER / LOOKUP / ASK`（主动反问缺失前提，不再强行胡编） | **中低**<br>*(SFT 阶段几千–几万条多轮决策样本)* | **低**<br>*(推理外围裁判头)* | **过度保守 / 话痨反问病**：阈值没调好时动不动停下来反问用户或反复空查工具，拖慢交互 | ⭐⭐⭐⭐☆<br>*可与 SFT 翻书合做* |
+| **4. 默认模式网络 DMN**<br>*闲时后台碰撞做梦* | 锁屏/夜间闲置时抽跨项目历史记忆放进 `Ouro Core` 碰撞，主动发现潜在跨服务隐患或抽象规律 | **零模型重训**<br>*(纯后台推理工作流)* | **模型增量 = 0**<br>*(后台过滤工程 = 中)* | **95% 碰撞是牵强附会的“脑补废话”**，且后台耗电/烧算力；必须配极严置信度门槛与沙箱验真，宁缺毋滥 | ⭐⭐⭐☆☆<br>*考验产品克制力* |
+| **5. 基底节 + 多巴胺**<br>*价值头 $V(h)$ + 快照 MCTS* | 极难题时微秒级 `fork` 8 份几 MB 状态平行推演，由价值头打分选优；区分“正向惊喜”与“负向踩坑” | **中高**<br>*(需数万–数十万条带单测/客观验真的结果轨迹)* | **中**<br>*(价值头 + 树搜索调度)* | 推理算力翻 4–8×；价值头不准时会**反向淘汰正确答案**；在线多巴胺改权重易触发 Reward Hacking | ⭐⭐⭐☆☆<br>*仅强基座+沙箱期考虑* |
+| **6. 小脑**<br>*`R=0` 解码端肌肉反射* | 高频固定模板（JSON/脚手架）下沉到 `LocalByteDecoder` 旁路，主干 `R=0` 休眠极速输出 | **中**<br>*(需独立蒸馏与切换路由)* | **偏高**<br>*(破坏主干简洁性)* | **性价比最低且易翻车**：现有 ~6× 跳步 + `R=1` 已够快；引入 `R=0` 旁路易造成“顺手写漏上下文关键约束” | ⭐☆☆☆☆<br>*短期坚决不碰* |

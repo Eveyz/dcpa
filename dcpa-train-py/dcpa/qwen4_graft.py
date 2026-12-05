@@ -38,10 +38,12 @@ import html as _html
 import json
 import math
 import os
+import shutil
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -60,8 +62,49 @@ except Exception:  # pragma: no cover
 
 
 QWEN4_PLUGIN_FORMAT: str = "dcpa_qwen4_plugin_v1"
+QWEN4_PLUGIN_CKPT_FORMAT: str = "dcpa_qwen4_plugin_ckpt_v1"
 QWEN4_EPISODIC_FORMAT: str = "dcpa_qwen4_episodic_v1"
+QWEN4_EPISODIC_CKPT_FORMAT: str = "dcpa_qwen4_episodic_ckpt_v1"
 EMPTY_DOC_SENTINEL: int = -999999
+
+
+def _atomic_stage_and_commit(
+    target_path: str | Path,
+    write_local_fn: Callable[[Path], None],
+    *,
+    retries: int = 3,
+) -> Path:
+    """Serialize to local NVMe temp file first, then copy-and-replace onto target (Google Drive FUSE safe)."""
+    out_p = Path(target_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="dcpa_ckpt_stage_") as stage_dir:
+        local_src = Path(stage_dir) / out_p.name
+        write_local_fn(local_src)
+        last_err: Optional[Exception] = None
+        for attempt in range(max(1, int(retries))):
+            dst_tmp = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}.{attempt}")
+            try:
+                shutil.copyfile(local_src, dst_tmp)
+                os.replace(dst_tmp, out_p)
+                return out_p
+            except Exception as e:
+                last_err = e
+                try:
+                    dst_tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                time.sleep(min(2.0 * (attempt + 1), 6.0))
+        raise RuntimeError(f"Failed to atomically commit {out_p} after {retries} attempts: {last_err}") from last_err
+
+
+def atomic_save_torch_checkpoint(payload: dict[str, Any], out_path: str | Path, *, retries: int = 3) -> Path:
+    """FUSE-safe atomic `torch.save` for intermediate Colab / Google Drive checkpoints."""
+    return _atomic_stage_and_commit(out_path, lambda p: torch.save(payload, str(p)), retries=retries)
+
+
+def atomic_write_text(text: str, out_path: str | Path, *, retries: int = 3) -> Path:
+    """FUSE-safe atomic UTF-8 text/JSON write."""
+    return _atomic_stage_and_commit(out_path, lambda p: p.write_text(text, encoding="utf-8"), retries=retries)
 
 
 def _safe_l2_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -516,15 +559,7 @@ def save_qwen4_plugin_safetensors(
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
 
-    tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
-    try:
-        save_file(tensors, str(tmp_p), metadata=meta)
-        os.replace(tmp_p, out_p)
-    except Exception:
-        if tmp_p.exists():
-            tmp_p.unlink(missing_ok=True)
-        raise
-    return out_p
+    return _atomic_stage_and_commit(out_p, lambda p: save_file(tensors, str(p), metadata=meta))
 
 
 def load_qwen4_plugin_safetensors(
@@ -1335,10 +1370,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
             "d_v": str(self.episodic_bank.d_v),
             "chunk_size": str(self.episodic_bank.chunk_size),
         }
-        tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
-        save_file(tensors, str(tmp), metadata=meta)
-        os.replace(tmp, p)
-        return p
+        return _atomic_stage_and_commit(p, lambda dst: save_file(tensors, str(dst), metadata=meta))
 
     def load_episodic_bank(self, path: str | Path) -> dict[str, str]:
         from safetensors import safe_open
@@ -1389,6 +1421,8 @@ class Qwen4PluginReport:
     passed_zero_drift: bool
     passed_gain: bool
     base_arch_fingerprint: str
+    completed: bool = True
+    resumed_from_step: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1541,8 +1575,18 @@ def train_qwen4_plugin(
     lda_ridge: float = 0.08,
     use_bf16: Optional[bool] = None,
     log_every: int = 20,
+    ckpt_path: Optional[str | Path] = None,
+    save_every: int = 0,
+    resume: bool = True,
+    max_wall_hours: float = 0.0,
 ) -> tuple[Qwen4PluginPack, Qwen4PluginReport]:
-    """Train a zero-drift Additive Dead-Zone plugin onto a 100% frozen Qwen4 / HF base."""
+    """Train a zero-drift Additive Dead-Zone plugin onto a 100% frozen Qwen4 / HF base.
+
+    Supports Drive-safe intermediate checkpoints (`ckpt_path`, `save_every`, `resume`, `max_wall_hours`)
+    persisting full model + AdamW optimizer + Whitened-LDA calibration + phase/step state so Colab
+    disconnects resume cleanly from the exact interrupted step.
+    """
+    t_start = time.time()
     wrapper.freeze_base()
     wrapper.unmount_plugin(pack_id)
 
@@ -1564,241 +1608,393 @@ def train_qwen4_plugin(
         except Exception:
             pass
 
-    # 1. Baseline measurements (train NLL, held-out val NLL, and anchor logits)
+    n_main = max(1, int(steps))
+    n_polish = max(6, min(30, n_main // 4)) if polish_steps is None else max(0, int(polish_steps))
     calib_train_batches = list(train_batches[: min(len(train_batches), 16)])
-    base_anchor_logits: list[torch.Tensor] = []
-    with torch.no_grad():
-        for ab in anchor_batches:
-            ids = ab["input_ids"].to(ref_dev)
-            am = ab.get("attention_mask")
-            am_d = am.to(ref_dev) if am is not None else None
-            with amp_autocast(ref_dev, enabled=eff_bf16):
-                ab_out = wrapper(ids, attention_mask=am_d, use_cache=False)
-            base_anchor_logits.append(ab_out.logits.detach().float().cpu().clone())
-        train_nll_before = evaluate_batches_nll(wrapper, calib_train_batches, use_bf16=eff_bf16)
-        val_nll_before = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16) if val_batches else None
 
-    # 2. Whitened-LDA discriminative prototype calibration across all hooked layers
+    # Collect deterministic frozen-base hidden states (fast no-grad pass; keeps Drive ckpt compact!)
     target_h = collect_qwen4_mlp_input_samples(wrapper, calib_train_batches, max_per_layer=2048, use_bf16=eff_bf16)
     anchor_h = collect_qwen4_mlp_input_samples(wrapper, anchor_batches, max_per_layer=0, use_bf16=eff_bf16)
 
-    init_keys = torch.zeros((n_p, experts_per_layer, D), dtype=torch.float32)
-    tau_train = torch.full((n_p, experts_per_layer), tau_min, dtype=torch.float32)
-    tau_target = torch.full((n_p, experts_per_layer), tau_min, dtype=torch.float32)
-    eye_d = torch.eye(D, dtype=torch.float32)
+    # 0. Try resuming from existing Drive checkpoint if compatible
+    ckpt_p = Path(ckpt_path) if ckpt_path else None
+    loaded_ckpt: Optional[dict[str, Any]] = None
+    if resume and ckpt_p is not None and ckpt_p.is_file():
+        try:
+            cand = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+            if (
+                isinstance(cand, dict)
+                and cand.get("format") == QWEN4_PLUGIN_CKPT_FORMAT
+                and cand.get("pack_id") == pack_id
+                and cand.get("base_arch_fingerprint") == wrapper.info.arch_fingerprint()
+                and tuple(cand.get("layer_indices", ())) == plug_layers
+                and int(cand.get("experts_per_layer", -1)) == int(experts_per_layer)
+                and int(cand.get("hidden_dim", -1)) == int(hidden_dim)
+            ):
+                loaded_ckpt = cand
+            else:
+                print(f"  [Qwen4 Plugin:{pack_id}] Ignoring incompatible checkpoint {ckpt_p}; starting fresh.", flush=True)
+        except Exception as e:
+            print(f"  [Qwen4 Plugin:{pack_id}] Failed to load checkpoint {ckpt_p} ({e}); starting fresh.", flush=True)
 
-    for l_i in range(n_p):
-        th = target_h[l_i]
-        ah = anchor_h[l_i]
-        a_mean = F.normalize(ah.mean(dim=0), dim=-1, eps=1e-6)
-        m_a = (ah.t() @ ah) / float(max(ah.shape[0], 1)) + float(lda_ridge) * eye_d
-        m_a_tight = (ah.t() @ ah) / float(max(ah.shape[0], 1)) + float(max(lda_ridge * 0.2, 0.01)) * eye_d
+    resumed_from_step = 0
+    if loaded_ckpt is not None:
+        train_nll_before = float(loaded_ckpt["train_nll_before"])
+        val_nll_before = loaded_ckpt.get("val_nll_before")
+        val_nll_before = float(val_nll_before) if val_nll_before is not None else None
+        init_keys = loaded_ckpt["init_keys"].float().cpu()
+        tau_train = loaded_ckpt["tau_train"].float().cpu()
+        tau_target = loaded_ckpt["tau_target"].float().cpu()
+        phase = str(loaded_ckpt.get("phase", "main"))
+        main_step = int(loaded_ckpt.get("main_step", 0))
+        polish_step = int(loaded_ckpt.get("polish_step", 0))
+        sealed_mask_cpu = loaded_ckpt.get("sealed_mask")
+        sealed_mask = sealed_mask_cpu.to(device=ref_dev, dtype=torch.bool) if sealed_mask_cpu is not None else torch.zeros((n_p, experts_per_layer), device=ref_dev, dtype=torch.bool)
+        resumed_from_step = main_step + polish_step
 
-        # Focus clustering on domain-distinctive target tokens (lowest max-cosine overlap with anchors,
-        # automatically ignoring shared chat boilerplate like "User:", "Assistant:", punctuation, etc.)
-        if th.shape[0] > max(4, experts_per_layer * 2) and ah.shape[0] > 0:
-            # Chunked max cosine to keep memory tiny even if ah is large
-            max_ov = torch.full((th.shape[0],), -1.0, dtype=torch.float32)
-            for a0 in range(0, ah.shape[0], 2048):
-                ov_blk = (th @ ah[a0 : a0 + 2048].t()).max(dim=1).values
-                max_ov = torch.maximum(max_ov, ov_blk)
-            k_disc = max(experts_per_layer * 2, int(th.shape[0] * 0.45))
-            disc_idx = torch.topk(max_ov, k=min(k_disc, th.shape[0]), largest=False).indices
-            th_disc = th[disc_idx]
-        else:
-            th_disc = th
+        plugin_mod = TrainableQwen4Plugin(
+            pack_id=pack_id,
+            layer_indices=plug_layers,
+            d_model=D,
+            experts_per_layer=experts_per_layer,
+            hidden_dim=hidden_dim,
+            tau_min=tau_min,
+            init_proto_keys=init_keys,
+            init_tau=tau_train,
+        ).to(device=ref_dev)
+        plugin_mod.load_state_dict(loaded_ckpt["plugin_state_dict"], strict=True)
 
-        centroids_all = _spherical_kmeans(th, k=experts_per_layer, iters=8)
-        centroids_disc = _spherical_kmeans(th_disc, k=experts_per_layer, iters=8)
+        # If user increased `--steps` after a previous polish/done run, reopen main loop cleanly
+        if main_step < n_main and phase in ("polish", "done"):
+            phase = "main"
+            polish_step = 0
+            plugin_mod.tau_floor.copy_(tau_train.to(ref_dev))
+            plugin_mod.proto_keys_raw.requires_grad_(True)
+        elif phase == "done" and polish_step < n_polish:
+            phase = "polish"
 
-        for e_i in range(experts_per_layer):
-            cands: list[torch.Tensor] = []
-            for mu_e in (centroids_disc[e_i], centroids_all[e_i]):
-                cands.append(F.normalize(mu_e, dim=-1, eps=1e-6))
-                sub = mu_e - torch.dot(mu_e, a_mean) * a_mean
-                if float(sub.norm().item()) > 1e-5:
-                    cands.append(F.normalize(sub, dim=-1, eps=1e-6))
-                for m_mat in (m_a, m_a_tight):
-                    try:
-                        lda = torch.linalg.solve(m_mat, mu_e.unsqueeze(-1)).squeeze(-1)
-                        if bool(torch.isfinite(lda).all()) and float(lda.norm().item()) > 1e-5:
-                            cands.append(F.normalize(lda, dim=-1, eps=1e-6))
-                    except RuntimeError:
-                        pass
-            best_k, best_margin, best_amax, best_q90, best_q75 = cands[0], -1e9, 1.0, 0.0, 0.0
-            for c in cands:
-                ac = (ah @ c).clamp(-1.0, 1.0)
-                tc = (th @ c).clamp(-1.0, 1.0)
-                amax = float(ac.max().item()) if ac.numel() > 0 else 0.0
-                q90 = float(torch.quantile(tc, 0.90).item()) if tc.numel() > 0 else 0.0
-                q75 = float(torch.quantile(tc, 0.75).item()) if tc.numel() > 0 else 0.0
-                if q90 - amax > best_margin:
-                    best_margin, best_k, best_amax, best_q90, best_q75 = q90 - amax, c, amax, q90, q75
-            init_keys[l_i, e_i] = best_k
-            hard_t = min(0.985, max(tau_min, best_amax + float(safety_margin)))
-            tau_target[l_i, e_i] = hard_t
-            tau_train[l_i, e_i] = hard_t if best_q90 > hard_t + 0.02 else min(0.95, max(tau_min, min(hard_t, best_q75 - 0.04)))
+        print(
+            f"  [Qwen4 Plugin:{pack_id}] Resumed from {ckpt_p} | phase={phase} "
+            f"| main={main_step}/{n_main} | polish={polish_step}/{n_polish}",
+            flush=True,
+        )
+    else:
+        # 1. Baseline measurements (train NLL & held-out val NLL)
+        with torch.no_grad():
+            train_nll_before = evaluate_batches_nll(wrapper, calib_train_batches, use_bf16=eff_bf16)
+            val_nll_before = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16) if val_batches else None
 
-    plugin_mod = TrainableQwen4Plugin(
-        pack_id=pack_id,
-        layer_indices=plug_layers,
-        d_model=D,
-        experts_per_layer=experts_per_layer,
-        hidden_dim=hidden_dim,
-        tau_min=tau_min,
-        init_proto_keys=init_keys,
-        init_tau=tau_train,
-    ).to(device=ref_dev)
+        # 2. Whitened-LDA discriminative prototype calibration across all hooked layers
+        init_keys = torch.zeros((n_p, experts_per_layer, D), dtype=torch.float32)
+        tau_train = torch.full((n_p, experts_per_layer), tau_min, dtype=torch.float32)
+        tau_target = torch.full((n_p, experts_per_layer), tau_min, dtype=torch.float32)
+        eye_d = torch.eye(D, dtype=torch.float32)
 
-    # Keep CPU copies of anchor_h/target_h moved lazily to ref_dev for fast geometric regularization
+        for l_i in range(n_p):
+            th = target_h[l_i]
+            ah = anchor_h[l_i]
+            a_mean = F.normalize(ah.mean(dim=0), dim=-1, eps=1e-6)
+            m_a = (ah.t() @ ah) / float(max(ah.shape[0], 1)) + float(lda_ridge) * eye_d
+            m_a_tight = (ah.t() @ ah) / float(max(ah.shape[0], 1)) + float(max(lda_ridge * 0.2, 0.01)) * eye_d
+
+            if th.shape[0] > max(4, experts_per_layer * 2) and ah.shape[0] > 0:
+                max_ov = torch.full((th.shape[0],), -1.0, dtype=torch.float32)
+                for a0 in range(0, ah.shape[0], 2048):
+                    ov_blk = (th @ ah[a0 : a0 + 2048].t()).max(dim=1).values
+                    max_ov = torch.maximum(max_ov, ov_blk)
+                k_disc = max(experts_per_layer * 2, int(th.shape[0] * 0.45))
+                disc_idx = torch.topk(max_ov, k=min(k_disc, th.shape[0]), largest=False).indices
+                th_disc = th[disc_idx]
+            else:
+                th_disc = th
+
+            centroids_all = _spherical_kmeans(th, k=experts_per_layer, iters=8)
+            centroids_disc = _spherical_kmeans(th_disc, k=experts_per_layer, iters=8)
+
+            for e_i in range(experts_per_layer):
+                cands: list[torch.Tensor] = []
+                for mu_e in (centroids_disc[e_i], centroids_all[e_i]):
+                    cands.append(F.normalize(mu_e, dim=-1, eps=1e-6))
+                    sub = mu_e - torch.dot(mu_e, a_mean) * a_mean
+                    if float(sub.norm().item()) > 1e-5:
+                        cands.append(F.normalize(sub, dim=-1, eps=1e-6))
+                    for m_mat in (m_a, m_a_tight):
+                        try:
+                            lda = torch.linalg.solve(m_mat, mu_e.unsqueeze(-1)).squeeze(-1)
+                            if bool(torch.isfinite(lda).all()) and float(lda.norm().item()) > 1e-5:
+                                cands.append(F.normalize(lda, dim=-1, eps=1e-6))
+                        except RuntimeError:
+                            pass
+                best_k, best_margin, best_amax, best_q90, best_q75 = cands[0], -1e9, 1.0, 0.0, 0.0
+                for c in cands:
+                    ac = (ah @ c).clamp(-1.0, 1.0)
+                    tc = (th @ c).clamp(-1.0, 1.0)
+                    amax = float(ac.max().item()) if ac.numel() > 0 else 0.0
+                    q90 = float(torch.quantile(tc, 0.90).item()) if tc.numel() > 0 else 0.0
+                    q75 = float(torch.quantile(tc, 0.75).item()) if tc.numel() > 0 else 0.0
+                    if q90 - amax > best_margin:
+                        best_margin, best_k, best_amax, best_q90, best_q75 = q90 - amax, c, amax, q90, q75
+                init_keys[l_i, e_i] = best_k
+                hard_t = min(0.985, max(tau_min, best_amax + float(safety_margin)))
+                tau_target[l_i, e_i] = hard_t
+                tau_train[l_i, e_i] = hard_t if best_q90 > hard_t + 0.02 else min(0.95, max(tau_min, min(hard_t, best_q75 - 0.04)))
+
+        plugin_mod = TrainableQwen4Plugin(
+            pack_id=pack_id,
+            layer_indices=plug_layers,
+            d_model=D,
+            experts_per_layer=experts_per_layer,
+            hidden_dim=hidden_dim,
+            tau_min=tau_min,
+            init_proto_keys=init_keys,
+            init_tau=tau_train,
+        ).to(device=ref_dev)
+        phase = "main"
+        main_step = 0
+        polish_step = 0
+        sealed_mask = torch.zeros((n_p, experts_per_layer), device=ref_dev, dtype=torch.bool)
+
     anchor_h_dev = [t.to(ref_dev) for t in anchor_h]
     target_h_dev = [t.to(ref_dev) for t in target_h]
     tau_target_dev = tau_target.to(ref_dev)
 
-    n_main = max(1, int(steps))
-    n_polish = max(6, min(30, n_main // 4)) if polish_steps is None else max(0, int(polish_steps))
     opt = torch.optim.AdamW(
         [
             {"params": [plugin_mod.w_gu, plugin_mod.w_d], "lr": float(lr), "weight_decay": 0.01},
             {"params": [plugin_mod.proto_keys_raw, plugin_mod.alpha_raw], "lr": float(lr) * 0.5, "weight_decay": 0.0},
         ]
     )
+    if loaded_ckpt is not None and phase == "main" and loaded_ckpt.get("opt_main_state_dict") is not None:
+        try:
+            opt.load_state_dict(loaded_ckpt["opt_main_state_dict"])
+        except Exception as e:
+            print(f"  [Qwen4 Plugin:{pack_id}] Note: main optimizer state not restored ({e}); continuing with fresh AdamW.", flush=True)
+
+    opt_p: Optional[torch.optim.Optimizer] = None
+
+    def _persist_ckpt(cur_phase: str, cur_main: int, cur_polish: int) -> None:
+        if ckpt_p is None:
+            return
+        payload = {
+            "format": QWEN4_PLUGIN_CKPT_FORMAT,
+            "pack_id": pack_id,
+            "base_arch_fingerprint": wrapper.info.arch_fingerprint(),
+            "layer_indices": list(plug_layers),
+            "experts_per_layer": int(experts_per_layer),
+            "hidden_dim": int(hidden_dim),
+            "phase": cur_phase,
+            "main_step": int(cur_main),
+            "polish_step": int(cur_polish),
+            "train_nll_before": float(train_nll_before),
+            "val_nll_before": float(val_nll_before) if val_nll_before is not None else None,
+            "init_keys": init_keys.detach().cpu(),
+            "tau_train": tau_train.detach().cpu(),
+            "tau_target": tau_target.detach().cpu(),
+            "sealed_mask": sealed_mask.detach().cpu(),
+            "plugin_state_dict": {k: v.detach().cpu() for k, v in plugin_mod.state_dict().items()},
+            "opt_main_state_dict": opt.state_dict() if cur_phase == "main" else None,
+            "opt_polish_state_dict": opt_p.state_dict() if (opt_p is not None and cur_phase == "polish") else None,
+            "saved_at_unix": time.time(),
+        }
+        atomic_save_torch_checkpoint(payload, ckpt_p)
+        print(
+            f"  [Checkpoint] Saved {ckpt_p} | phase={cur_phase} | main={cur_main}/{n_main} | polish={cur_polish}/{n_polish}",
+            flush=True,
+        )
+
+    def _make_incomplete_report(cur_main: int, cur_polish: int) -> tuple[Qwen4PluginPack, Qwen4PluginReport]:
+        p_cur = plugin_mod.to_pack()
+        rep = Qwen4PluginReport(
+            pack_id=pack_id,
+            mode=str(mode),
+            steps=cur_main,
+            polish_steps=cur_polish,
+            n_hooked_layers=n_p,
+            experts_per_layer=int(experts_per_layer),
+            hidden_dim=int(hidden_dim),
+            plugin_params=p_cur.num_parameters(),
+            active_layers=0,
+            train_nll_before=float(train_nll_before),
+            train_nll_after=float(train_nll_before),
+            val_nll_before=float(val_nll_before) if val_nll_before is not None else None,
+            val_nll_after=None,
+            val_nll_gain=None,
+            anchor_max_logit_drift=0.0,
+            anchor_active_rate=0.0,
+            target_active_rate=0.0,
+            passed_zero_drift=False,
+            passed_gain=False,
+            base_arch_fingerprint=wrapper.info.arch_fingerprint(),
+            completed=False,
+            resumed_from_step=resumed_from_step,
+        )
+        return p_cur, rep
+
+    # Save post-calibration checkpoint on fresh runs so calibration never needs repeating
+    if loaded_ckpt is None and ckpt_p is not None:
+        _persist_ckpt("main", 0, 0)
 
     # 3. Main optimization loop (streams across ALL provided `train_batches`!)
-    for step_i in range(n_main):
-        opt.zero_grad(set_to_none=True)
-        pack = plugin_mod.to_pack()
-        wrapper.mount_plugin(pack)
-        tb = train_batches[step_i % len(train_batches)]
-        ids = tb["input_ids"].to(ref_dev)
-        am = tb.get("attention_mask")
-        am_d = am.to(ref_dev) if am is not None else None
-        lm = tb.get("loss_mask", am)
-        lm_d = lm.to(ref_dev) if lm is not None else None
-
-        with amp_autocast(ref_dev, enabled=eff_bf16):
-            out = wrapper(ids, attention_mask=am_d, use_cache=False)
-        nll = _compute_masked_causal_nll(out.logits, ids, lm_d)
-
-        rep_l = torch.zeros((), device=ref_dev, dtype=torch.float32)
-        att_l = torch.zeros((), device=ref_dev, dtype=torch.float32)
-        div_l = torch.zeros((), device=ref_dev, dtype=torch.float32)
-        for l_i in range(n_p):
-            k_l = pack.proto_keys[l_i]
-            cos_a = anchor_h_dev[l_i] @ k_l.t()
-            a_max_cur = cos_a.max(dim=0).values  # [E_p]
-            rep_m = torch.minimum(pack.tau[l_i], tau_target_dev[l_i]).unsqueeze(0) - 0.03
-            rep_over = F.relu(cos_a - rep_m)
-            # Combine mean repulsion + strong hard-negative max repulsion so outlier anchor tokens stay below hard lock!
-            rep_l = rep_l + rep_over.pow(2).mean() + 2.0 * rep_over.max(dim=0).values.pow(2).mean()
-
-            cos_t = target_h_dev[l_i] @ k_l.t()
-            k_top = max(1, cos_t.shape[0] // 4)
-            top_t = torch.topk(cos_t, k=k_top, dim=0).values
-            # Direct hard-lock margin hinge: pull top-quartile target cosines strictly ABOVE `a_max + safety_margin`!
-            att_g = torch.maximum(
-                pack.tau[l_i] + 0.08,
-                a_max_cur + float(safety_margin) + 0.06,
-            ).clamp(max=0.95).unsqueeze(0)
-            att_l = att_l + F.relu(att_g - top_t).pow(2).mean()
-
-            if experts_per_layer > 1 and diversity_weight > 0.0:
-                gram = k_l @ k_l.t()
-                div_l = div_l + F.relu(gram - torch.eye(experts_per_layer, device=ref_dev) - 0.35).pow(2).mean()
-
-        nf = float(max(n_p, 1))
-        loss = (
-            nll
-            + float(anchor_repulsion_weight) * (rep_l / nf)
-            + float(target_attraction_weight) * (att_l / nf)
-            + float(diversity_weight) * (div_l / nf)
-        )
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(plugin_mod.parameters(), 1.0)
-        opt.step()
-
-        if log_every > 0 and ((step_i + 1) % log_every == 0 or step_i == 0 or step_i + 1 == n_main):
-            print(
-                f"  [Qwen4 Plugin:{pack_id}] step {step_i + 1}/{n_main} | nll={float(nll.item()):.4f} "
-                f"| rep={float((rep_l / nf).item()):.5f} | att={float((att_l / nf).item()):.5f}",
-                flush=True,
-            )
-
-    # 4. Dual-Precision Hard Dead-Zone Lock (`tau >= max_anchor_cos_all_precisions + safety_margin`)
-    with torch.no_grad():
-        anchor_h_fp32 = None
-        if eff_bf16:
-            wrapper.unmount_plugin(pack_id)
-            anchor_h_fp32 = [t.to(ref_dev) for t in collect_qwen4_mlp_input_samples(wrapper, anchor_batches, max_per_layer=0, use_bf16=False)]
-
-        final_proto = F.normalize(plugin_mod.proto_keys_raw, dim=-1, eps=1e-6)
-        init_keys_dev = init_keys.to(device=ref_dev, dtype=torch.float32)
-        sealed_mask = torch.zeros((n_p, experts_per_layer), device=ref_dev, dtype=torch.bool)
-
-        for l_i in range(n_p):
-            # Guard against prototype drift into anchor space: if a trained key ends up with 0 active
-            # target tokens after hard lock while its Whitened-LDA init key still has positive active
-            # target tokens above its own hard lock, fall back to the init key BEFORE locked-tau polish!
-            for e_i in range(experts_per_layer):
-                k_cur = final_proto[l_i, e_i]
-                a_cur = (anchor_h_dev[l_i] @ k_cur).max()
-                if anchor_h_fp32 is not None and anchor_h_fp32[l_i].numel() > 0:
-                    a_cur = torch.maximum(a_cur, (anchor_h_fp32[l_i] @ k_cur).max())
-                t_cur_lock = float(torch.clamp(a_cur + float(safety_margin), min=float(tau_min)).item())
-                cur_hits = int(((target_h_dev[l_i] @ k_cur) > t_cur_lock).sum().item())
-
-                k_init = init_keys_dev[l_i, e_i]
-                a_init = (anchor_h_dev[l_i] @ k_init).max()
-                if anchor_h_fp32 is not None and anchor_h_fp32[l_i].numel() > 0:
-                    a_init = torch.maximum(a_init, (anchor_h_fp32[l_i] @ k_init).max())
-                t_init_lock = float(torch.clamp(a_init + float(safety_margin), min=float(tau_min)).item())
-                init_hits = int(((target_h_dev[l_i] @ k_init) > t_init_lock).sum().item())
-
-                if cur_hits == 0 and init_hits > 0:
-                    final_proto[l_i, e_i].copy_(k_init)
-
-            plugin_mod.proto_keys_raw[l_i].copy_(final_proto[l_i])
-            a_max = (anchor_h_dev[l_i] @ final_proto[l_i].t()).max(dim=0).values
-            if anchor_h_fp32 is not None and anchor_h_fp32[l_i].numel() > 0:
-                a_max = torch.maximum(a_max, (anchor_h_fp32[l_i] @ final_proto[l_i].t()).max(dim=0).values)
-            locked = torch.clamp(a_max + float(safety_margin), min=float(tau_min))
-            insep = locked >= 0.995
-            sealed_mask[l_i] = insep
-            locked = torch.where(insep, torch.full_like(locked, 0.9999), locked)
-            plugin_mod.tau_floor[l_i].copy_(locked)
-            if bool(insep.any()):
-                plugin_mod.w_d.data[l_i, insep] = 0.0
-
-    # 4b. Locked-Tau Polish (proto_keys & tau frozen -> adapt w_gu/w_d/alpha to exact locked dead-zone!)
-    if n_polish > 0:
-        plugin_mod.proto_keys_raw.requires_grad_(False)
-        opt_p = torch.optim.AdamW(
-            [
-                {"params": [plugin_mod.w_gu, plugin_mod.w_d], "lr": float(lr) * 0.75, "weight_decay": 0.01},
-                {"params": [plugin_mod.alpha_raw], "lr": float(lr) * 0.5, "weight_decay": 0.0},
-            ]
-        )
-        for p_i in range(n_polish):
-            opt_p.zero_grad(set_to_none=True)
-            wrapper.mount_plugin(plugin_mod.to_pack())
-            tb = train_batches[p_i % len(train_batches)]
+    if phase == "main":
+        for step_i in range(main_step, n_main):
+            opt.zero_grad(set_to_none=True)
+            pack = plugin_mod.to_pack()
+            wrapper.mount_plugin(pack)
+            tb = train_batches[step_i % len(train_batches)]
             ids = tb["input_ids"].to(ref_dev)
             am = tb.get("attention_mask")
             am_d = am.to(ref_dev) if am is not None else None
             lm = tb.get("loss_mask", am)
             lm_d = lm.to(ref_dev) if lm is not None else None
+
             with amp_autocast(ref_dev, enabled=eff_bf16):
                 out = wrapper(ids, attention_mask=am_d, use_cache=False)
-            nll_p = _compute_masked_causal_nll(out.logits, ids, lm_d)
-            nll_p.backward()
-            torch.nn.utils.clip_grad_norm_([plugin_mod.w_gu, plugin_mod.w_d, plugin_mod.alpha_raw], 1.0)
-            opt_p.step()
-            with torch.no_grad():
-                for l_i in range(n_p):
-                    if bool(sealed_mask[l_i].any()):
-                        plugin_mod.w_d.data[l_i, sealed_mask[l_i]] = 0.0
+            nll = _compute_masked_causal_nll(out.logits, ids, lm_d)
 
-    # 5. Final Gate 5 Verification (exact 0.0 anchor drift + train & held-out val NLL gain)
+            rep_l = torch.zeros((), device=ref_dev, dtype=torch.float32)
+            att_l = torch.zeros((), device=ref_dev, dtype=torch.float32)
+            div_l = torch.zeros((), device=ref_dev, dtype=torch.float32)
+            for l_i in range(n_p):
+                k_l = pack.proto_keys[l_i]
+                cos_a = anchor_h_dev[l_i] @ k_l.t()
+                a_max_cur = cos_a.max(dim=0).values
+                rep_m = torch.minimum(pack.tau[l_i], tau_target_dev[l_i]).unsqueeze(0) - 0.03
+                rep_over = F.relu(cos_a - rep_m)
+                rep_l = rep_l + rep_over.pow(2).mean() + 2.0 * rep_over.max(dim=0).values.pow(2).mean()
+
+                cos_t = target_h_dev[l_i] @ k_l.t()
+                k_top = max(1, cos_t.shape[0] // 4)
+                top_t = torch.topk(cos_t, k=k_top, dim=0).values
+                att_g = torch.maximum(
+                    pack.tau[l_i] + 0.08,
+                    a_max_cur + float(safety_margin) + 0.06,
+                ).clamp(max=0.95).unsqueeze(0)
+                att_l = att_l + F.relu(att_g - top_t).pow(2).mean()
+
+                if experts_per_layer > 1 and diversity_weight > 0.0:
+                    gram = k_l @ k_l.t()
+                    div_l = div_l + F.relu(gram - torch.eye(experts_per_layer, device=ref_dev) - 0.35).pow(2).mean()
+
+            nf = float(max(n_p, 1))
+            loss = (
+                nll
+                + float(anchor_repulsion_weight) * (rep_l / nf)
+                + float(target_attraction_weight) * (att_l / nf)
+                + float(diversity_weight) * (div_l / nf)
+            )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(plugin_mod.parameters(), 1.0)
+            opt.step()
+            main_step = step_i + 1
+
+            if log_every > 0 and (main_step % log_every == 0 or main_step == 1 or main_step == n_main):
+                print(
+                    f"  [Qwen4 Plugin:{pack_id}] step {main_step}/{n_main} | nll={float(nll.item()):.4f} "
+                    f"| rep={float((rep_l / nf).item()):.5f} | att={float((att_l / nf).item()):.5f}",
+                    flush=True,
+                )
+            if ckpt_p is not None and save_every > 0 and (main_step % int(save_every) == 0) and main_step < n_main:
+                _persist_ckpt("main", main_step, 0)
+            if max_wall_hours > 0 and (time.time() - t_start) / 3600.0 >= float(max_wall_hours) and main_step < n_main:
+                print(f"  [Wall-Clock] Reached {max_wall_hours}h during main phase; saving checkpoint & pausing cleanly.", flush=True)
+                _persist_ckpt("main", main_step, 0)
+                return _make_incomplete_report(main_step, 0)
+
+        # 4. Dual-Precision Hard Dead-Zone Lock (`tau >= max_anchor_cos_all_precisions + safety_margin`)
+        with torch.no_grad():
+            anchor_h_fp32 = None
+            if eff_bf16:
+                wrapper.unmount_plugin(pack_id)
+                anchor_h_fp32 = [t.to(ref_dev) for t in collect_qwen4_mlp_input_samples(wrapper, anchor_batches, max_per_layer=0, use_bf16=False)]
+
+            final_proto = F.normalize(plugin_mod.proto_keys_raw, dim=-1, eps=1e-6)
+            init_keys_dev = init_keys.to(device=ref_dev, dtype=torch.float32)
+            sealed_mask = torch.zeros((n_p, experts_per_layer), device=ref_dev, dtype=torch.bool)
+
+            for l_i in range(n_p):
+                for e_i in range(experts_per_layer):
+                    k_cur = final_proto[l_i, e_i]
+                    a_cur = (anchor_h_dev[l_i] @ k_cur).max()
+                    if anchor_h_fp32 is not None and anchor_h_fp32[l_i].numel() > 0:
+                        a_cur = torch.maximum(a_cur, (anchor_h_fp32[l_i] @ k_cur).max())
+                    t_cur_lock = float(torch.clamp(a_cur + float(safety_margin), min=float(tau_min)).item())
+                    cur_hits = int(((target_h_dev[l_i] @ k_cur) > t_cur_lock).sum().item())
+
+                    k_init = init_keys_dev[l_i, e_i]
+                    a_init = (anchor_h_dev[l_i] @ k_init).max()
+                    if anchor_h_fp32 is not None and anchor_h_fp32[l_i].numel() > 0:
+                        a_init = torch.maximum(a_init, (anchor_h_fp32[l_i] @ k_init).max())
+                    t_init_lock = float(torch.clamp(a_init + float(safety_margin), min=float(tau_min)).item())
+                    init_hits = int(((target_h_dev[l_i] @ k_init) > t_init_lock).sum().item())
+
+                    if cur_hits == 0 and init_hits > 0:
+                        final_proto[l_i, e_i].copy_(k_init)
+
+                plugin_mod.proto_keys_raw[l_i].copy_(final_proto[l_i])
+                a_max = (anchor_h_dev[l_i] @ final_proto[l_i].t()).max(dim=0).values
+                if anchor_h_fp32 is not None and anchor_h_fp32[l_i].numel() > 0:
+                    a_max = torch.maximum(a_max, (anchor_h_fp32[l_i] @ final_proto[l_i].t()).max(dim=0).values)
+                locked = torch.clamp(a_max + float(safety_margin), min=float(tau_min))
+                insep = locked >= 0.995
+                sealed_mask[l_i] = insep
+                locked = torch.where(insep, torch.full_like(locked, 0.9999), locked)
+                plugin_mod.tau_floor[l_i].copy_(locked)
+                if bool(insep.any()):
+                    plugin_mod.w_d.data[l_i, insep] = 0.0
+
+        phase = "polish"
+        polish_step = 0
+        if ckpt_p is not None:
+            _persist_ckpt("polish", main_step, 0)
+
+    # 4b. Locked-Tau Polish (proto_keys & tau frozen -> adapt w_gu/w_d/alpha to exact locked dead-zone!)
+    if phase == "polish":
+        if n_polish > 0 and polish_step < n_polish:
+            plugin_mod.proto_keys_raw.requires_grad_(False)
+            opt_p = torch.optim.AdamW(
+                [
+                    {"params": [plugin_mod.w_gu, plugin_mod.w_d], "lr": float(lr) * 0.75, "weight_decay": 0.01},
+                    {"params": [plugin_mod.alpha_raw], "lr": float(lr) * 0.5, "weight_decay": 0.0},
+                ]
+            )
+            if loaded_ckpt is not None and loaded_ckpt.get("phase") == "polish" and loaded_ckpt.get("opt_polish_state_dict") is not None:
+                try:
+                    opt_p.load_state_dict(loaded_ckpt["opt_polish_state_dict"])
+                except Exception as e:
+                    print(f"  [Qwen4 Plugin:{pack_id}] Note: polish optimizer state not restored ({e}); continuing.", flush=True)
+
+            for p_i in range(polish_step, n_polish):
+                opt_p.zero_grad(set_to_none=True)
+                wrapper.mount_plugin(plugin_mod.to_pack())
+                tb = train_batches[p_i % len(train_batches)]
+                ids = tb["input_ids"].to(ref_dev)
+                am = tb.get("attention_mask")
+                am_d = am.to(ref_dev) if am is not None else None
+                lm = tb.get("loss_mask", am)
+                lm_d = lm.to(ref_dev) if lm is not None else None
+                with amp_autocast(ref_dev, enabled=eff_bf16):
+                    out = wrapper(ids, attention_mask=am_d, use_cache=False)
+                nll_p = _compute_masked_causal_nll(out.logits, ids, lm_d)
+                nll_p.backward()
+                torch.nn.utils.clip_grad_norm_([plugin_mod.w_gu, plugin_mod.w_d, plugin_mod.alpha_raw], 1.0)
+                opt_p.step()
+                with torch.no_grad():
+                    for l_i in range(n_p):
+                        if bool(sealed_mask[l_i].any()):
+                            plugin_mod.w_d.data[l_i, sealed_mask[l_i]] = 0.0
+                polish_step = p_i + 1
+                if ckpt_p is not None and save_every > 0 and (polish_step % int(save_every) == 0) and polish_step < n_polish:
+                    _persist_ckpt("polish", main_step, polish_step)
+                if max_wall_hours > 0 and (time.time() - t_start) / 3600.0 >= float(max_wall_hours) and polish_step < n_polish:
+                    print(f"  [Wall-Clock] Reached {max_wall_hours}h during polish phase; saving checkpoint & pausing cleanly.", flush=True)
+                    _persist_ckpt("polish", main_step, polish_step)
+                    return _make_incomplete_report(main_step, polish_step)
+
+        phase = "done"
+        if ckpt_p is not None:
+            _persist_ckpt("done", main_step, polish_step)
+
+    # 5. Final Gate 5 Verification (per-batch unmounted-vs-mounted diff -> 0 GB RAM bloat + exact 0.0 drift!)
     with torch.no_grad():
         final_pack = Qwen4PluginPack(
             pack_id=pack_id,
@@ -1809,20 +2005,24 @@ def train_qwen4_plugin(
             w_gu=plugin_mod.w_gu.detach().clone(),
             w_d=plugin_mod.w_d.detach().clone(),
         )
-        wrapper.mount_plugin(final_pack)
-        train_nll_after = evaluate_batches_nll(wrapper, calib_train_batches, use_bf16=eff_bf16)
-        val_nll_after = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16) if val_batches else None
-
         max_drift = 0.0
-        for ab, base_log in zip(anchor_batches, base_anchor_logits):
+        for ab in anchor_batches:
             ids = ab["input_ids"].to(ref_dev)
             am = ab.get("attention_mask")
             am_d = am.to(ref_dev) if am is not None else None
+            wrapper.unmount_plugin(pack_id)
             with amp_autocast(ref_dev, enabled=eff_bf16):
-                cur_log = wrapper(ids, attention_mask=am_d, use_cache=False).logits.detach().float().cpu()
+                base_log = wrapper(ids, attention_mask=am_d, use_cache=False).logits.detach().float()
+            wrapper.mount_plugin(final_pack)
+            with amp_autocast(ref_dev, enabled=eff_bf16):
+                cur_log = wrapper(ids, attention_mask=am_d, use_cache=False).logits.detach().float()
             d_val = float((cur_log - base_log).abs().max().item())
             if d_val > max_drift:
                 max_drift = d_val
+
+        wrapper.mount_plugin(final_pack)
+        train_nll_after = evaluate_batches_nll(wrapper, calib_train_batches, use_bf16=eff_bf16)
+        val_nll_after = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16) if val_batches else None
 
         a_hits = a_tot = t_hits = t_tot = active_layers = 0
         for l_i in range(n_p):
@@ -1861,6 +2061,8 @@ def train_qwen4_plugin(
         passed_zero_drift=bool(max_drift < 1e-5 and a_hits == 0),
         passed_gain=passed_gain,
         base_arch_fingerprint=wrapper.info.arch_fingerprint(),
+        completed=True,
+        resumed_from_step=resumed_from_step,
     )
     return final_pack, report
 
@@ -2148,7 +2350,11 @@ def render_glassbox_html(prompt: str, response: str, events: Sequence[GlassBoxSt
 
 __all__ = [
     "QWEN4_PLUGIN_FORMAT",
+    "QWEN4_PLUGIN_CKPT_FORMAT",
     "QWEN4_EPISODIC_FORMAT",
+    "QWEN4_EPISODIC_CKPT_FORMAT",
+    "atomic_save_torch_checkpoint",
+    "atomic_write_text",
     "GraftBackboneInfo",
     "Qwen4PluginPack",
     "TrainableQwen4Plugin",

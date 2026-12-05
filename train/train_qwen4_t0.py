@@ -34,8 +34,11 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
         sys.path.insert(0, _p)
 
 from dcpa.qwen4_graft import (
+    QWEN4_EPISODIC_CKPT_FORMAT,
     DCPA_Qwen4_GraftWrapper,
     GlassBoxSession,
+    atomic_save_torch_checkpoint,
+    atomic_write_text,
     evaluate_batches_nll,
     load_hf_qwen4_model,
     load_qwen4_plugin_safetensors,
@@ -264,6 +267,7 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
     qa_before = evaluate_mcqa_accuracy(wrapper, tok, qa_rows, max_items=args.max_qa_eval, use_bf16=eff_bf16) if qa_rows else None
     bp_before = evaluate_batches_nll(wrapper, borderline_batches, use_bf16=eff_bf16) if borderline_batches else None
 
+    ckpt_path = args.ckpt_path or str(Path(args.out_plugin).with_suffix(".ckpt.pt"))
     pack, report = train_qwen4_plugin(
         wrapper,
         pack_id=pack_id,
@@ -279,13 +283,30 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
         safety_margin=float(args.safety_margin),
         use_bf16=eff_bf16,
         log_every=max(1, int(args.steps) // 10),
+        ckpt_path=ckpt_path,
+        save_every=int(args.save_every),
+        resume=not bool(args.no_resume),
+        max_wall_hours=float(args.max_wall_hours),
     )
+
+    if not report.completed:
+        summary = {
+            **report.to_dict(),
+            "ckpt_path": str(ckpt_path),
+            "saved": False,
+            "status": "paused_for_resume",
+        }
+        if args.report_json:
+            atomic_write_text(json.dumps(summary, indent=2, ensure_ascii=False), args.report_json)
+        print(f"\n[Wall-Clock Pause] Intermediate checkpoint safely saved to {ckpt_path}. Re-run Cell 3 to resume!", flush=True)
+        return
 
     qa_after = evaluate_mcqa_accuracy(wrapper, tok, qa_rows, max_items=args.max_qa_eval, use_bf16=eff_bf16) if qa_rows else None
     bp_after = evaluate_batches_nll(wrapper, borderline_batches, use_bf16=eff_bf16) if borderline_batches else None
 
     summary: dict[str, Any] = {
         **report.to_dict(),
+        "ckpt_path": str(ckpt_path),
         "mcqa_before": qa_before,
         "mcqa_after": qa_after,
         "borderline_med_python_nll_before": bp_before,
@@ -312,9 +333,7 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
         summary["saved"] = False
 
     if args.report_json:
-        rp = Path(args.report_json)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        rp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_write_text(json.dumps(summary, indent=2, ensure_ascii=False), args.report_json)
 
     print("\n=== DCPA-Qwen4 Plugin Gate 5 Summary ===", flush=True)
     print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
@@ -322,67 +341,100 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
         raise SystemExit(2)
 
 
-def task_episodic_graft(args: argparse.Namespace) -> None:
-    """Tier-2: Train zero-init Midpoint `Qwen4EpisodicSlotBank` onto 100% frozen Qwen4-35B."""
-    model, tok = load_hf_qwen4_model(
-        args.model_path,
-        device_map=args.device_map,
-        load_in_4bit=args.load_in_4bit,
-        dequantize_fp8=args.dequantize_fp8,
-    )
-    wrapper = DCPA_Qwen4_GraftWrapper(
-        model,
-        model_id=args.model_id or str(args.model_path),
-        plugin_layers=args.plugin_layers,
-        enable_episodic=True,
-        ep_num_slots=int(args.ep_slots),
-        ep_dk=int(args.ep_dk),
-        ep_dv=int(args.ep_dv),
-        ep_chunk_size=int(args.ep_chunk_size),
-        swa_window_cap=int(args.swa_window_cap) if args.swa_window_cap else None,
-    )
+def run_episodic_graft_loop(
+    wrapper: DCPA_Qwen4_GraftWrapper,
+    train_batches: Sequence[dict[str, torch.Tensor]],
+    val_batches: Sequence[dict[str, torch.Tensor]],
+    *,
+    out_episodic: str | Path,
+    ckpt_path: Optional[str | Path] = None,
+    resume_episodic: Optional[str | Path] = None,
+    resume: bool = True,
+    steps: int = 400,
+    lr: float = 1e-3,
+    save_every: int = 50,
+    log_every: int = 20,
+    max_wall_hours: float = 20.0,
+    use_bf16: bool = True,
+) -> dict[str, Any]:
+    """Full-state resumable Tier-2 EpisodicSlotBank training loop (saves both `.safetensors` + `.ckpt.pt`)."""
     wrapper.freeze_base()
     assert wrapper.episodic_bank is not None
-
-    if args.resume_episodic and Path(args.resume_episodic).is_file():
-        meta = wrapper.load_episodic_bank(args.resume_episodic)
-        print(f"[Tier-2] Resumed EpisodicSlotBank from {args.resume_episodic} (meta={meta})", flush=True)
-
-    if hasattr(wrapper.base_model, "enable_input_require_grads"):
-        try:
-            wrapper.base_model.enable_input_require_grads()
-        except Exception:
-            pass
     ref_dev = wrapper._layer_device(wrapper.info.episodic_write_layer)
-    if ref_dev.type == "cuda" and hasattr(wrapper.base_model, "gradient_checkpointing_enable"):
-        try:
-            wrapper.base_model.gradient_checkpointing_enable()
-        except Exception:
-            pass
+    eff_bf16 = bool(use_bf16 and is_bf16_enabled(ref_dev, enabled=True))
 
-    data_dir = Path(args.data_dir)
-    t2_train_rows = load_jsonl(data_dir / "episodic_tier2_train.jsonl")
-    t2_val_rows = load_jsonl(data_dir / "episodic_tier2_val.jsonl")
-    train_batches = tokenize_qa_batches(
-        t2_train_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_train_batches
-    )
-    val_batches = tokenize_qa_batches(
-        t2_val_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_val_batches
-    )
+    out_p = Path(out_episodic)
+    ckpt_p = Path(ckpt_path) if ckpt_path else out_p.with_suffix(".ckpt.pt")
+    opt = torch.optim.AdamW(wrapper.episodic_bank.parameters(), lr=float(lr), weight_decay=0.01)
 
-    eff_bf16 = not args.no_bf16 and is_bf16_enabled(ref_dev, enabled=True)
-    val_before = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
-    print(f"[Tier-2] Episodic params={sum(p.numel() for p in wrapper.episodic_bank.parameters()):,} | val_nll_before={val_before:.4f}", flush=True)
-
-    opt = torch.optim.AdamW(wrapper.episodic_bank.parameters(), lr=float(args.lr), weight_decay=0.01)
-    n_steps = int(args.steps)
-    out_p = Path(args.out_episodic)
-    t_start = time.time()
-    # Cache detached causal token surprise per batch (base is 100% frozen -> exact constant surprise!)
+    start_step = 0
     surp_cache: dict[int, torch.Tensor] = {}
     s_ema_run, s_std_run = 2.2, 1.4
+    val_before: Optional[float] = None
+    resumed_from_step = 0
 
-    for step_i in range(n_steps):
+    if resume and ckpt_p.is_file():
+        try:
+            ck = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+            if (
+                isinstance(ck, dict)
+                and ck.get("format") == QWEN4_EPISODIC_CKPT_FORMAT
+                and ck.get("base_arch_fingerprint") == wrapper.info.arch_fingerprint()
+            ):
+                wrapper.episodic_bank.load_state_dict(ck["episodic_state_dict"], strict=True)
+                if ck.get("optimizer_state_dict") is not None:
+                    opt.load_state_dict(ck["optimizer_state_dict"])
+                start_step = int(ck.get("step", 0))
+                resumed_from_step = start_step
+                val_before = ck.get("val_before")
+                s_ema_run = float(ck.get("s_ema_run", 2.2))
+                s_std_run = float(ck.get("s_std_run", 1.4))
+                raw_cache = ck.get("surp_cache", {})
+                surp_cache = {int(k): v.cpu() for k, v in raw_cache.items()}
+                print(
+                    f"[Tier-2] Resumed full checkpoint {ckpt_p} | step={start_step}/{steps} "
+                    f"| cached_surp_batches={len(surp_cache)}",
+                    flush=True,
+                )
+        except Exception as e:
+            print(f"[Tier-2] Warning: failed loading full ckpt {ckpt_p} ({e}); falling back.", flush=True)
+    elif resume and resume_episodic and Path(resume_episodic).is_file():
+        meta = wrapper.load_episodic_bank(resume_episodic)
+        print(f"[Tier-2] Loaded weights-only EpisodicSlotBank from {resume_episodic} (meta={meta})", flush=True)
+
+    if val_before is None:
+        val_before = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
+    print(
+        f"[Tier-2] Episodic params={sum(p.numel() for p in wrapper.episodic_bank.parameters()):,} "
+        f"| start_step={start_step}/{steps} | val_nll_before={val_before:.4f}",
+        flush=True,
+    )
+
+    def _save_both(cur_step: int) -> None:
+        wrapper.save_episodic_bank(out_p)
+        atomic_save_torch_checkpoint(
+            {
+                "format": QWEN4_EPISODIC_CKPT_FORMAT,
+                "base_arch_fingerprint": wrapper.info.arch_fingerprint(),
+                "step": int(cur_step),
+                "episodic_state_dict": {k: v.detach().cpu() for k, v in wrapper.episodic_bank.state_dict().items()},
+                "optimizer_state_dict": opt.state_dict(),
+                "val_before": float(val_before),
+                "s_ema_run": float(s_ema_run),
+                "s_std_run": float(s_std_run),
+                "surp_cache": {int(k): v.detach().cpu() for k, v in surp_cache.items()},
+                "saved_at_unix": time.time(),
+            },
+            ckpt_p,
+        )
+        print(f"  [Checkpoint] Saved Tier-2 step {cur_step}/{steps} -> {out_p} & {ckpt_p}", flush=True)
+
+    n_steps = int(steps)
+    t_start = time.time()
+    cur_step = start_step
+    completed = True
+
+    for step_i in range(start_step, n_steps):
         opt.zero_grad(set_to_none=True)
         b_idx = step_i % len(train_batches)
         tb = train_batches[b_idx]
@@ -425,35 +477,99 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
         loss.backward()
         torch.nn.utils.clip_grad_norm_(wrapper.episodic_bank.parameters(), 1.0)
         opt.step()
+        cur_step = step_i + 1
 
-        if (step_i + 1) % max(1, args.log_every) == 0 or step_i == 0 or step_i + 1 == n_steps:
+        if log_every > 0 and (cur_step % max(1, log_every) == 0 or cur_step == start_step + 1 or cur_step == n_steps):
             gate_v = float(torch.tanh(wrapper.episodic_bank.gate_out).item())
             mass = float(wrapper.last_episodic_stats.get("mean_attn_mass", 0.0))
             print(
-                f"  [Tier-2 Episodic] step {step_i + 1}/{n_steps} | loss={float(loss_lang.item()):.4f} "
+                f"  [Tier-2 Episodic] step {cur_step}/{n_steps} | loss={float(loss_lang.item()):.4f} "
                 f"| gate={gate_v:.4f} | ep_mass={mass:.3f}",
                 flush=True,
             )
-        if args.save_every > 0 and (step_i + 1) % int(args.save_every) == 0:
-            wrapper.save_episodic_bank(out_p)
-        if args.max_wall_hours > 0 and (time.time() - t_start) / 3600.0 >= float(args.max_wall_hours):
-            print(f"[Tier-2] Reached max_wall_hours={args.max_wall_hours}; saving checkpoint cleanly.", flush=True)
+        if save_every > 0 and (cur_step % int(save_every) == 0) and cur_step < n_steps:
+            _save_both(cur_step)
+        if max_wall_hours > 0 and (time.time() - t_start) / 3600.0 >= float(max_wall_hours) and cur_step < n_steps:
+            print(f"[Tier-2] Reached max_wall_hours={max_wall_hours}; saving full checkpoint cleanly.", flush=True)
+            completed = False
             break
 
+    _save_both(cur_step)
     val_after = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
-    wrapper.save_episodic_bank(out_p)
-    rep = {
+    return {
         "out_episodic": str(out_p),
-        "steps": n_steps,
+        "ckpt_path": str(ckpt_p),
+        "steps_completed": cur_step,
+        "steps_target": n_steps,
+        "resumed_from_step": resumed_from_step,
+        "completed": completed,
         "val_nll_before": float(val_before),
         "val_nll_after": float(val_after),
         "val_nll_gain": float(val_before - val_after),
         "gate_tanh": float(torch.tanh(wrapper.episodic_bank.gate_out).item()),
         "swa_window_cap": wrapper.swa_window_cap,
     }
+
+
+def task_episodic_graft(args: argparse.Namespace) -> None:
+    """Tier-2: Train zero-init Midpoint `Qwen4EpisodicSlotBank` onto 100% frozen Qwen4-35B."""
+    model, tok = load_hf_qwen4_model(
+        args.model_path,
+        device_map=args.device_map,
+        load_in_4bit=args.load_in_4bit,
+        dequantize_fp8=args.dequantize_fp8,
+    )
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        model,
+        model_id=args.model_id or str(args.model_path),
+        plugin_layers=args.plugin_layers,
+        enable_episodic=True,
+        ep_num_slots=int(args.ep_slots),
+        ep_dk=int(args.ep_dk),
+        ep_dv=int(args.ep_dv),
+        ep_chunk_size=int(args.ep_chunk_size),
+        swa_window_cap=int(args.swa_window_cap) if args.swa_window_cap else None,
+    )
+    if hasattr(wrapper.base_model, "enable_input_require_grads"):
+        try:
+            wrapper.base_model.enable_input_require_grads()
+        except Exception:
+            pass
+    ref_dev = wrapper._layer_device(wrapper.info.episodic_write_layer)
+    if ref_dev.type == "cuda" and hasattr(wrapper.base_model, "gradient_checkpointing_enable"):
+        try:
+            wrapper.base_model.gradient_checkpointing_enable()
+        except Exception:
+            pass
+
+    data_dir = Path(args.data_dir)
+    t2_train_rows = load_jsonl(data_dir / "episodic_tier2_train.jsonl")
+    t2_val_rows = load_jsonl(data_dir / "episodic_tier2_val.jsonl")
+    train_batches = tokenize_qa_batches(
+        t2_train_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_train_batches
+    )
+    val_batches = tokenize_qa_batches(
+        t2_val_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_val_batches
+    )
+
+    rep = run_episodic_graft_loop(
+        wrapper,
+        train_batches,
+        val_batches,
+        out_episodic=args.out_episodic,
+        ckpt_path=args.ckpt_path,
+        resume_episodic=args.resume_episodic,
+        resume=not bool(args.no_resume),
+        steps=int(args.steps),
+        lr=float(args.lr),
+        save_every=int(args.save_every),
+        log_every=int(args.log_every),
+        max_wall_hours=float(args.max_wall_hours),
+        use_bf16=not args.no_bf16,
+    )
     if args.report_json:
-        Path(args.report_json).write_text(json.dumps(rep, indent=2), encoding="utf-8")
-    print(json.dumps(rep, indent=2), flush=True)
+        atomic_write_text(json.dumps(rep, indent=2, ensure_ascii=False), args.report_json)
+    print(json.dumps(rep, indent=2, ensure_ascii=False), flush=True)
 
 
 def task_eval_demo(args: argparse.Namespace) -> None:
@@ -665,6 +781,8 @@ def main() -> None:
     ap.add_argument("--facts-file", type=str, default=None)
     ap.add_argument("--out-plugin", type=str, default="/content/drive/MyDrive/dcpa_v6/qwen4/plugins/medical_expert.dcpa_expert.safetensors")
     ap.add_argument("--out-episodic", type=str, default="/content/drive/MyDrive/dcpa_v6/qwen4/runs/episodic_bank.safetensors")
+    ap.add_argument("--ckpt-path", type=str, default=None, help="Resumable full training checkpoint (.ckpt.pt) path on Drive")
+    ap.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoint and train from scratch")
     ap.add_argument("--resume-episodic", type=str, default=None)
     ap.add_argument("--episodic-ckpt", type=str, default=None)
     ap.add_argument("--plugin", action="append", default=[])
@@ -688,7 +806,7 @@ def main() -> None:
     ap.add_argument("--ep-chunk-size", type=int, default=64)
     ap.add_argument("--swa-window-cap", type=int, default=2048)
     ap.add_argument("--log-every", type=int, default=20)
-    ap.add_argument("--save-every", type=int, default=100)
+    ap.add_argument("--save-every", type=int, default=25)
     ap.add_argument("--max-wall-hours", type=float, default=20.0)
     ap.add_argument("--device-map", type=str, default="auto")
     ap.add_argument("--load-in-4bit", action="store_true")

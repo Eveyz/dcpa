@@ -35,7 +35,7 @@ from dcpa.qwen4_graft import (
     save_qwen4_plugin_safetensors,
     train_qwen4_plugin,
 )
-from train.train_qwen4_t0 import _ByteStubTokenizer, _MockQwen4Model, tokenize_qa_batches
+from train.train_qwen4_t0 import _ByteStubTokenizer, _MockQwen4Model, run_episodic_graft_loop, tokenize_qa_batches
 
 
 def _make_distinct_domain_batches(
@@ -412,3 +412,139 @@ def test_offline_data_forge_and_notebook_integrity(tmp_path: Path) -> None:
         all_src += "\n" + src
     for mode in ("cpu_setup_download", "tier1_medical_plugin", "tier1_personal_sleep", "tier2_episodic_o1", "interactive_demo"):
         assert mode in all_src
+    assert "--ckpt-path" in all_src
+
+
+def test_tier1_plugin_interrupt_and_resume_checkpoints(tmp_path: Path) -> None:
+    """Verify Tier-1 plugin saves intermediate ckpt on wall-clock pause and resumes cleanly to Gate 5 pass."""
+    torch.manual_seed(42)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=128, n_layers=8)
+    wrapper = DCPA_Qwen4_GraftWrapper(base, model_id="Qwen/Qwen4-35B-A3B-CKPT", plugin_layers="back_half")
+    train_b, val_b, anchor_b = _make_distinct_domain_batches()
+    ckpt_p = tmp_path / "med_ckpt.pt"
+
+    # Phase 1: Interrupt right after step 1 via tiny wall-clock limit -> must save resumable ckpt cleanly!
+    _, rep1 = train_qwen4_plugin(
+        wrapper,
+        pack_id="med_resume",
+        train_batches=train_b,
+        anchor_batches=anchor_b,
+        val_batches=val_b,
+        steps=20,
+        polish_steps=8,
+        experts_per_layer=2,
+        hidden_dim=32,
+        lr=8e-3,
+        use_bf16=False,
+        log_every=0,
+        ckpt_path=ckpt_p,
+        save_every=5,
+        resume=True,
+        max_wall_hours=1e-12,
+    )
+    assert rep1.completed is False
+    assert rep1.steps == 1
+    assert ckpt_p.is_file()
+    ck = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+    assert ck["phase"] == "main" and ck["main_step"] == 1 and ck["opt_main_state_dict"] is not None
+
+    # Phase 2: Resume seamlessly to completion -> must skip baseline/calibration and pass Gate 5!
+    pack2, rep2 = train_qwen4_plugin(
+        wrapper,
+        pack_id="med_resume",
+        train_batches=train_b,
+        anchor_batches=anchor_b,
+        val_batches=val_b,
+        steps=20,
+        polish_steps=8,
+        experts_per_layer=2,
+        hidden_dim=32,
+        lr=8e-3,
+        use_bf16=False,
+        log_every=0,
+        ckpt_path=ckpt_p,
+        save_every=5,
+        resume=True,
+        max_wall_hours=0.0,
+    )
+    assert rep2.completed is True
+    assert rep2.resumed_from_step == 1
+    assert rep2.passed_zero_drift is True
+    assert rep2.anchor_max_logit_drift == 0.0
+    assert rep2.active_layers > 0
+    assert rep2.train_nll_after < rep2.train_nll_before
+    ck_done = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+    assert ck_done["phase"] == "done" and ck_done["main_step"] == 20 and ck_done["polish_step"] == 8
+
+    # Phase 3: Extending steps (20 -> 25) from a completed ckpt reopens main cleanly & keeps Gate 5 green!
+    _, rep3 = train_qwen4_plugin(
+        wrapper,
+        pack_id="med_resume",
+        train_batches=train_b,
+        anchor_batches=anchor_b,
+        val_batches=val_b,
+        steps=25,
+        polish_steps=6,
+        experts_per_layer=2,
+        hidden_dim=32,
+        lr=8e-3,
+        use_bf16=False,
+        log_every=0,
+        ckpt_path=ckpt_p,
+        save_every=5,
+        resume=True,
+    )
+    assert rep3.completed is True
+    assert rep3.passed_zero_drift is True
+    assert rep3.anchor_max_logit_drift == 0.0
+    assert pack2.pack_id == "med_resume"
+
+
+def test_tier2_episodic_full_state_resume(tmp_path: Path) -> None:
+    """Verify Tier-2 EpisodicSlotBank saves full step + optimizer + surp_cache and resumes seamlessly."""
+    torch.manual_seed(99)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8)
+    train_b, val_b, _ = _make_distinct_domain_batches()
+    out_ep = tmp_path / "episodic_bank.safetensors"
+    ckpt_ep = tmp_path / "episodic_ckpt.pt"
+
+    w1 = DCPA_Qwen4_GraftWrapper(base, enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=8, swa_window_cap=64)
+    rep1 = run_episodic_graft_loop(
+        w1,
+        train_b,
+        val_b,
+        out_episodic=out_ep,
+        ckpt_path=ckpt_ep,
+        steps=6,
+        lr=2e-3,
+        save_every=2,
+        log_every=0,
+        max_wall_hours=1e-12,
+        use_bf16=False,
+    )
+    assert rep1["completed"] is False
+    assert rep1["steps_completed"] == 1
+    assert out_ep.is_file() and ckpt_ep.is_file()
+    ck = torch.load(str(ckpt_ep), map_location="cpu", weights_only=False)
+    assert ck["step"] == 1 and len(ck["surp_cache"]) == 1 and ck["optimizer_state_dict"] is not None
+
+    # Resume on a brand-new wrapper instance (simulating Colab reconnect!)
+    w2 = DCPA_Qwen4_GraftWrapper(base, enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=8, swa_window_cap=64)
+    rep2 = run_episodic_graft_loop(
+        w2,
+        train_b,
+        val_b,
+        out_episodic=out_ep,
+        ckpt_path=ckpt_ep,
+        steps=6,
+        lr=2e-3,
+        save_every=2,
+        log_every=0,
+        max_wall_hours=0.0,
+        use_bf16=False,
+    )
+    assert rep2["completed"] is True
+    assert rep2["resumed_from_step"] == 1
+    assert rep2["steps_completed"] == 6
+    assert abs(rep2["gate_tanh"]) > 0.0
+

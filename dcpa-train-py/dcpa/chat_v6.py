@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import torch
 
 from dcpa import DCPAModelV6, DCPAV6Config, DCPAV6StreamState, PluginExpertPack, StaticGridBatch
+from dcpa.agent_tools_v6 import AgentToolRegistry, build_default_tool_registry
 from dcpa.sleep_v6 import (
     DEFAULT_SLEEP_PACK_ID,
     AwakeEpisode,
@@ -21,10 +22,15 @@ from dcpa.sleep_v6 import (
     train_v6_sleep_plugin,
 )
 from utils.chat_protocol import (
+    TOOL_CALL_BYTE,
+    TOOL_CALL_PREFIX,
+    TOOL_OBS_BYTE,
+    TOOL_SUSPEND_BYTE,
     TURN_ASST_PREFIX,
     TURN_EOT_BYTE,
     TURN_EOT_SUFFIX,
     TURN_USER_PREFIX,
+    format_tool_observation_after_suspend,
     sanitize_raw_text,
 )
 from utils.device import get_device
@@ -77,6 +83,9 @@ class O1ChatSession:
         sleep_plugin_out: Optional[str | Path] = None,
         surprise_capture_threshold: float = 1.15,
         auto_capture_surprise: bool = True,
+        tool_registry: Optional[AgentToolRegistry] = None,
+        enable_tools: bool = False,
+        max_tool_steps: int = 8,
     ) -> None:
         self.model = model
         self.device = model.embed.weight.device
@@ -92,6 +101,14 @@ class O1ChatSession:
         )
         self.turns = 0
         self.total_bytes = 0
+
+        # Native Agent Runtime: O(1) Brain-State Snapshots + Binary Tool-Call Execution Loop
+        self.tool_registry: Optional[AgentToolRegistry] = tool_registry
+        self.enable_tools: bool = bool(enable_tools and tool_registry is not None)
+        self.max_tool_steps: int = int(max_tool_steps)
+        self.tools_header_absorbed: bool = False
+        self.last_tool_trace: list[dict[str, Any]] = []
+        self._snapshots: dict[str, tuple[DCPAV6StreamState, int, int, bool]] = {}
 
         # Milestone 2 Awake Surprise Capture Ring & Hot-Mount Sleep Plugin Paths
         if sleep_ring is not None:
@@ -120,6 +137,51 @@ class O1ChatSession:
         )
         self.turns = 0
         self.total_bytes = 0
+        self.tools_header_absorbed = False
+        self.last_tool_trace = []
+
+    def set_tool_registry(self, registry: Optional[AgentToolRegistry], *, enable: bool = True) -> None:
+        """Attach or swap the sandboxed Agent tool registry."""
+        self.tool_registry = registry
+        self.enable_tools = bool(enable and registry is not None)
+        if not self.enable_tools:
+            self.tools_header_absorbed = False
+
+    def snapshot_state(self, name: str = "default") -> dict[str, Any]:
+        """Save an instant ~8-12 MB O(1) brain-state snapshot for Agent branching & rollback."""
+        key = str(name).strip() or "default"
+        cloned = self.state.clone()
+        self._snapshots[key] = (cloned, int(self.turns), int(self.total_bytes), bool(self.tools_header_absorbed))
+        return {
+            "name": key,
+            "turns": int(self.turns),
+            "total_bytes": int(self.total_bytes),
+            "state_kb": round(cloned.state_bytes() / 1024.0, 2),
+        }
+
+    def restore_state(self, name: str = "default") -> bool:
+        """Roll back live O(1) brain state to a previously saved snapshot (zero stale contamination)."""
+        key = str(name).strip() or "default"
+        entry = self._snapshots.get(key)
+        if entry is None:
+            return False
+        saved_state, turns, total_bytes, hdr_done = entry
+        self.state = saved_state.clone()
+        self.turns = int(turns)
+        self.total_bytes = int(total_bytes)
+        self.tools_header_absorbed = bool(hdr_done)
+        return True
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": k,
+                "turns": turns,
+                "total_bytes": total_bytes,
+                "state_kb": round(st.state_bytes() / 1024.0, 2),
+            }
+            for k, (st, turns, total_bytes, _) in self._snapshots.items()
+        ]
 
     def state_kb(self) -> float:
         return self.state.state_bytes() / 1024.0
@@ -269,6 +331,34 @@ class O1ChatSession:
         return peak, mean
 
     @torch.no_grad()
+    def _ensure_tool_header_absorbed(self) -> None:
+        if self.enable_tools and self.tool_registry is not None and not self.tools_header_absorbed:
+            hdr = self.tool_registry.render_header()
+            if hdr:
+                self._absorb_bytes(hdr.encode("utf-8", errors="strict"))
+                self.flush_episodic()
+            self.tools_header_absorbed = True
+
+    @torch.no_grad()
+    def inject_tool_step(self, call_str: str, *, stream_stdout: bool = False) -> tuple[bool, str]:
+        """Execute a tool call via registry and inject exact bit-identical `\\x11C..\\x13\\n\\x12O..\\n\\x1fA\\n` bytes."""
+        if self.tool_registry is None:
+            raise RuntimeError("No tool_registry attached to O1ChatSession")
+        self._ensure_tool_header_absorbed()
+        call_b = TOOL_CALL_PREFIX + sanitize_raw_text(call_str).strip().encode("utf-8") + bytes([TOOL_SUSPEND_BYTE])
+        self._absorb_bytes(call_b)
+        ok, obs_str = self.tool_registry.execute_call_str(call_str)
+        obs_b = format_tool_observation_after_suspend(obs_str)
+        self._absorb_bytes(obs_b)
+        self.flush_episodic()
+        rec = {"call": call_str.strip(), "obs": obs_str, "ok": bool(ok)}
+        self.last_tool_trace.append(rec)
+        if stream_stdout:
+            sys.stdout.write(f"\n  [Tool] {rec['call']} => {obs_str}\n")
+            sys.stdout.flush()
+        return ok, obs_str
+
+    @torch.no_grad()
     def ask(
         self,
         user_text: str,
@@ -278,7 +368,18 @@ class O1ChatSession:
         top_p: float = 0.9,
         repetition_penalty: float = 1.08,
         stream_stdout: bool = False,
+        enable_tools: Optional[bool] = None,
+        max_tool_steps: Optional[int] = None,
     ) -> str:
+        tools_active = (
+            bool(self.enable_tools if enable_tools is None else enable_tools) and self.tool_registry is not None
+        )
+        eff_max_tools = int(self.max_tool_steps if max_tool_steps is None else max_tool_steps)
+        self.last_tool_trace = []
+
+        if tools_active:
+            self._ensure_tool_header_absorbed()
+
         clean_u = sanitize_raw_text(user_text).strip()
         u_bytes = clean_u.encode("utf-8", errors="ignore")
         turn_in = TURN_USER_PREFIX + u_bytes + b"\n" + TURN_ASST_PREFIX
@@ -292,13 +393,21 @@ class O1ChatSession:
         self._absorb_bytes(turn_in)
 
         out = bytearray()
+        visible_out = bytearray()
         recent: list[int] = []
         pending_utf8 = bytearray()
+        tool_steps = 0
+        last_call_end = 0
+        in_tool_call = False
         for _ in range(max_new_bytes):
             logits, self.state = self.model.step_streaming_predict(self.state)
             row = logits[0].float().clone()
             row[0x1E] = float("-inf")
             row[0x1F] = float("-inf")
+            row[TOOL_OBS_BYTE] = float("-inf")
+            if (not tools_active) or (tool_steps >= eff_max_tools):
+                row[TOOL_CALL_BYTE] = float("-inf")
+                row[TOOL_SUSPEND_BYTE] = float("-inf")
             if repetition_penalty > 1.0 and recent:
                 for b_id in set(recent[-48:]):
                     if row[b_id] > 0:
@@ -335,18 +444,50 @@ class O1ChatSession:
             )
             self.total_bytes += 1
 
-            if stream_stdout:
-                pending_utf8.append(nxt)
-                try:
-                    chunk = pending_utf8.decode("utf-8")
-                    sys.stdout.write(chunk)
+            if tools_active and nxt == TOOL_CALL_BYTE:
+                in_tool_call = True
+                pending_utf8.clear()
+                continue
+
+            if tools_active and nxt == TOOL_SUSPEND_BYTE and tool_steps < eff_max_tools:
+                assert self.tool_registry is not None
+                seg = bytes(out[last_call_end:])
+                c_pos = seg.rfind(TOOL_CALL_PREFIX)
+                if c_pos >= 0:
+                    call_raw = seg[c_pos + len(TOOL_CALL_PREFIX) : -1]
+                else:
+                    c_alt = seg.rfind(bytes([TOOL_CALL_BYTE]))
+                    call_raw = seg[c_alt + 1 : -1] if c_alt >= 0 else seg[:-1]
+                call_str = call_raw.decode("utf-8", errors="replace").strip()
+                ok, obs_str = self.tool_registry.execute_call_str(call_str)
+                obs_b = format_tool_observation_after_suspend(obs_str)
+                self._absorb_bytes(obs_b)
+                self.flush_episodic()
+                self.last_tool_trace.append({"call": call_str, "obs": obs_str, "ok": bool(ok)})
+                tool_steps += 1
+                last_call_end = len(out)
+                in_tool_call = False
+                pending_utf8.clear()
+                recent.clear()
+                if stream_stdout:
+                    sys.stdout.write(f"\n  [Tool #{tool_steps}] {call_str} => {obs_str}\nDCPA> ")
                     sys.stdout.flush()
-                    pending_utf8.clear()
-                except UnicodeDecodeError:
-                    if len(pending_utf8) >= 4:
-                        sys.stdout.write(pending_utf8.decode("utf-8", errors="replace"))
+                continue
+
+            if not in_tool_call:
+                visible_out.append(nxt)
+                if stream_stdout:
+                    pending_utf8.append(nxt)
+                    try:
+                        chunk = pending_utf8.decode("utf-8")
+                        sys.stdout.write(chunk)
                         sys.stdout.flush()
                         pending_utf8.clear()
+                    except UnicodeDecodeError:
+                        if len(pending_utf8) >= 4:
+                            sys.stdout.write(pending_utf8.decode("utf-8", errors="replace"))
+                            sys.stdout.flush()
+                            pending_utf8.clear()
         else:
             self._absorb_bytes(TURN_EOT_SUFFIX)
 
@@ -356,7 +497,7 @@ class O1ChatSession:
             sys.stdout.write("\n")
             sys.stdout.flush()
 
-        reply_text = out.decode("utf-8", errors="replace")
+        reply_text = visible_out.decode("utf-8", errors="replace") if tools_active else out.decode("utf-8", errors="replace")
         clean_reply = sanitize_raw_text(reply_text).strip()
         if (
             self.sleep_ring is not None
@@ -454,4 +595,56 @@ def run_sleep_demo(
     return report
 
 
-__all__ = ["load_v6_model", "O1ChatSession", "run_demo", "run_sleep_demo"]
+def run_agent_demo(
+    session: O1ChatSession,
+    *,
+    workspace_root: Optional[str | Path] = None,
+    max_new_bytes: int = 320,
+    temperature: float = 0.4,
+) -> dict[str, Any]:
+    """Demonstrate native O(1) Agent capabilities: sandbox tool execution + 1-ms state snapshot & rollback."""
+    if session.tool_registry is None:
+        session.set_tool_registry(build_default_tool_registry(workspace_root=workspace_root), enable=True)
+    else:
+        session.enable_tools = True
+
+    print(
+        f"=== DCPA v6 O(1) Agent Runtime Demo (tools={len(session.tool_registry.list_tools())}, "
+        f"state={session.state_kb():.1f} KB) ===",
+        flush=True,
+    )
+    snap_info = session.snapshot_state("pre_branch")
+    print(f"[Snapshot] Saved '{snap_info['name']}' ({snap_info['state_kb']:.1f} KB O(1) brain state)", flush=True)
+
+    ok_calc, obs_calc = session.inject_tool_step("calc(expr='(128 * 48) + 256')", stream_stdout=True)
+    bytes_after_branch = session.total_bytes
+    restored = session.restore_state("pre_branch")
+    print(
+        f"[Rollback] Restored 'pre_branch'={restored} | bytes_seen: {bytes_after_branch} -> {session.total_bytes} "
+        f"(state={session.state_kb():.1f} KB)",
+        flush=True,
+    )
+
+    prompt = "Use calc to compute (42 * 19) + 17 and report the exact number."
+    print(f"[Agent Prompt] User: {prompt}", flush=True)
+    print("[Asst]: ", end="", flush=True)
+    reply = session.ask(prompt, max_new_bytes=max_new_bytes, temperature=temperature, stream_stdout=True)
+    return {
+        "snapshot_kb": snap_info["state_kb"],
+        "sandbox_calc_ok": ok_calc,
+        "sandbox_calc_obs": obs_calc,
+        "rollback_ok": restored,
+        "tool_trace": list(session.last_tool_trace),
+        "reply_preview": reply[:160],
+    }
+
+
+__all__ = [
+    "load_v6_model",
+    "O1ChatSession",
+    "AgentToolRegistry",
+    "build_default_tool_registry",
+    "run_demo",
+    "run_sleep_demo",
+    "run_agent_demo",
+]

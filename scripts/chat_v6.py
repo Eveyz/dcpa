@@ -21,7 +21,8 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from dcpa.chat_v6 import O1ChatSession, load_v6_model, run_demo, run_sleep_demo
+from dcpa.agent_tools_v6 import build_default_tool_registry
+from dcpa.chat_v6 import O1ChatSession, load_v6_model, run_agent_demo, run_demo, run_sleep_demo
 from dcpa.visualize_surprise import render_surprise_ansi
 from utils.device import get_device
 
@@ -48,12 +49,21 @@ def main() -> None:
     )
     ap.add_argument("--demo", action="store_true")
     ap.add_argument("--demo-sleep", action="store_true", help="Run end-to-end Milestone 2 sleep consolidation demo")
+    ap.add_argument("--demo-agent", action="store_true", help="Run O(1) Agent tool + snapshot/rollback demo")
+    ap.add_argument("--tools", action="store_true", help="Enable sandboxed binary tool-calling loop (\\x11C..\\x13)")
+    ap.add_argument("--workspace-root", type=str, default=".", help="Workspace directory jail for file tools")
+    ap.add_argument("--allow-writes", action="store_true", help="Allow write_patch tool inside workspace-root")
+    ap.add_argument("--max-tool-steps", type=int, default=8, help="Max tool calls per user turn")
     ap.add_argument("--sleep-steps", type=int, default=50, help="Default optimization steps for /sleep & --demo-sleep")
     ap.add_argument("--show-surprise", action="store_true")
     args = ap.parse_args()
 
     dev = get_device(args.device)
     model, step = load_v6_model(args.ckpt, config_json=args.config_json, device=dev)
+    tool_reg = build_default_tool_registry(
+        workspace_root=args.workspace_root,
+        allow_writes=bool(args.allow_writes),
+    )
     session = O1ChatSession(
         model,
         think_steps=args.think_steps,
@@ -62,6 +72,9 @@ def main() -> None:
         sleep_ring_dir=args.sleep_ring,
         sleep_plugin_out=args.sleep_plugin_out,
         surprise_capture_threshold=args.surprise_capture_threshold,
+        tool_registry=tool_reg,
+        enable_tools=bool(args.tools or args.demo_agent),
+        max_tool_steps=int(args.max_tool_steps),
     )
 
     for plug_path in args.plugin:
@@ -86,11 +99,14 @@ def main() -> None:
     if args.demo_sleep:
         run_sleep_demo(session, steps=args.sleep_steps, max_new_bytes=min(args.max_new_bytes, 160))
         return
+    if args.demo_agent:
+        run_agent_demo(session, workspace_root=args.workspace_root, max_new_bytes=args.max_new_bytes)
+        return
 
     show_surp = bool(args.show_surprise)
     print(
-        "Commands: /think <R> | /ponder | /flush | /reset | /state | /surprise | "
-        "/remember <fact> | /teach <q> => <a> | /ring | /sleep [steps] | /plugins | /mount <path> | /unmount <id> | /quit\n"
+        "Commands: /think <R> | /ponder | /tools | /snap [name] | /rollback [name] | /snaps | /flush | /reset | /state | "
+        "/surprise | /remember <fact> | /teach <q> => <a> | /ring | /sleep [steps] | /plugins | /mount <path> | /unmount <id> | /quit\n"
     )
     while True:
         try:
@@ -113,6 +129,33 @@ def main() -> None:
         if u == "/ponder":
             session.auto_ponder = not session.auto_ponder
             print(f"[Ponder] Read-only auto-ponder={'ON' if session.auto_ponder else 'OFF'} (max={session.ponder_max_steps})")
+            continue
+        if u == "/tools":
+            session.enable_tools = not session.enable_tools
+            t_list = session.tool_registry.list_tools() if session.tool_registry is not None else []
+            print(f"[Tools] Agent tool-calling={'ON' if session.enable_tools else 'OFF'} | available={t_list}")
+            continue
+        if u == "/snap" or u.startswith("/snap "):
+            s_name = u[len("/snap") :].strip() or "default"
+            info = session.snapshot_state(s_name)
+            print(
+                f"[Snapshot] Saved '{info['name']}' (turns={info['turns']}, bytes={info['total_bytes']:,}, "
+                f"O(1) state={info['state_kb']:.1f} KB)"
+            )
+            continue
+        if u == "/rollback" or u.startswith("/rollback "):
+            s_name = u[len("/rollback") :].strip() or "default"
+            if session.restore_state(s_name):
+                print(
+                    f"[Rollback] Restored '{s_name}' (turns={session.turns}, bytes={session.total_bytes:,}, "
+                    f"O(1) state={session.state_kb():.1f} KB)"
+                )
+            else:
+                print(f"[Rollback] Snapshot '{s_name}' not found. Available: {[s['name'] for s in session.list_snapshots()]}")
+            continue
+        if u == "/snaps":
+            snaps = session.list_snapshots()
+            print(f"[Snapshots] {snaps if snaps else 'None saved.'}")
             continue
         if u == "/flush":
             session.flush_episodic()

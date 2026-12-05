@@ -60,6 +60,7 @@ class DataProfileSpec:
     domains: Optional[str] = None
     en_chat_sft: bool = False
     cap_brain_stress_mb: float = 0.0
+    cap_agent_long_mb: float = 0.0
     corpus_loss_mask: Optional[bool] = None
     flagship_500m_mix: bool = False
 
@@ -400,10 +401,10 @@ PROFILES: dict[str, DataProfileSpec] = {
     "v6_500m_en_115g": DataProfileSpec(
         name="v6_500m_en_115g",
         description=(
-            "DCPA v6 500M Flagship Pure-EN (~115 GB unique text: ~94 GiB pretrain [Wikipedia EN + Cosmopedia-v2 + "
+            "DCPA v6 500M Flagship Pure-EN (~117 GB unique text: ~94 GiB pretrain [Wikipedia EN + Cosmopedia-v2 + "
             "StackExchange Q&A + FineWeb-Edu>=3 + OpenMathInstruct-2 + FineMath-4plus + OpenWebMath + CommitPackFT + "
-            "OpenCodeReasoning-1/2 + Swallow-Code-v2 + python-edu] + ~11.6 GB 6-shard cap_data incl. cap_brain_stress + "
-            "2 GB EN chat/memory-overwrite SFT; pretrain omits .loss_mask.bin -> ~130 GB unpacked fits 225 GB Colab NVMe)."
+            "OpenCodeReasoning-1/2 + Swallow-Code-v2 + python-edu] + ~13.6 GB 7-shard cap_data incl. cap_brain_stress & "
+            "cap_agent_long + 2 GB EN chat/memory-overwrite SFT; pretrain omits .loss_mask.bin -> ~134 GB unpacked fits 225 GB Colab NVMe)."
         ),
         smoke_quota=False,
         corpus_scale_factor=400.0,
@@ -415,10 +416,11 @@ PROFILES: dict[str, DataProfileSpec] = {
         cap_toolcall_mb=800.0,
         sft_train_mb=2000.0,
         sft_val_mb=32.0,
-        min_free_gb=145.0,
+        min_free_gb=150.0,
         cognitive_v2=True,
         cap_code_mb=2400.0,
         cap_brain_stress_mb=2400.0,
+        cap_agent_long_mb=2000.0,
         v3_flat=True,
         domains="0,2,3",
         en_chat_sft=True,
@@ -427,7 +429,7 @@ PROFILES: dict[str, DataProfileSpec] = {
     ),
     "v6_500m_smoke": DataProfileSpec(
         name="v6_500m_smoke",
-        description="Fast smoke test of the full v6_500m_en_115g pipeline (no pretrain loss_mask + cap_brain_stress + pure EN 0,2,3).",
+        description="Fast smoke test of the full v6_500m_en_115g pipeline (no pretrain loss_mask + cap_brain_stress + cap_agent_long + pure EN 0,2,3).",
         smoke_quota=True,
         corpus_scale_factor=1.0,
         stem_upgrade=True,
@@ -442,6 +444,7 @@ PROFILES: dict[str, DataProfileSpec] = {
         cognitive_v2=True,
         cap_code_mb=2.0,
         cap_brain_stress_mb=2.0,
+        cap_agent_long_mb=2.0,
         v3_flat=True,
         domains="0,2,3",
         en_chat_sft=True,
@@ -503,6 +506,7 @@ def verify_all_shards(
     *,
     include_cap_code: bool = False,
     include_cap_brain_stress: bool = False,
+    include_cap_agent_long: bool = False,
     corpus_has_loss_mask: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Verify shard groups (`data`, `cap_reasoning`, `cap_instruct`, `cap_writing`, `cap_toolcall`, optional `cap_code`, `sft`)."""
@@ -596,6 +600,19 @@ def verify_all_shards(
                 cap_dir / "cap_brain_stress_val.bin",
                 cap_dir / "cap_brain_stress_val.idx",
                 cap_dir / "cap_brain_stress_val.loss_mask.bin",
+            ),
+        ]
+    if include_cap_agent_long:
+        checks["cap_agent_long"] = [
+            (
+                cap_dir / "cap_agent_long_train.bin",
+                cap_dir / "cap_agent_long_train.idx",
+                cap_dir / "cap_agent_long_train.loss_mask.bin",
+            ),
+            (
+                cap_dir / "cap_agent_long_val.bin",
+                cap_dir / "cap_agent_long_val.idx",
+                cap_dir / "cap_agent_long_val.loss_mask.bin",
             ),
         ]
     checks["stage5_sft"] = [
@@ -739,6 +756,22 @@ def build_job_plan(
         if offline_synthetic:
             bs_cmd.append("--offline")
         jobs["cap_brain_stress"] = bs_cmd
+    if spec.cap_agent_long_mb > 0.0:
+        al_cmd = [
+            python_bin,
+            str(_REPO_ROOT / "data" / "build_cap_agent_long.py"),
+            "--out-dir",
+            str(cap_dir),
+            "--train-mb",
+            str(spec.cap_agent_long_mb),
+            "--seed",
+            str(seed + 17),
+        ]
+        if spec.smoke_quota:
+            al_cmd.append("--smoke-quota")
+        if offline_synthetic:
+            al_cmd.append("--offline")
+        jobs["cap_agent_long"] = al_cmd
     jobs["stage5_sft"] = sft_cmd
     return jobs
 
@@ -855,12 +888,14 @@ def prepare_vast_corpus(
 
     has_cap_code = spec.cap_code_mb > 0.0
     has_cap_brain_stress = spec.cap_brain_stress_mb > 0.0
+    has_cap_agent_long = spec.cap_agent_long_mb > 0.0
     corpus_mask = spec.effective_corpus_loss_mask
     existing_status = (
         verify_all_shards(
             root,
             include_cap_code=has_cap_code,
             include_cap_brain_stress=has_cap_brain_stress,
+            include_cap_agent_long=has_cap_agent_long,
             corpus_has_loss_mask=corpus_mask,
         )
         if root.exists()
@@ -914,6 +949,7 @@ def prepare_vast_corpus(
         root,
         include_cap_code=has_cap_code,
         include_cap_brain_stress=has_cap_brain_stress,
+        include_cap_agent_long=has_cap_agent_long,
         corpus_has_loss_mask=corpus_mask,
     )
     pending_jobs: list[tuple[str, list[str]]] = []
@@ -994,6 +1030,7 @@ def prepare_vast_corpus(
         root,
         include_cap_code=has_cap_code,
         include_cap_brain_stress=has_cap_brain_stress,
+        include_cap_agent_long=has_cap_agent_long,
         corpus_has_loss_mask=corpus_mask,
     )
     invalid = [k for k, v in final_status.items() if not v["valid"]]

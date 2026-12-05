@@ -399,6 +399,12 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
     anneal_cap_prob = float(
         data_cfg.get("anneal_cap_prob", 0.0) if args.anneal_cap_prob is None else args.anneal_cap_prob
     )
+    sft_cap_prob = float(
+        data_cfg.get("sft_cap_prob", 0.0) if args.sft_cap_prob is None else args.sft_cap_prob
+    )
+    sft_cap_weights_raw = (
+        data_cfg.get("sft_cap_weights", "") if args.sft_cap_weights is None else args.sft_cap_weights
+    )
     freeze_patcher_stats = bool(
         tr_cfg.get("freeze_patcher_stats", False) if args.freeze_patcher_stats is None else args.freeze_patcher_stats
     )
@@ -595,6 +601,65 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                         flush=True,
                     )
 
+        sft_cap_loaders: list[Any] = []
+        sft_cap_iters: list[Iterator[StaticGridBatch]] = []
+        sft_cap_weights: list[float] = []
+        sft_cap_names: list[str] = []
+        if args.sft_cap_dir and sft_cap_prob > 0.0:
+            s_cap_dir = Path(args.sft_cap_dir)
+            explicit_w: dict[str, float] = {}
+            if isinstance(sft_cap_weights_raw, dict):
+                explicit_w = {str(k).strip(): float(v) for k, v in sft_cap_weights_raw.items() if float(v) > 0.0}
+            elif isinstance(sft_cap_weights_raw, str) and sft_cap_weights_raw.strip():
+                for pair in sft_cap_weights_raw.split(","):
+                    pair = pair.strip()
+                    if ":" in pair:
+                        k_s, v_s = pair.split(":", 1)
+                        val_w = float(v_s.strip())
+                        if val_w > 0.0:
+                            explicit_w[k_s.strip()] = val_w
+            if s_cap_dir.is_dir():
+                for s_idx, c_bin in enumerate(sorted(s_cap_dir.glob("cap_*_train.bin"))):
+                    c_idx_p = c_bin.with_suffix(".idx")
+                    if not (c_idx_p.is_file() and c_bin.stat().st_size > 0):
+                        continue
+                    shard_key = c_bin.stem[:-6] if c_bin.stem.endswith("_train") else c_bin.stem
+                    if explicit_w and shard_key not in explicit_w:
+                        continue
+                    cap_dom_w = None
+                    if dom_w:
+                        idx_mm = np.memmap(c_idx_p, dtype=IDX_DTYPE, mode="r")
+                        lids, cnts = np.unique(idx_mm["lang_id"], return_counts=True)
+                        del idx_mm
+                        cap_dom_w = {
+                            int(l): float(c) for l, c in zip(lids.tolist(), cnts.tolist()) if int(l) in dom_w and int(c) > 0
+                        }
+                        if not cap_dom_w:
+                            continue
+                    c_ld = build_static_grid_dataloader(
+                        bin_path=c_bin,
+                        idx_path=c_idx_p,
+                        grid_lanes=cfg.grid_lanes,
+                        grid_bytes=cfg.grid_bytes,
+                        domain_weights=cap_dom_w,
+                        num_batches=None,
+                        seed=args.seed + 99001 + resume_salt + s_idx * 137 + dist_ctx.rank * 997,
+                    )
+                    sft_cap_loaders.append(c_ld)
+                    sft_cap_iters.append(iter(c_ld))
+                    sft_cap_weights.append(float(explicit_w[shard_key]) if explicit_w else float(c_bin.stat().st_size))
+                    sft_cap_names.append(shard_key)
+                if sft_cap_loaders and dist_ctx.is_primary:
+                    w_tot = sum(sft_cap_weights)
+                    mix_desc = ", ".join(
+                        f"{nm}={sft_cap_prob * w / w_tot:.2f}" for nm, w in zip(sft_cap_names, sft_cap_weights)
+                    )
+                    print(
+                        f"[SFT Mix] Loaded {len(sft_cap_loaders)} constant capability shards from {s_cap_dir} "
+                        f"(total_cap_prob={sft_cap_prob:.2f}: {mix_desc}; replay={replay_prob:.2f})",
+                        flush=True,
+                    )
+
         def next_batch_cpu() -> StaticGridBatch:
             nonlocal train_iter, replay_iter
             r_draw = mix_rng.random()
@@ -603,13 +668,21 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 if anneal_loaders
                 else 0.0
             )
+            eff_sft_cap_prob = sft_cap_prob if sft_cap_loaders else 0.0
             if replay_iter is not None and replay_loader is not None and r_draw < replay_prob:
                 try:
                     batch = next(replay_iter)
                 except StopIteration:
                     replay_iter = iter(replay_loader)
                     batch = next(replay_iter)
-            elif anneal_loaders and r_draw < (replay_prob + eff_anneal_prob):
+            elif sft_cap_loaders and r_draw < (replay_prob + eff_sft_cap_prob):
+                chosen = mix_rng.choices(range(len(sft_cap_loaders)), weights=sft_cap_weights, k=1)[0]
+                try:
+                    batch = next(sft_cap_iters[chosen])
+                except StopIteration:
+                    sft_cap_iters[chosen] = iter(sft_cap_loaders[chosen])
+                    batch = next(sft_cap_iters[chosen])
+            elif anneal_loaders and r_draw < (replay_prob + eff_sft_cap_prob + eff_anneal_prob):
                 chosen = mix_rng.choices(range(len(anneal_loaders)), weights=anneal_weights, k=1)[0]
                 try:
                     batch = next(anneal_iters[chosen])
@@ -998,6 +1071,14 @@ def main() -> None:
     ap.add_argument("--replay-prob", type=float, default=None)
     ap.add_argument("--anneal-cap-dir", type=str, default=None, help="Directory with cap_*_train.bin shards mixed in during WSD decay")
     ap.add_argument("--anneal-cap-prob", type=float, default=None, help="Target capability shard mix prob during final WSD decay (e.g. 0.45)")
+    ap.add_argument("--sft-cap-dir", type=str, default=None, help="Directory with cap_*_train.bin shards mixed constantly throughout SFT")
+    ap.add_argument("--sft-cap-prob", type=float, default=None, help="Constant SFT capability shard mix prob (e.g. 0.55)")
+    ap.add_argument(
+        "--sft-cap-weights",
+        type=str,
+        default=None,
+        help="Optional comma-separated shard weights, e.g. 'cap_agent_long:0.36,cap_toolcall:0.27,cap_instruct:0.27,cap_brain_stress:0.10'",
+    )
     ap.add_argument("--episodic-mix-prob", type=float, default=None, help="Online long-range binding/overwrite episode fraction (e.g. 0.03)")
     ap.add_argument("--out-dir", type=str, default="artifacts/v6_run")
     ap.add_argument("--resume", type=str, default="auto")

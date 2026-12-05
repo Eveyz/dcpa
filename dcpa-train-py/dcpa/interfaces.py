@@ -776,6 +776,16 @@ class SlidingWindowState:
             for t in (self.k_buf, self.v_buf, self.pos_buf, self.valid_buf, self.step_pos)
         )
 
+    def clone(self) -> SlidingWindowState:
+        return SlidingWindowState(
+            k_buf=self.k_buf.clone(),
+            v_buf=self.v_buf.clone(),
+            pos_buf=self.pos_buf.clone(),
+            valid_buf=self.valid_buf.clone(),
+            step_pos=self.step_pos.clone(),
+            write_ptr=int(self.write_ptr),
+        )
+
 
 @dataclass
 class DeltaNetState:
@@ -787,6 +797,13 @@ class DeltaNetState:
 
     def state_bytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in (self.m, self.conv_buf, self.base_doc_id))
+
+    def clone(self) -> DeltaNetState:
+        return DeltaNetState(
+            m=self.m.clone(),
+            conv_buf=self.conv_buf.clone(),
+            base_doc_id=self.base_doc_id.clone(),
+        )
 
 
 @dataclass
@@ -826,6 +843,22 @@ class EpisodicBankState:
             )
         )
 
+    def clone(self) -> EpisodicBankState:
+        return EpisodicBankState(
+            slot_keys=self.slot_keys.clone(),
+            slot_vals=self.slot_vals.clone(),
+            slot_imp=self.slot_imp.clone(),
+            slot_valid=self.slot_valid.clone(),
+            slot_doc_id=self.slot_doc_id.clone(),
+            buf_keys=self.buf_keys.clone(),
+            buf_vals=self.buf_vals.clone(),
+            buf_q_hit=self.buf_q_hit.clone(),
+            buf_sal=self.buf_sal.clone(),
+            buf_valid=self.buf_valid.clone(),
+            buf_doc_id=self.buf_doc_id.clone(),
+            buf_pos=int(self.buf_pos),
+        )
+
 
 @dataclass
 class PatcherStreamState:
@@ -859,6 +892,21 @@ class PatcherStreamState:
                 self.intra_pos,
                 self.cur_z_hat,
             )
+        )
+
+    def clone(self) -> PatcherStreamState:
+        return PatcherStreamState(
+            prev_h_enc=self.prev_h_enc.clone(),
+            has_prev=self.has_prev.clone(),
+            patch_sum=self.patch_sum.clone(),
+            patch_w_sum=self.patch_w_sum.clone(),
+            patch_surp_sum=self.patch_surp_sum.clone(),
+            patch_count=self.patch_count.clone(),
+            doc_pos=self.doc_pos.clone(),
+            steps_since_raw_fire=self.steps_since_raw_fire.clone(),
+            prev2_bytes=self.prev2_bytes.clone(),
+            intra_pos=self.intra_pos.clone(),
+            cur_z_hat=self.cur_z_hat.clone(),
         )
 
 
@@ -897,3 +945,18 @@ class DCPAV6StreamState:
         for s in self.dec_states:
             tot += s.state_bytes()
         return tot
+
+    def clone(self) -> DCPAV6StreamState:
+        """Deep-clone the complete O(1) brain state (~8-12 MB) for 1-ms Agent branching & rollback."""
+        return DCPAV6StreamState(
+            enc_states=[s.clone() for s in self.enc_states],
+            prelude_states=[s.clone() for s in self.prelude_states],
+            core_states=[[s.clone() for s in loop_st] for loop_st in self.core_states],
+            coda_states=[s.clone() for s in self.coda_states],
+            episodic_state=self.episodic_state.clone() if self.episodic_state is not None else None,
+            dec_states=[s.clone() for s in self.dec_states],
+            patcher=self.patcher.clone(),
+            prev_byte=self.prev_byte.clone(),
+            doc_id=self.doc_id.clone(),
+            think_steps=int(self.think_steps),
+        )

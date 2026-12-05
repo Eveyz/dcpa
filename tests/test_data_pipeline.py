@@ -503,3 +503,58 @@ def test_7_cap_brain_stress_and_v6_500m_no_loss_mask(tmp_path: Path):
     b_pre = next(iter(ld_pre))
     valid_w = b_pre.loss_weight[b_pre.doc_id_byte >= 0]
     assert valid_w.numel() > 0 and float(valid_w.min().item()) == 1.0 and float(valid_w.max().item()) == 1.0
+
+
+def test_8_cap_agent_long_and_500m_plan(tmp_path: Path):
+    """Test 8: Verify cap_agent_long long-horizon Agent trajectories, zero overlap, mask alignment, and 500M plan."""
+    from data.build_cap_agent_long import MAX_RECORD_BYTES, build_cap_agent_long
+    from data.prepare_vast_corpus import PROFILES, build_job_plan
+    from data.ragged_dataloader import build_static_grid_dataloader
+    from utils.chat_protocol import TOOL_CALL_PREFIX, TOOL_OBS_PREFIX, verify_mask_alignment
+
+    cap_dir = tmp_path / "cap_data"
+    stats = build_cap_agent_long(cap_dir, smoke_quota=True, seed=99)
+    assert stats["train_docs"] >= 200 and stats["val_docs"] >= 20
+    assert stats["max_record_bytes"] <= MAX_RECORD_BYTES
+
+    hashes: dict[str, set[bytes]] = {"train": set(), "val": set()}
+    for split in ("train", "val"):
+        bin_p = cap_dir / f"cap_agent_long_{split}.bin"
+        idx_p = cap_dir / f"cap_agent_long_{split}.idx"
+        msk_p = cap_dir / f"cap_agent_long_{split}.loss_mask.bin"
+        assert bin_p.is_file() and idx_p.is_file() and msk_p.is_file()
+        assert bin_p.stat().st_size == msk_p.stat().st_size
+
+        idx_arr = np.memmap(idx_p, dtype=IDX_DTYPE, mode="r")
+        raw_mm = np.memmap(bin_p, dtype=np.uint8, mode="r")
+        msk_mm = np.memmap(msk_p, dtype=np.uint8, mode="r")
+        try:
+            for row in idx_arr:
+                off, ln = int(row["offset"]), int(row["length"])
+                assert int(row["lang_id"]) == 0
+                assert 1200 <= ln <= MAX_RECORD_BYTES
+                doc_b = bytes(raw_mm[off : off + ln])
+                doc_m = bytes(msk_mm[off : off + ln])
+                assert TOOL_CALL_PREFIX in doc_b and TOOL_OBS_PREFIX in doc_b
+                assert verify_mask_alignment(doc_b, doc_m)
+                hashes[split].add(hashlib.blake2b(doc_b, digest_size=16).digest())
+        finally:
+            del idx_arr, raw_mm, msk_mm
+    assert len(hashes["train"] & hashes["val"]) == 0
+
+    ld = build_static_grid_dataloader(
+        cap_dir / "cap_agent_long_train.bin",
+        cap_dir / "cap_agent_long_train.idx",
+        grid_lanes=4,
+        grid_bytes=4096,
+        num_batches=2,
+        seed=42,
+    )
+    b = next(iter(ld))
+    assert bool((b.loss_weight == 0.0).any()) and bool((b.loss_weight == 1.0).any())
+
+    plan_500 = build_job_plan(tmp_path / "nvme_500", PROFILES["v6_500m_en_115g"])
+    assert "cap_agent_long" in plan_500 and "cap_brain_stress" in plan_500
+    assert PROFILES["v6_500m_en_115g"].cap_agent_long_mb == 2000.0
+    # Backward compatibility: v6_200m_en_45g archive verification stays unchanged for existing Drive archive
+    assert PROFILES["v6_200m_en_45g"].cap_agent_long_mb == 0.0

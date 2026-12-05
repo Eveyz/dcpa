@@ -24,13 +24,19 @@ from dcpa.qwen4_graft import (
     QWEN4_PLUGIN_FORMAT,
     DCPA_Qwen4_GraftWrapper,
     EpisodicMetadataSidecar,
+    FrozenFP8Linear,
     GlassBoxSession,
     Qwen4EpisodicSlotBank,
     Qwen4PluginPack,
     TrainableQwen4Plugin,
     compute_true_sparse_plugin_residual,
+    dequantize_fp8_blockwise,
     load_qwen4_plugin_safetensors,
     parse_layer_indices,
+    patch_fp8_modules_for_frozen_training,
+    pin_ple_tables_to_cpu,
+    quantize_fp8_blockwise,
+    recompress_linear_to_frozen_fp8,
     render_glassbox_html,
     save_qwen4_plugin_safetensors,
     train_qwen4_plugin,
@@ -547,4 +553,125 @@ def test_tier2_episodic_full_state_resume(tmp_path: Path) -> None:
     assert rep2["resumed_from_step"] == 1
     assert rep2["steps_completed"] == 6
     assert abs(rep2["gate_tanh"]) > 0.0
+
+
+def test_fp8_blockwise_quant_dequant_and_frozen_autograd_exactness() -> None:
+    """Verify FP8 blockwise quant/dequant (exact & tail-padded) and exact FrozenFP8Linear backward gradients."""
+    torch.manual_seed(123)
+    for shape in ((256, 256), (150, 200)):
+        w_orig = torch.randn(shape, dtype=torch.float32)
+        w_fp8, scale_inv = quantize_fp8_blockwise(w_orig, block_size=(128, 128))
+        assert w_fp8.dtype == torch.float8_e4m3fn
+        assert w_fp8.shape == shape
+        w_deq = dequantize_fp8_blockwise(w_fp8, scale_inv, block_size=(128, 128), out_dtype=torch.float32)
+        rel_err = float((w_deq - w_orig).norm().item() / w_orig.norm().item())
+        assert rel_err < 0.05
+
+        bias = torch.randn(shape[0], dtype=torch.float32)
+        fp8_mod = FrozenFP8Linear(w_fp8, scale_inv, bias, block_size=(128, 128))
+
+        x1 = torch.randn((2, 5, shape[1]), dtype=torch.float32, requires_grad=True)
+        x2 = x1.detach().clone().requires_grad_(True)
+
+        y_fp8 = fp8_mod(x1)
+        y_ref = F.linear(x2, w_deq, bias)
+        assert torch.allclose(y_fp8, y_ref, atol=1e-4, rtol=1e-4)
+
+        grad_out = torch.randn_like(y_fp8)
+        y_fp8.backward(grad_out)
+        y_ref.backward(grad_out)
+        assert x1.grad is not None and x2.grad is not None
+        assert torch.allclose(x1.grad, x2.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_patch_fp8_modules_recompress_and_ple_cpu_pin() -> None:
+    """Verify HF inference-only FP8Linear patching, A100 SM80 FP8 re-pack grad flow, and PLE CPU pinning."""
+    torch.manual_seed(77)
+
+    class _MockInferenceOnlyFP8Linear(nn.Module):
+        def __init__(self, in_f: int, out_f: int) -> None:
+            super().__init__()
+            w_q, s_inv = quantize_fp8_blockwise(torch.randn((out_f, in_f)), block_size=(32, 32))
+            self.register_buffer("weight", w_q)
+            self.register_buffer("weight_scale_inv", s_inv)
+            self.block_size = (32, 32)
+            self.bias = None
+            self.native_no_grad_calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if torch.is_grad_enabled() and x.requires_grad:
+                raise RuntimeError("Inference-only FP8 kernel does not implement backward!")
+            self.native_no_grad_calls += 1
+            w = dequantize_fp8_blockwise(self.weight, self.weight_scale_inv, self.block_size, out_dtype=x.dtype)
+            return F.linear(x, w)
+
+    m_fp8 = nn.Sequential(_MockInferenceOnlyFP8Linear(64, 64), nn.SiLU(), _MockInferenceOnlyFP8Linear(64, 64))
+    n_patched = patch_fp8_modules_for_frozen_training(m_fp8, force_all_paths=False)
+    assert n_patched == 2
+    # Idempotent second call patches 0
+    assert patch_fp8_modules_for_frozen_training(m_fp8) == 0
+
+    # `no_grad` inference still uses fast native kernel path
+    with torch.no_grad():
+        _ = m_fp8(torch.randn(1, 4, 64))
+    assert m_fp8[0].native_no_grad_calls == 1
+
+    # Grad-enabled pass routes cleanly through FrozenFP8LinearFunction and computes exact non-zero grad!
+    x = torch.randn(1, 4, 64, requires_grad=True)
+    y = m_fp8(x)
+    y.sum().backward()
+    assert x.grad is not None and float(x.grad.abs().sum().item()) > 0.0
+
+    # A100 SM80 recompress_linear_to_frozen_fp8 + plugin backward gradient flow
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8)
+    bytes_before = sum(p.numel() * p.element_size() for p in base.parameters())
+    n_conv = recompress_linear_to_frozen_fp8(base, min_params=1024, block_size=(32, 32))
+    assert n_conv > 0
+    assert isinstance(base.lm_head, nn.Linear)  # lm_head stays unquantized!
+    bytes_after = sum(t.numel() * t.element_size() for t in list(base.parameters()) + list(base.buffers()))
+    assert bytes_after < bytes_before
+
+    wrapper = DCPA_Qwen4_GraftWrapper(base, plugin_layers="back_half")
+    wrapper.freeze_base()
+    ids = torch.randint(1, 200, (1, 12))
+    # Initialize prototype directly from layer MLP inputs so valid tau >= 0.35 fires legitimately!
+    from dcpa.qwen4_graft import collect_qwen4_mlp_input_samples
+
+    samples = collect_qwen4_mlp_input_samples(wrapper, [{"input_ids": ids}], use_bf16=False)
+    init_keys = torch.stack([s[0:1] for s in samples], dim=0)  # [L_p, 1, 64]
+    plug = TrainableQwen4Plugin(
+        pack_id="fp8_grad_check",
+        layer_indices=wrapper.info.plugin_layer_indices,
+        d_model=64,
+        experts_per_layer=1,
+        hidden_dim=16,
+        tau_min=0.35,
+        init_proto_keys=init_keys,
+    )
+    with torch.no_grad():
+        plug.w_d.normal_(std=0.05)
+    wrapper.mount_plugin(plug.to_pack())
+    out = wrapper(ids, use_cache=False)
+    loss = F.cross_entropy(out.logits[:, :-1, :].reshape(-1, 256), ids[:, 1:].reshape(-1))
+    loss.backward()
+    assert plug.w_d.grad is not None and float(plug.w_d.grad.abs().sum().item()) > 0.0
+
+    # PLE / N-gram CPU pin check
+    class _MockPLEModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ple_ngram_embed = nn.Embedding(64, 32)
+            self.head = nn.Linear(32, 16)
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            return self.head(self.ple_ngram_embed(idx))
+
+    ple_m = _MockPLEModel()
+    idx = torch.randint(0, 64, (2, 8))
+    ref_out = ple_m(idx).detach().clone()
+    info = pin_ple_tables_to_cpu(ple_m)
+    assert info["pinned_modules"] == 1
+    assert ple_m.ple_ngram_embed.weight.device.type == "cpu"
+    assert torch.allclose(ple_m(idx), ref_out)
+
 

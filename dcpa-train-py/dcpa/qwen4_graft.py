@@ -33,6 +33,7 @@ hybrid/MoE causal or multimodal LM (specifically targeting `Qwen/Qwen4-35B-A3B-F
 from __future__ import annotations
 
 import contextlib
+import gc
 import hashlib
 import html as _html
 import json
@@ -261,6 +262,318 @@ def parse_layer_indices(spec: str, n_layers: int) -> tuple[int, ...]:
     return valid
 
 
+# ---------------------------------------------------------------------------
+# 1b. FP8 On-the-Fly BF16 Autograd Bridge & PLE CPU Offload (RTX PRO 6000 & A100 80G)
+# ---------------------------------------------------------------------------
+
+_FP8_DTYPES: tuple[torch.dtype, ...] = tuple(
+    dt for dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)) if dt is not None
+)
+
+
+def _is_fp8_dtype(dtype: torch.dtype) -> bool:
+    return dtype in _FP8_DTYPES
+
+
+def quantize_fp8_blockwise(
+    weight: torch.Tensor,
+    *,
+    block_size: tuple[int, int] = (128, 128),
+    fp8_dtype: Optional[torch.dtype] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D+ weight tensor `[..., M, K]` into block-wise FP8 + FP32 `weight_scale_inv`."""
+    if fp8_dtype is None:
+        fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+    if fp8_dtype is None:
+        raise RuntimeError("This PyTorch build does not support `torch.float8_e4m3fn`.")
+    bm, bk = int(block_size[0]), int(block_size[1])
+    M, K = int(weight.shape[-2]), int(weight.shape[-1])
+    lead = weight.shape[:-2]
+    pad_m = (bm - (M % bm)) % bm
+    pad_k = (bk - (K % bk)) % bk
+
+    wf = weight.detach().float()
+    if pad_m or pad_k:
+        wf = F.pad(wf, (0, pad_k, 0, pad_m))
+    sm = (M + pad_m) // bm
+    sk = (K + pad_k) // bk
+    blocks = wf.view(*lead, sm, bm, sk, bk)
+    fp8_max = float(torch.finfo(fp8_dtype).max)
+    amax = blocks.abs().amax(dim=(-3, -1)).clamp_min(1e-12)
+    scale_inv = (amax / fp8_max).to(torch.float32)  # [..., sm, sk]
+    q_blocks = (blocks / scale_inv.unsqueeze(-1).unsqueeze(-3)).clamp(-fp8_max, fp8_max)
+    w_q = q_blocks.reshape(*lead, sm * bm, sk * bk)[..., :M, :K].to(fp8_dtype).contiguous()
+    return w_q, scale_inv.contiguous()
+
+
+def dequantize_fp8_blockwise(
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    block_size: Optional[Sequence[int]] = None,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize a block-scaled (or per-tensor/channel) FP8 weight tensor on the fly."""
+    s = weight_scale_inv.to(device=weight.device, dtype=out_dtype)
+    if s.ndim == 0 or (s.ndim == weight.ndim and all(a in (1, b) for a, b in zip(s.shape, weight.shape))):
+        return weight.to(out_dtype) * s
+
+    M, K = int(weight.shape[-2]), int(weight.shape[-1])
+    sm, sk = int(s.shape[-2]), int(s.shape[-1])
+    bm = int(block_size[0]) if (block_size is not None and len(block_size) >= 2) else max(1, math.ceil(M / max(sm, 1)))
+    bk = int(block_size[1]) if (block_size is not None and len(block_size) >= 2) else max(1, math.ceil(K / max(sk, 1)))
+    lead = weight.shape[:-2]
+
+    if M == sm * bm and K == sk * bk:
+        w_blk = weight.to(out_dtype).view(*lead, sm, bm, sk, bk)
+        s_blk = s.view(*lead, sm, 1, sk, 1)
+        return (w_blk * s_blk).reshape(*lead, M, K)
+
+    s_exp = s.repeat_interleave(bm, dim=-2)[..., :M, :].repeat_interleave(bk, dim=-1)[..., :, :K]
+    return weight.to(out_dtype) * s_exp
+
+
+class FrozenFP8LinearFunction(torch.autograd.Function):
+    """Frozen FP8-stored linear op with on-the-fly BF16 compute for BOTH forward and backward.
+
+    Keeps weights permanently compressed in 1-byte FP8 in VRAM (~50% VRAM vs BF16), while
+    materializing `W_bf16` strictly for ONE layer at a time during forward and backward so
+    frozen-base plugin/episodic training backpropagates cleanly on RTX PRO 6000, H100, and A100!
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        weight_fp8: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        block_size: Optional[tuple[int, int]],
+    ) -> torch.Tensor:
+        ctx.save_for_backward(weight_fp8, weight_scale_inv)
+        ctx.block_size = block_size
+        ctx.in_dtype = x.dtype
+        compute_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        w = dequantize_fp8_blockwise(weight_fp8, weight_scale_inv, block_size, out_dtype=compute_dtype)
+        b = bias.to(device=x.device, dtype=compute_dtype) if bias is not None else None
+        out = F.linear(x.to(dtype=compute_dtype), w, b)
+        return out.to(dtype=x.dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):  # type: ignore[override]
+        weight_fp8, weight_scale_inv = ctx.saved_tensors
+        compute_dtype = grad_out.dtype if grad_out.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        w = dequantize_fp8_blockwise(weight_fp8, weight_scale_inv, ctx.block_size, out_dtype=compute_dtype)
+        grad_x = torch.matmul(grad_out.to(dtype=compute_dtype), w).to(dtype=ctx.in_dtype)
+        return grad_x, None, None, None, None
+
+
+class FrozenFP8Linear(nn.Module):
+    """Drop-in frozen linear layer storing 1-byte FP8 weights + blockwise FP32 scales."""
+
+    def __init__(
+        self,
+        weight_fp8: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        *,
+        block_size: tuple[int, int] = (128, 128),
+    ) -> None:
+        super().__init__()
+        self.out_features = int(weight_fp8.shape[0])
+        self.in_features = int(weight_fp8.shape[1])
+        self.block_size = (int(block_size[0]), int(block_size[1]))
+        self.register_buffer("weight", weight_fp8.detach())
+        self.register_buffer("weight_scale_inv", weight_scale_inv.detach())
+        if bias is not None:
+            self.register_buffer("bias", bias.detach())
+        else:
+            self.bias = None
+
+    @classmethod
+    def from_linear(cls, linear: nn.Linear, *, block_size: tuple[int, int] = (128, 128)) -> "FrozenFP8Linear":
+        w_q, s_inv = quantize_fp8_blockwise(linear.weight.data, block_size=block_size)
+        b = linear.bias.data.clone() if linear.bias is not None else None
+        return cls(w_q, s_inv, b, block_size=block_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return FrozenFP8LinearFunction.apply(x, self.weight, self.weight_scale_inv, self.bias, self.block_size)
+
+
+def patch_fp8_modules_for_frozen_training(hf_model: nn.Module, *, force_all_paths: bool = False) -> int:
+    """Wrap HF `FP8Linear` modules with `FrozenFP8LinearFunction` so `loss.backward()` always works.
+
+    On SM89+ (RTX PRO 6000 / H100), `no_grad` inference still uses the fast native FP8 kernel,
+    while any grad-enabled pass routes cleanly through on-the-fly BF16 dequant without VRAM bloat.
+    """
+    patched = 0
+    for mod in hf_model.modules():
+        if isinstance(mod, FrozenFP8Linear) or getattr(mod, "_dcpa_fp8_patched", False):
+            continue
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, torch.Tensor) or w.ndim != 2 or not _is_fp8_dtype(w.dtype):
+            continue
+        scale = getattr(mod, "weight_scale_inv", None)
+        if scale is None:
+            scale = getattr(mod, "scale_inv", None)
+        if scale is None:
+            scale = getattr(mod, "weight_scale", None)
+        if not isinstance(scale, torch.Tensor):
+            continue
+
+        orig_forward = mod.forward
+        bs_attr = getattr(mod, "block_size", None)
+        block_size = (int(bs_attr[0]), int(bs_attr[1])) if (isinstance(bs_attr, (tuple, list)) and len(bs_attr) >= 2) else None
+
+        def _make_fwd(m: nn.Module, orig_fn: Callable[..., Any], bs: Optional[tuple[int, int]]):
+            def _wrapped_forward(x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+                if (not force_all_paths) and (not torch.is_grad_enabled() or not x.requires_grad) and not args and not kwargs:
+                    return orig_fn(x)
+                sc = getattr(m, "weight_scale_inv", None)
+                if sc is None:
+                    sc = getattr(m, "scale_inv", getattr(m, "weight_scale", None))
+                return FrozenFP8LinearFunction.apply(x, m.weight, sc, getattr(m, "bias", None), bs)
+
+            return _wrapped_forward
+
+        mod.forward = _make_fwd(mod, orig_forward, block_size)  # type: ignore[method-assign]
+        setattr(mod, "_dcpa_fp8_patched", True)
+        patched += 1
+    return patched
+
+
+def recompress_linear_to_frozen_fp8(
+    hf_model: nn.Module,
+    *,
+    min_params: int = 1_000_000,
+    block_size: tuple[int, int] = (128, 128),
+) -> int:
+    """Re-pack large frozen BF16/FP32 `nn.Linear` layers into 1-byte `FrozenFP8Linear` (for A100 80G SM80)."""
+    skip_substrings = ("lm_head", "embed", "router", "visual", "vision", "ple", "ngram", "engram")
+    targets: list[tuple[nn.Module, str, nn.Linear]] = []
+    for full_name, mod in hf_model.named_modules():
+        if not isinstance(mod, nn.Linear) or isinstance(mod, FrozenFP8Linear):
+            continue
+        lname = full_name.lower()
+        if any(s in lname for s in skip_substrings) or lname.endswith(".gate") or lname == "gate":
+            continue
+        if mod.weight.numel() < int(min_params):
+            continue
+        if "." in full_name:
+            parent_name, child_name = full_name.rsplit(".", 1)
+            parent = hf_model.get_submodule(parent_name)
+        else:
+            parent, child_name = hf_model, full_name
+        targets.append((parent, child_name, mod))
+
+    converted = 0
+    for parent, child_name, lin in targets:
+        fp8_mod = FrozenFP8Linear.from_linear(lin, block_size=block_size)
+        setattr(parent, child_name, fp8_mod)
+        converted += 1
+    return converted
+
+
+def _move_tensors_to_device(obj: Any, device: torch.device) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device=device)
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors_to_device(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [_move_tensors_to_device(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_tensors_to_device(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _first_tensor_device(obj: Any) -> Optional[torch.device]:
+    if isinstance(obj, torch.Tensor):
+        return obj.device
+    if isinstance(obj, (tuple, list)):
+        for x in obj:
+            d = _first_tensor_device(x)
+            if d is not None:
+                return d
+    if isinstance(obj, dict):
+        for v in obj.values():
+            d = _first_tensor_device(v)
+            if d is not None:
+                return d
+    return None
+
+
+def pin_ple_tables_to_cpu(hf_model: nn.Module) -> dict[str, Any]:
+    """Pin huge Qwen4 PLE / N-gram / Engram lookup tables to Host CPU RAM (saves 21–41 GB GPU VRAM)."""
+    ple_tokens = ("ple", "engram", "ngram", "per_layer_embed")
+    pinned_names: list[str] = []
+    pinned_bytes = 0
+    pinned_mods: set[int] = set()
+
+    for name, mod in hf_model.named_modules():
+        if not name:
+            continue
+        lname = name.lower()
+        if not any(tok in lname for tok in ple_tokens):
+            continue
+        # Only pin leaf/embedding modules (or modules with direct parameters) to avoid double-wrapping parents
+        direct_params = list(mod.parameters(recurse=False)) + list(mod.buffers(recurse=False))
+        if not direct_params or id(mod) in pinned_mods or getattr(mod, "_dcpa_cpu_pinned", False):
+            continue
+        mod_bytes = sum(t.numel() * t.element_size() for t in direct_params)
+        mod.to(device="cpu")
+        pinned_bytes += mod_bytes
+        pinned_names.append(name)
+        pinned_mods.add(id(mod))
+
+        orig_fwd = mod.forward
+
+        def _make_cpu_bridge(fn: Callable[..., Any]):
+            def _cpu_fwd(*args: Any, **kwargs: Any) -> Any:
+                src_dev = _first_tensor_device(args) or _first_tensor_device(kwargs)
+                cpu_dev = torch.device("cpu")
+                c_args = _move_tensors_to_device(args, cpu_dev)
+                c_kwargs = _move_tensors_to_device(kwargs, cpu_dev)
+                out = fn(*c_args, **c_kwargs)
+                if src_dev is not None and src_dev.type != "cpu":
+                    out = _move_tensors_to_device(out, src_dev)
+                return out
+
+            return _cpu_fwd
+
+        mod.forward = _make_cpu_bridge(orig_fwd)  # type: ignore[method-assign]
+        setattr(mod, "_dcpa_cpu_pinned", True)
+
+    if pinned_names and torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
+    return {
+        "pinned_modules": len(pinned_names),
+        "freed_gb": float(pinned_bytes) / float(1024**3),
+        "names_sample": pinned_names[:6],
+    }
+
+
+def _move_non_pinned_to_device(hf_model: nn.Module, target_device: torch.device) -> None:
+    """Move all parameters/buffers to `target_device` EXCEPT modules pinned to CPU (`_dcpa_cpu_pinned`)."""
+    pinned_ids: set[int] = set()
+    for mod in hf_model.modules():
+        if getattr(mod, "_dcpa_cpu_pinned", False):
+            for p in mod.parameters(recurse=True):
+                pinned_ids.add(id(p))
+            for b in mod.buffers(recurse=True):
+                pinned_ids.add(id(b))
+
+    for mod in hf_model.modules():
+        if getattr(mod, "_dcpa_cpu_pinned", False):
+            continue
+        for p_name, p in list(mod._parameters.items()):
+            if p is not None and id(p) not in pinned_ids and p.device != target_device:
+                mod._parameters[p_name] = nn.Parameter(p.data.to(target_device), requires_grad=p.requires_grad)
+        for b_name, b in list(mod._buffers.items()):
+            if b is not None and id(b) not in pinned_ids and b.device != target_device:
+                mod._buffers[b_name] = b.to(target_device)
+
+
 def load_hf_qwen4_model(
     model_path_or_id: str,
     *,
@@ -268,13 +581,56 @@ def load_hf_qwen4_model(
     torch_dtype: torch.dtype = torch.bfloat16,
     load_in_4bit: bool = False,
     dequantize_fp8: bool = False,
+    fp8_autograd_bridge: bool = True,
+    offload_ple_to_cpu: str | bool = "auto",
+    recompress_fp8_on_sm80: str | bool = "auto",
     trust_remote_code: bool = True,
 ) -> tuple[nn.Module, Any]:
-    """Load `Qwen/Qwen4-35B-A3B-FP8` (or Qwen3.5 / standard HF causal LM) + processor/tokenizer."""
+    """Load `Qwen/Qwen4-35B-A3B-FP8` (or Qwen3.5 / standard HF causal LM) + tokenizer.
+
+    Hardware-aware optimizations:
+      - **RTX PRO 6000 (96GB SM120) / H100 (80GB SM90)**: Loads native FP8 directly onto GPU and
+        wraps every `FP8Linear` with `FrozenFP8LinearFunction` so `loss.backward()` works cleanly
+        without expanding FP8 weights to 114 GB BF16.
+      - **A100 (80GB SM80)**: Detects SM < 8.9 on FP8 checkpoints (`recompress_fp8_on_sm80="auto"`),
+        stages unpack cleanly on High-RAM CPU, re-packs large frozen linears into 1-byte
+        `FrozenFP8Linear`, pins PLE/N-gram tables to CPU RAM, and moves all 40 layers to `cuda:0`
+        (~48 GB VRAM total using native A100 BF16 Tensor Cores!).
+    """
     import transformers
 
+    has_cuda = torch.cuda.is_available()
+    cc = torch.cuda.get_device_capability(0) if has_cuda else (0, 0)
+    vram_gb = (torch.cuda.get_device_properties(0).total_memory / float(1024**3)) if has_cuda else 0.0
+    is_sm89_plus = bool(has_cuda and (cc[0] > 8 or (cc[0] == 8 and cc[1] >= 9)))
+
+    # Inspect config cleanly to detect pre-quantized FineGrainedFP8 checkpoints
+    is_fp8_repo = False
+    try:
+        cfg_probe = transformers.AutoConfig.from_pretrained(model_path_or_id, trust_remote_code=trust_remote_code)
+        qcfg = getattr(cfg_probe, "quantization_config", None)
+        q_meth = qcfg.get("quant_method", "") if isinstance(qcfg, dict) else getattr(qcfg, "quant_method", "")
+        is_fp8_repo = "fp8" in str(q_meth).lower()
+    except Exception:
+        is_fp8_repo = "fp8" in str(model_path_or_id).lower()
+
+    use_a100_recompress = bool(
+        has_cuda
+        and (not is_sm89_plus)
+        and is_fp8_repo
+        and (not load_in_4bit)
+        and (not dequantize_fp8)
+        and (recompress_fp8_on_sm80 is True or recompress_fp8_on_sm80 == "auto")
+    )
+    want_ple_cpu = bool(
+        offload_ple_to_cpu is True
+        or (offload_ple_to_cpu == "auto" and has_cuda and vram_gb < 88.0)
+        or use_a100_recompress
+    )
+
     kwargs: dict[str, Any] = {
-        "device_map": device_map,
+        "device_map": "cpu" if use_a100_recompress else device_map,
+        "low_cpu_mem_usage": True,
         "trust_remote_code": trust_remote_code,
     }
     if load_in_4bit:
@@ -286,13 +642,25 @@ def load_hf_qwen4_model(
             bnb_4bit_compute_dtype=torch_dtype,
             bnb_4bit_use_double_quant=True,
         )
-    elif dequantize_fp8 and hasattr(transformers, "FineGrainedFP8Config"):
+    elif (dequantize_fp8 or use_a100_recompress) and hasattr(transformers, "FineGrainedFP8Config"):
         kwargs["quantization_config"] = transformers.FineGrainedFP8Config(dequantize=True)
         kwargs["dtype"] = torch_dtype
     else:
         kwargs["dtype"] = torch_dtype
 
-    # Try AutoModelForMultimodalLM (canonical for Qwen4-35B-A3B) -> AutoModelForImageTextToText -> AutoModelForCausalLM
+    if use_a100_recompress:
+        print(
+            f"[Loader: A100 SM{cc[0]}{cc[1]} ({vram_gb:.0f}GB)] FP8 checkpoint detected on SM<8.9 GPU -> "
+            f"staging via High-RAM CPU -> FrozenFP8Linear (1B/param) + PLE CPU pin -> cuda:0!",
+            flush=True,
+        )
+    elif has_cuda:
+        print(
+            f"[Loader: SM{cc[0]}{cc[1]} ({vram_gb:.0f}GB)] native_fp8={is_sm89_plus and is_fp8_repo} "
+            f"| fp8_autograd_bridge={fp8_autograd_bridge} | offload_ple_to_cpu={want_ple_cpu}",
+            flush=True,
+        )
+
     loaders = [
         getattr(transformers, name, None)
         for name in ("AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModelForCausalLM")
@@ -306,7 +674,6 @@ def load_hf_qwen4_model(
             try:
                 model = loader.from_pretrained(model_path_or_id, **kwargs)
             except TypeError:
-                # Older transformers uses `torch_dtype` instead of `dtype`
                 if "dtype" in kwargs:
                     k2 = dict(kwargs)
                     k2["torch_dtype"] = k2.pop("dtype")
@@ -321,7 +688,37 @@ def load_hf_qwen4_model(
     if model is None:
         raise RuntimeError(f"Failed to load {model_path_or_id!r} with {loaders}: {last_err}")
 
-    # Load tokenizer (prefer AutoTokenizer for pure-text fast path; fall back to AutoProcessor.tokenizer)
+    if use_a100_recompress:
+        n_recomp = recompress_linear_to_frozen_fp8(model)
+        ple_info = pin_ple_tables_to_cpu(model)
+        _move_non_pinned_to_device(model, torch.device("cuda:0"))
+        gc.collect()
+        torch.cuda.empty_cache()
+        alloc_gb = torch.cuda.memory_allocated(0) / float(1024**3)
+        print(
+            f"[Loader: A100 SM80 Ready] recompressed_fp8_linears={n_recomp} "
+            f"| ple_cpu_pinned={ple_info['pinned_modules']} ({ple_info['freed_gb']:.1f}GB) "
+            f"| gpu_allocated={alloc_gb:.1f}GB",
+            flush=True,
+        )
+    else:
+        if want_ple_cpu:
+            ple_info = pin_ple_tables_to_cpu(model)
+            if ple_info["pinned_modules"] > 0:
+                print(
+                    f"[Loader] Pinned {ple_info['pinned_modules']} PLE/N-gram tables to CPU RAM "
+                    f"(freed {ple_info['freed_gb']:.1f} GB GPU VRAM)",
+                    flush=True,
+                )
+        if fp8_autograd_bridge:
+            n_patched = patch_fp8_modules_for_frozen_training(model, force_all_paths=not is_sm89_plus)
+            if n_patched > 0:
+                print(
+                    f"[Loader] Installed FrozenFP8LinearFunction autograd bridge on {n_patched} FP8Linear modules "
+                    f"(exact BF16 backward with 1B/param FP8 VRAM storage!)",
+                    flush=True,
+                )
+
     tok = None
     try:
         tok = transformers.AutoTokenizer.from_pretrained(model_path_or_id, trust_remote_code=trust_remote_code)
@@ -2368,6 +2765,13 @@ __all__ = [
     "GlassBoxSession",
     "find_decoder_layers",
     "parse_layer_indices",
+    "quantize_fp8_blockwise",
+    "dequantize_fp8_blockwise",
+    "FrozenFP8LinearFunction",
+    "FrozenFP8Linear",
+    "patch_fp8_modules_for_frozen_training",
+    "recompress_linear_to_frozen_fp8",
+    "pin_ple_tables_to_cpu",
     "load_hf_qwen4_model",
     "compute_true_sparse_plugin_residual",
     "save_qwen4_plugin_safetensors",

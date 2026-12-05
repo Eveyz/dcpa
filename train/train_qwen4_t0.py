@@ -215,13 +215,29 @@ def task_download(args: argparse.Namespace) -> None:
     print(f"[Download] Done in {dt / 60.0:.1f} min | Total size: {size_gb:.2f} GB | Path: {local_path}", flush=True)
 
 
-def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
-    model, tok = load_hf_qwen4_model(
+def _parse_tri_mode(val: str) -> str | bool:
+    s = str(val).strip().lower()
+    if s in ("always", "true", "1", "yes"):
+        return True
+    if s in ("never", "false", "0", "no"):
+        return False
+    return "auto"
+
+
+def _load_model_from_args(args: argparse.Namespace) -> tuple[nn.Module, Any]:
+    return load_hf_qwen4_model(
         args.model_path,
         device_map=args.device_map,
         load_in_4bit=args.load_in_4bit,
         dequantize_fp8=args.dequantize_fp8,
+        fp8_autograd_bridge=not bool(args.no_fp8_autograd_bridge),
+        offload_ple_to_cpu=_parse_tri_mode(args.offload_ple_cpu),
+        recompress_fp8_on_sm80=_parse_tri_mode(args.recompress_fp8_sm80),
     )
+
+
+def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
+    model, tok = _load_model_from_args(args)
     wrapper = DCPA_Qwen4_GraftWrapper(
         model,
         model_id=args.model_id or str(args.model_path),
@@ -513,12 +529,7 @@ def run_episodic_graft_loop(
 
 def task_episodic_graft(args: argparse.Namespace) -> None:
     """Tier-2: Train zero-init Midpoint `Qwen4EpisodicSlotBank` onto 100% frozen Qwen4-35B."""
-    model, tok = load_hf_qwen4_model(
-        args.model_path,
-        device_map=args.device_map,
-        load_in_4bit=args.load_in_4bit,
-        dequantize_fp8=args.dequantize_fp8,
-    )
+    model, tok = _load_model_from_args(args)
     wrapper = DCPA_Qwen4_GraftWrapper(
         model,
         model_id=args.model_id or str(args.model_path),
@@ -574,12 +585,7 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
 
 def task_eval_demo(args: argparse.Namespace) -> None:
     """Before/after evaluation + Glass-Box Heartbeat HTML report."""
-    model, tok = load_hf_qwen4_model(
-        args.model_path,
-        device_map=args.device_map,
-        load_in_4bit=args.load_in_4bit,
-        dequantize_fp8=args.dequantize_fp8,
-    )
+    model, tok = _load_model_from_args(args)
     wrapper = DCPA_Qwen4_GraftWrapper(
         model,
         model_id=args.model_id or str(args.model_path),
@@ -811,6 +817,9 @@ def main() -> None:
     ap.add_argument("--device-map", type=str, default="auto")
     ap.add_argument("--load-in-4bit", action="store_true")
     ap.add_argument("--dequantize-fp8", action="store_true")
+    ap.add_argument("--no-fp8-autograd-bridge", action="store_true", help="Disable on-the-fly BF16 backward bridge for FP8Linear")
+    ap.add_argument("--offload-ple-cpu", choices=("auto", "always", "never"), default="auto", help="Pin 20.5B PLE/N-gram tables to Host CPU RAM (auto on <88GB GPUs)")
+    ap.add_argument("--recompress-fp8-sm80", choices=("auto", "always", "never"), default="auto", help="On SM<8.9 (A100 80G), stage FP8 unpack on CPU -> FrozenFP8Linear + PLE CPU pin -> GPU")
     ap.add_argument("--no-bf16", action="store_true")
     ap.add_argument("--save-fp32", action="store_true")
     ap.add_argument("--report-json", type=str, default=None)

@@ -1373,8 +1373,8 @@ def _populate_v3_flat_domain(
                     ("bigcode/commitpackft", 0.05),
                     ("nvidia/OpenCodeReasoning-2", 0.16),
                     ("nvidia/OpenCodeReasoning", 0.09),
-                    ("tokyotech-llm/swallow-code-v2", 0.58),
-                    ("HuggingFaceTB/smollm-corpus:python-edu", 1.00),
+                    ("HuggingFaceTB/smollm-corpus:python-edu", 0.55),
+                    ("tokyotech-llm/swallow-code-v2", 1.00),
                 ),
             }
             source_plan = v3_plan_by_lang.get(lang_id, ())
@@ -2013,6 +2013,11 @@ def build_corpus(
                                 fm.seek(off)
                                 msk_b = fm.read(rlen)
                             _emit_doc(acc, doc_b, sid, depth, msk_b)
+                    # Free each domain's spool files immediately after merging so 96 GB merges fit 225 GB Colab NVMe!
+                    sp_bin.unlink(missing_ok=True)
+                    sp_rec.unlink(missing_ok=True)
+                    if sp_msk is not None:
+                        sp_msk.unlink(missing_ok=True)
                     total_b = acc.train_bytes + acc.val_bytes
                     total_d = acc.train_docs + acc.val_docs
                     avg_len = (total_b / total_d) if total_d > 0 else 0.0

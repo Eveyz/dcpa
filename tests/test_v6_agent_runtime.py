@@ -345,3 +345,27 @@ def test_eval_agent_50_task_benchmark_and_rl_grpo_rft_backward(tmp_path: Path, m
         assert rep["updates_applied"] >= 2
         assert (rl_out / "ckpt_latest.pt").is_file()
         assert float((m_rl.embed.weight.detach() - w_before).abs().max().item()) > 0.0
+
+
+def test_drive_fuse_inplace_copy_preserves_inode_no_orphans(tmp_path: Path):
+    """Regression test: Google Drive FUSE saves MUST overwrite in-place (same inode) to prevent MyDrive root orphans."""
+    from train.train_v6 import _atomic_copy_with_retry, _is_drive_fuse_path
+
+    assert _is_drive_fuse_path(Path("/content/drive/MyDrive/dcpa_v6/runs/pretrain_500m_en/ckpt_latest.pt"))
+    assert not _is_drive_fuse_path(tmp_path / "ckpt_latest.pt")
+
+    src1 = tmp_path / "stage1.pt"
+    src2 = tmp_path / "stage2.pt"
+    dst = tmp_path / "ckpt_latest.pt"
+    src1.write_bytes(b"first-checkpoint-payload")
+    src2.write_bytes(b"second-checkpoint-payload-updated")
+
+    _atomic_copy_with_retry(src1, dst, force_inplace=True)
+    ino_before = dst.stat().st_ino
+    assert dst.read_bytes() == b"first-checkpoint-payload"
+
+    _atomic_copy_with_retry(src2, dst, force_inplace=True)
+    ino_after = dst.stat().st_ino
+    assert ino_after == ino_before, "In-place Drive FUSE copy must preserve inode (same Drive File ID)!"
+    assert dst.read_bytes() == b"second-checkpoint-payload-updated"
+    assert not (tmp_path / ".ckpt_latest.pt.tmp").exists()

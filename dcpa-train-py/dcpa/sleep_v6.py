@@ -179,10 +179,13 @@ class SleepReplayRing:
         if p is None:
             return None
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".jsonl.tmp")
         payload = "".join(ep.to_json_line() + "\n" for ep in self.episodes)
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, p)
+        if str(p).startswith(("/content/drive", "/mnt/gdrive")):
+            p.write_text(payload, encoding="utf-8")
+        else:
+            tmp = p.with_suffix(".jsonl.tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, p)
         return p
 
     def _evict_if_needed(self) -> int:
@@ -1247,14 +1250,28 @@ def save_plugin_pack_safetensors(
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
 
-    tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
-    try:
-        save_file(tensors, str(tmp_p), metadata=meta)
-        os.replace(tmp_p, out_p)
-    except Exception:
-        if tmp_p.exists():
-            tmp_p.unlink(missing_ok=True)
-        raise
+    if str(out_p).startswith(("/content/drive", "/mnt/gdrive")):
+        import shutil
+        import tempfile
+
+        stage_p = Path(tempfile.gettempdir()) / f".{out_p.name}.stage.{os.getpid()}"
+        try:
+            save_file(tensors, str(stage_p), metadata=meta)
+            with stage_p.open("rb") as f_in, out_p.open("wb") as f_out:
+                shutil.copyfileobj(f_in, f_out, length=4 * 1024 * 1024)
+                f_out.flush()
+                os.fsync(f_out.fileno())
+        finally:
+            stage_p.unlink(missing_ok=True)
+    else:
+        tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
+        try:
+            save_file(tensors, str(tmp_p), metadata=meta)
+            os.replace(tmp_p, out_p)
+        except Exception:
+            if tmp_p.exists():
+                tmp_p.unlink(missing_ok=True)
+            raise
     return out_p
 
 

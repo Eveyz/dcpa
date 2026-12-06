@@ -178,20 +178,47 @@ def compile_v6_submodules(model: DCPAModelV6) -> None:
         model.coda[i] = torch.compile(model.coda[i], dynamic=False)  # type: ignore[assignment]
 
 
-def _atomic_copy_with_retry(src_local: Path, dst_final: Path, *, retries: int = 3) -> None:
-    """Copy a local NVMe staged file onto `dst_final` (e.g. Google Drive FUSE) with atomic rename & retries."""
+def _is_drive_fuse_path(path: Path) -> bool:
+    """Detect Google Drive FUSE mounts where `os.replace` unparents old files into MyDrive root!"""
+    s = str(path)
+    return s.startswith(("/content/drive", "/mnt/gdrive"))
+
+
+def _atomic_copy_with_retry(
+    src_local: Path,
+    dst_final: Path,
+    *,
+    retries: int = 3,
+    force_inplace: Optional[bool] = None,
+) -> None:
+    """Copy a local NVMe staged file onto `dst_final` with FUSE-safe in-place overwrite & retries.
+
+    IMPORTANT (Google Drive FUSE bug):
+      Calling `os.replace(tmp, dst)` over an existing file on Colab's Google Drive FUSE mount
+      creates a new Drive File ID and *unparents* the previous file instead of deleting it, dumping
+      duplicate multi-GB `ckpt_latest.pt` / `config.json` orphans directly into `My Drive` root!
+      When targeting Drive FUSE, we open `dst_final` in-place (`"wb"`) to update the SAME File ID
+      with zero orphans; on local POSIX filesystems we keep atomic `tmp + os.replace`.
+    """
+    use_inplace = _is_drive_fuse_path(dst_final) if force_inplace is None else bool(force_inplace)
     dst_tmp = dst_final.with_name(f".{dst_final.name}.tmp")
     last_exc: Optional[BaseException] = None
     for attempt in range(1, max(1, int(retries)) + 1):
         try:
             dst_final.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src_local, dst_tmp)
-            os.replace(dst_tmp, dst_final)
+            if use_inplace:
+                with src_local.open("rb") as f_in, dst_final.open("wb") as f_out:
+                    shutil.copyfileobj(f_in, f_out, length=4 * 1024 * 1024)
+                    f_out.flush()
+                    os.fsync(f_out.fileno())
+            else:
+                shutil.copyfile(src_local, dst_tmp)
+                os.replace(dst_tmp, dst_final)
             return
         except OSError as exc:
             last_exc = exc
             try:
-                if dst_tmp.exists():
+                if (not use_inplace) and dst_tmp.exists():
                     dst_tmp.unlink()
             except OSError:
                 pass
@@ -230,10 +257,12 @@ def save_checkpoint(
     try:
         torch.save(payload, local_stage)
         _atomic_copy_with_retry(local_stage, ckpt_path, retries=3)
-        cfg_tmp = stage_dir / f"dcpa_v6_cfg_{os.getpid()}.json"
-        cfg.save_json(cfg_tmp)
-        _atomic_copy_with_retry(cfg_tmp, out_dir / "config.json", retries=2)
-        cfg_tmp.unlink(missing_ok=True)
+        cfg_dst = out_dir / "config.json"
+        if (not cfg_dst.is_file()) or (tag == "final"):
+            cfg_tmp = stage_dir / f"dcpa_v6_cfg_{os.getpid()}.json"
+            cfg.save_json(cfg_tmp)
+            _atomic_copy_with_retry(cfg_tmp, cfg_dst, retries=2)
+            cfg_tmp.unlink(missing_ok=True)
     except OSError as exc:
         if strict:
             raise

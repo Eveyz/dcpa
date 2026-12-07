@@ -1364,6 +1364,13 @@ def _populate_v3_flat_domain(
                     ("HuggingFaceH4/stack-exchange-preferences", 0.11),
                     ("HuggingFaceFW/fineweb-edu", 1.00),
                 ),
+                1: (
+                    ("opencsg/chinese-cosmopedia", 0.20),
+                    ("opencsg/chinese-fineweb-edu-v2", 0.35),
+                    ("opencsg/Fineweb-Edu-Chinese-V2.1", 0.25),
+                    ("epfml/FineWeb2-HQ", 1.00),
+                    ("BAAI/CCI3-HQ", 1.00),
+                ),
                 2: (
                     ("nvidia/OpenMathInstruct-2", 0.36),
                     ("HuggingFaceTB/finemath", 0.42),
@@ -1375,6 +1382,11 @@ def _populate_v3_flat_domain(
                     ("nvidia/OpenCodeReasoning", 0.09),
                     ("HuggingFaceTB/smollm-corpus:python-edu", 0.55),
                     ("tokyotech-llm/swallow-code-v2", 1.00),
+                ),
+                4: (),
+                5: (
+                    ("nvidia/Nemotron-CC-Code-v1", 0.50),
+                    ("bigcode/the-stack-smol-xl", 1.00),
                 ),
             }
             source_plan = v3_plan_by_lang.get(lang_id, ())

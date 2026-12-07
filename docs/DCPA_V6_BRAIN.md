@@ -61,6 +61,11 @@ LocalByteDecoder (W_byte=32 SDPA, weight-tied) ──► Next-byte logits
 | **`v6_48m`** | **53M Flagship** | **`3L + Ep + 2L×4 + 3L`**, `D=512, E=8` | **`53.12M`** | **`21.27M`** (`40.0%`) | **`8L → 14L`** | `264K` (`256×192`) | **`4.57 MB`** |
 | **`v6_200m`** | **200M Scale-Up** | **`3L + Ep + 3L×4 + 3L`**, `D=768, E=16 (Top-2→3)` | **`210.16M`** | **`64.18M`** (`30.5%`) | **`9L → 18L`** | `494K` (`512×256`) | **`7.84 MB`** |
 | **`v6_500m`** | **500M Entry Flagship** | **`4L + Ep + 4L×4 + 4L`** (`3:1`), `D=1024, E=16 (Top-2→3)` | **`510.71M`** | **`153.87M`** (`30.1%`) | **`12L → 24L`** | `659K` (`512×256`) | **`11.82 MB`** |
+| **`v6_3b`** | **3B Desktop / 1-Node** | **`4L + Ep + 4L×4 + 4L`** (`3:1`), `D=2048, GQA 4:1, E=32 (2→3), W=256` | **`3.04B`** | **`517M`** (`17.0%`) | **`12L → 24L`** | `1.84M` (`768×384`) | **`26.4 MB`** (`23.1 MB` bf16) |
+| **`v6_7b`** | **7B Cloud Pro** | **`8L + Ep + 4L×4 + 4L`** (`3:1`), `D=2560, GQA 4:1, E=32 (2→3), W=512` | **`6.98B`** | **`1.13B`** (`16.2%`) | **`16L → 28L`** | `3.28M` (`1024×512`) | **`48.1 MB`** (`38.7 MB` bf16) |
+| **`v6_35b`** | **35B Frontier Ultra** | **`8L + Ep + 4L×4 + 8L`** (`3:1`), `D=4096, GQA 4:1, E=64 (3→4), W=1024` | **`35.26B`** | **`3.73B`** (`10.6%`) | **`20L → 32L`** | `5.25M` (`2048×512`) | **`120.1 MB`** (`87.3 MB` bf16) |
+
+*(Full 3B / 7B / 35B data budgets, multi-stage mixes, cluster topologies, and launch commands: [DCPA_SCALING_3B_7B_35B.md](DCPA_SCALING_3B_7B_35B.md).)*
 
 *(Backward-compatible alias `v6_48m_ouro` maps identically to canonical `v6_48m`; legacy `v6_48m_loop` stays intact for TBPTT+Top-0 reference.)*
 

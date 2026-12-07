@@ -68,7 +68,7 @@ def _make_batch(P: int, T: int, seed: int = 123, two_docs: bool = True) -> Stati
 
 def test_v6_presets_and_yaml_configs():
     yaml_files = sorted((_REPO_ROOT / "configs" / "v6").glob("*.yaml"))
-    assert len(yaml_files) == 8
+    assert len(yaml_files) == 11
     for yf in yaml_files:
         cfg, raw = load_v6_config_from_yaml(yf)
         assert raw["schema_version"] == 6
@@ -769,3 +769,82 @@ def test_train_v6_smoke_chat_and_two_rank_gloo_ddp(tmp_path):
     assert "world=2" in res2.stdout
     assert "val_ep_ow_bpb=0.0000" not in res2.stdout
     assert (out_ddp / "ckpt_final.pt").is_file()
+
+
+def test_gqa_swa_batch_vs_streaming_parity_and_readonly():
+    """Verify GQA SWA (`swa_kv_heads < n_heads`) preserves <1e-4 batch<->stream parity & 4x smaller KV ring."""
+    torch.manual_seed(123)
+    base = DCPAV6Config.v6_micro()
+    cfg_gqa = DCPAV6Config(**{**base.to_dict(), "n_heads": 8, "swa_kv_heads": 2})
+    cfg_mha = DCPAV6Config(**{**base.to_dict(), "n_heads": 8, "swa_kv_heads": None})
+    assert cfg_gqa.arch_fingerprint() != cfg_mha.arch_fingerprint()
+
+    model = DCPAModelV6(cfg_gqa).eval()
+    st_gqa = model.init_stream_state(batch_size=1, think_steps=2)
+    st_mha = DCPAModelV6(cfg_mha).eval().init_stream_state(batch_size=1, think_steps=2)
+    assert st_gqa.state_bytes() < st_mha.state_bytes()
+
+    batch = _make_batch(P=1, T=cfg_gqa.grid_bytes, seed=55, two_docs=False)
+    with torch.no_grad():
+        out_batch = model(batch, loop_steps=2)
+        logits_b = out_batch.byte_logits[0]
+
+        st = model.init_stream_state(batch_size=1, think_steps=2)
+        stream_logits = []
+        for t in range(cfg_gqa.grid_bytes):
+            lg, st = model.step_streaming_predict(st)
+            stream_logits.append(lg[0])
+            _, st = model.step_streaming_absorb(
+                batch.x_bytes[:, t].long(), st, think_steps=2, auto_ponder=False
+            )
+        logits_s = torch.stack(stream_logits, dim=0)
+        max_diff = (logits_b - logits_s).abs().max().item()
+        assert max_diff < 1e-4, f"GQA SWA batch vs stream mismatch: {max_diff}"
+
+        # Also exercise read-only `--auto-ponder` path on GQA SWA without error or NaN
+        lg_p, st_p = model.step_streaming_predict(st)
+        _, st_p = model.step_streaming_absorb(
+            torch.tensor([65], dtype=torch.long), st_p, think_steps=2, auto_ponder=True, ponder_max_steps=4
+        )
+        assert torch.isfinite(lg_p).all()
+
+
+def test_scaling_presets_3b_7b_35b_yaml_meta_and_corpus_profiles(tmp_path: Path):
+    """Verify v6_3b / v6_7b / v6_35b presets, YAML round-trip, meta footprints, O(1) states, and corpus profiles."""
+    from data.prepare_vast_corpus import build_job_plan
+    from train.train_v6 import V6_PRESETS, load_v6_config_from_yaml
+
+    specs = [
+        ("v6_3b", "configs/v6/dcpa_v6_3b.yaml", "v6_3b_bilingual_450g", (2.9e9, 3.2e9), (0.45e9, 0.65e9), 30.0),
+        ("v6_7b", "configs/v6/dcpa_v6_7b.yaml", "v6_7b_bilingual_1t", (6.7e9, 7.3e9), (1.00e9, 1.30e9), 45.0),
+        ("v6_35b", "configs/v6/dcpa_v6_35b.yaml", "v6_35b_bilingual_4t", (33.5e9, 36.5e9), (3.30e9, 4.10e9), 95.0),
+    ]
+    for preset_name, yaml_rel, prof_name, tot_rng, act_rng, max_bf16_state_mb in specs:
+        assert preset_name in V6_PRESETS
+        cfg_p = V6_PRESETS[preset_name]()
+        cfg_y, raw = load_v6_config_from_yaml(_REPO_ROOT / yaml_rel)
+        assert cfg_y.target_patch_rate == pytest.approx(cfg_p.target_patch_rate, abs=1e-6)
+        assert {k: v for k, v in cfg_y.to_dict().items() if k != "target_patch_rate"} == {
+            k: v for k, v in cfg_p.to_dict().items() if k != "target_patch_rate"
+        }, f"YAML mismatch for {preset_name}"
+        assert cfg_y.arch_fingerprint() == cfg_p.arch_fingerprint()
+        assert raw["data"]["corpus_profile"] == prof_name
+        assert cfg_p.swa_kv_heads is not None and cfg_p.n_heads // cfg_p.swa_kv_heads == 4
+        assert cfg_p.grid_segs == 6 * cfg_p.swa_window
+
+        with torch.device("meta"):
+            m = DCPAModelV6(cfg_p)
+            p = m.count_parameters()
+            st_bf16_mb = m.init_stream_state(1, device=torch.device("meta"), dtype=torch.bfloat16).state_bytes() / (
+                1024.0 * 1024.0
+            )
+        assert tot_rng[0] <= p["trainable_total"] <= tot_rng[1], f"{preset_name} total={p['trainable_total']}"
+        assert act_rng[0] <= p["active_avg_per_patch"] <= act_rng[1], f"{preset_name} active={p['active_avg_per_patch']}"
+        assert st_bf16_mb <= max_bf16_state_mb, f"{preset_name} bf16 state={st_bf16_mb:.1f} MB"
+
+        assert prof_name in CORPUS_PROFILES
+        prof = CORPUS_PROFILES[prof_name]
+        assert prof.domains == "0,1,2,3,4,5" and prof.corpus_loss_mask is False and prof.flagship_500m_mix is True
+        plan = build_job_plan(tmp_path / preset_name, prof)
+        assert len(plan) >= 8
+

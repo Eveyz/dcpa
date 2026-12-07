@@ -451,6 +451,90 @@ PROFILES: dict[str, DataProfileSpec] = {
         corpus_loss_mask=False,
         flagship_500m_mix=True,
     ),
+    "v6_3b_bilingual_450g": DataProfileSpec(
+        name="v6_3b_bilingual_450g",
+        description=(
+            "DCPA v6 3B (3.04B / 517M active) Lean-Production 6-domain bilingual corpus (~450 GB unique text: "
+            "~408 GB pretrain [EN+ZH+Formal/Math+Python+SQL+JS] + ~36 GB 7-shard WSD cap_data + 5 GB SFT; "
+            "~112B unique / ~200B seen BPE-equiv tokens @ 1.8 ep on 8xH100; pretrain omits .loss_mask.bin)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=950.0,
+        stem_upgrade=True,
+        corpus_workers=6,
+        cap_reasoning_mb=7200.0,
+        cap_instruct_mb=5000.0,
+        cap_writing_mb=4800.0,
+        cap_toolcall_mb=2400.0,
+        sft_train_mb=5000.0,
+        sft_val_mb=64.0,
+        min_free_gb=650.0,
+        cognitive_v2=True,
+        cap_code_mb=7200.0,
+        cap_brain_stress_mb=5000.0,
+        cap_agent_long_mb=4800.0,
+        v3_flat=True,
+        domains="0,1,2,3,4,5",
+        en_chat_sft=False,
+        corpus_loss_mask=False,
+        flagship_500m_mix=True,
+    ),
+    "v6_7b_bilingual_1t": DataProfileSpec(
+        name="v6_7b_bilingual_1t",
+        description=(
+            "DCPA v6 7B (6.98B / 1.13B active) Cloud-Pro 6-domain bilingual corpus (~1.05 TB unique text: "
+            "~960 GB pretrain [EN+ZH+Formal/Math+Python+SQL+JS] + ~78 GB 7-shard WSD cap_data + 10 GB SFT; "
+            "~260B unique / ~500B seen BPE-equiv tokens @ 2.0 ep on 16xH100; pretrain omits .loss_mask.bin)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=2240.0,
+        stem_upgrade=True,
+        corpus_workers=6,
+        cap_reasoning_mb=16000.0,
+        cap_instruct_mb=10000.0,
+        cap_writing_mb=10000.0,
+        cap_toolcall_mb=6000.0,
+        sft_train_mb=10000.0,
+        sft_val_mb=128.0,
+        min_free_gb=1500.0,
+        cognitive_v2=True,
+        cap_code_mb=16000.0,
+        cap_brain_stress_mb=10000.0,
+        cap_agent_long_mb=10000.0,
+        v3_flat=True,
+        domains="0,1,2,3,4,5",
+        en_chat_sft=False,
+        corpus_loss_mask=False,
+        flagship_500m_mix=True,
+    ),
+    "v6_35b_bilingual_4t": DataProfileSpec(
+        name="v6_35b_bilingual_4t",
+        description=(
+            "DCPA v6 35B (35.26B / 3.73B active) Frontier Ultra 6-domain bilingual corpus (~4.0 TB unique text: "
+            "~3.75 TB pretrain [EN+ZH+Formal/Math+Python+SQL+JS] + ~210 GB 7-shard WSD cap_data + 25 GB SFT; "
+            "~1.0T unique / ~2.0T seen BPE-equiv tokens @ 2.0 ep on 64xH100/B200; pretrain omits .loss_mask.bin)."
+        ),
+        smoke_quota=False,
+        corpus_scale_factor=8750.0,
+        stem_upgrade=True,
+        corpus_workers=6,
+        cap_reasoning_mb=44000.0,
+        cap_instruct_mb=26000.0,
+        cap_writing_mb=24000.0,
+        cap_toolcall_mb=16000.0,
+        sft_train_mb=25000.0,
+        sft_val_mb=256.0,
+        min_free_gb=5500.0,
+        cognitive_v2=True,
+        cap_code_mb=44000.0,
+        cap_brain_stress_mb=28000.0,
+        cap_agent_long_mb=28000.0,
+        v3_flat=True,
+        domains="0,1,2,3,4,5",
+        en_chat_sft=False,
+        corpus_loss_mask=False,
+        flagship_500m_mix=True,
+    ),
 }
 
 

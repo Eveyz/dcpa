@@ -33,17 +33,23 @@ class CausalSlidingWindowAttn(nn.Module):
         window_size: int,
         rope_theta: float = 10000.0,
         eps: float = 1e-6,
+        n_kv_heads: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
+        self.n_kv_heads = self.n_heads if n_kv_heads is None else int(n_kv_heads)
+        if self.n_kv_heads < 1 or self.n_kv_heads > self.n_heads or (self.n_heads % self.n_kv_heads) != 0:
+            raise ValueError(f"n_kv_heads={self.n_kv_heads} must divide n_heads={self.n_heads}")
+        self.n_kv_groups = self.n_heads // self.n_kv_heads
         self.d_head = self.d_model // self.n_heads
+        self.kv_dim = self.n_kv_heads * self.d_head
         self.window_size = int(window_size)
         self.rope_theta = float(rope_theta)
         self.eps = float(eps)
 
         self.norm = RMSNorm(self.d_model, eps=self.eps)
-        self.w_qkv = nn.Linear(self.d_model, 3 * self.d_model, bias=False)
+        self.w_qkv = nn.Linear(self.d_model, self.d_model + 2 * self.kv_dim, bias=False)
         self.w_o = nn.Linear(self.d_model, self.d_model, bias=False)
         self.q_norm = RMSNorm(self.d_head, eps=self.eps)
         self.k_norm = RMSNorm(self.d_head, eps=self.eps)
@@ -65,8 +71,8 @@ class CausalSlidingWindowAttn(nn.Module):
         dev = self.w_qkv.weight.device if device is None else device
         dt = self.w_qkv.weight.dtype if dtype is None else dtype
         return SlidingWindowState(
-            k_buf=torch.zeros((batch_size, self.window_size, self.n_heads, self.d_head), device=dev, dtype=dt),
-            v_buf=torch.zeros((batch_size, self.window_size, self.n_heads, self.d_head), device=dev, dtype=dt),
+            k_buf=torch.zeros((batch_size, self.window_size, self.n_kv_heads, self.d_head), device=dev, dtype=dt),
+            v_buf=torch.zeros((batch_size, self.window_size, self.n_kv_heads, self.d_head), device=dev, dtype=dt),
             pos_buf=torch.zeros((batch_size, self.window_size), device=dev, dtype=torch.int32),
             valid_buf=torch.zeros((batch_size, self.window_size), device=dev, dtype=torch.bool),
             step_pos=torch.zeros((batch_size,), device=dev, dtype=torch.int32),
@@ -80,15 +86,15 @@ class CausalSlidingWindowAttn(nn.Module):
         valid: torch.Tensor,
     ) -> torch.Tensor:
         P, L, D = x.shape
-        H, Dh, W = self.n_heads, self.d_head, self.window_size
+        H, H_kv, Dh, W = self.n_heads, self.n_kv_heads, self.d_head, self.window_size
         device = x.device
         orig_dtype = x.dtype
 
         x_n = self.norm(x)
-        q, k, v = self.w_qkv(x_n).chunk(3, dim=-1)
+        q, k, v = self.w_qkv(x_n).split([self.d_model, self.kv_dim, self.kv_dim], dim=-1)
         q = self.q_norm(q.view(P, L, H, Dh))
-        k = self.k_norm(k.view(P, L, H, Dh))
-        v = v.view(P, L, H, Dh)
+        k = self.k_norm(k.view(P, L, H_kv, Dh))
+        v = v.view(P, L, H_kv, Dh)
 
         pos = torch.arange(L, device=device, dtype=torch.int32).unsqueeze(0).expand(P, L)
         q_rot = apply_rope_1d(q, pos, theta=self.rope_theta)
@@ -98,12 +104,12 @@ class CausalSlidingWindowAttn(nn.Module):
             N_c = L // W
             B_blk = P * N_c
             q_ch = q_rot.view(P, N_c, W, H, Dh)
-            k_ch = k_rot.view(P, N_c, W, H, Dh)
-            v_ch = v.view(P, N_c, W, H, Dh)
+            k_ch = k_rot.view(P, N_c, W, H_kv, Dh)
+            v_ch = v.view(P, N_c, W, H_kv, Dh)
             doc_ch = doc_id.view(P, N_c, W)
             val_ch = valid.bool().view(P, N_c, W)
 
-            z_kv = torch.zeros((P, 1, W, H, Dh), device=device, dtype=k_ch.dtype)
+            z_kv = torch.zeros((P, 1, W, H_kv, Dh), device=device, dtype=k_ch.dtype)
             neg_d = torch.full((P, 1, W), -1, device=device, dtype=doc_ch.dtype)
             if N_c > 1:
                 k_prev = torch.cat([z_kv, k_ch[:, :-1]], dim=1)
@@ -115,8 +121,11 @@ class CausalSlidingWindowAttn(nn.Module):
                 doc_prev = neg_d
 
             q_blk = q_ch.reshape(B_blk, W, H, Dh).permute(0, 2, 1, 3)
-            k_2w = torch.cat([k_prev, k_ch], dim=2).reshape(B_blk, 2 * W, H, Dh).permute(0, 2, 1, 3)
-            v_2w = torch.cat([v_prev, v_ch], dim=2).reshape(B_blk, 2 * W, H, Dh).permute(0, 2, 1, 3)
+            k_2w = torch.cat([k_prev, k_ch], dim=2).reshape(B_blk, 2 * W, H_kv, Dh).permute(0, 2, 1, 3)
+            v_2w = torch.cat([v_prev, v_ch], dim=2).reshape(B_blk, 2 * W, H_kv, Dh).permute(0, 2, 1, 3)
+            if self.n_kv_groups > 1:
+                k_2w = k_2w.repeat_interleave(self.n_kv_groups, dim=1)
+                v_2w = v_2w.repeat_interleave(self.n_kv_groups, dim=1)
             doc_q = doc_ch.reshape(B_blk, W)
             doc_2w = torch.cat([doc_prev, doc_ch], dim=2).reshape(B_blk, 2 * W)
             val_q = val_ch.reshape(B_blk, W)
@@ -148,10 +157,15 @@ class CausalSlidingWindowAttn(nn.Module):
             else:
                 sdpa_mask = attn_mask
 
+            k_full = k_rot.permute(0, 2, 1, 3)
+            v_full = v.permute(0, 2, 1, 3)
+            if self.n_kv_groups > 1:
+                k_full = k_full.repeat_interleave(self.n_kv_groups, dim=1)
+                v_full = v_full.repeat_interleave(self.n_kv_groups, dim=1)
             ctx = F.scaled_dot_product_attention(
                 q_rot.permute(0, 2, 1, 3),
-                k_rot.permute(0, 2, 1, 3),
-                v.permute(0, 2, 1, 3),
+                k_full,
+                v_full,
                 attn_mask=sdpa_mask,
             ).permute(0, 2, 1, 3).reshape(P, L, D)
 
@@ -168,7 +182,7 @@ class CausalSlidingWindowAttn(nn.Module):
     ) -> tuple[torch.Tensor, SlidingWindowState]:
         """Single-step O(1) FIFO sliding-window attention (bit-equivalent to chunked SDPA)."""
         B, D = x_step.shape
-        H, Dh, W = self.n_heads, self.d_head, self.window_size
+        H, H_kv, G, Dh, W = self.n_heads, self.n_kv_heads, self.n_kv_groups, self.d_head, self.window_size
         orig_dtype = x_step.dtype
         rst = doc_reset.bool()
 
@@ -179,10 +193,10 @@ class CausalSlidingWindowAttn(nn.Module):
         step_pos = torch.where(rst, torch.zeros_like(state.step_pos), state.step_pos)
 
         x_n = self.norm(x_step)
-        q, k, v = self.w_qkv(x_n).chunk(3, dim=-1)
+        q, k, v = self.w_qkv(x_n).split([self.d_model, self.kv_dim, self.kv_dim], dim=-1)
         q = self.q_norm(q.view(B, H, Dh))
-        k = self.k_norm(k.view(B, H, Dh))
-        v = v.view(B, H, Dh)
+        k = self.k_norm(k.view(B, H_kv, Dh))
+        v = v.view(B, H_kv, Dh)
 
         q_rot = apply_rope_1d(q, step_pos, theta=self.rope_theta)
         k_rot = apply_rope_1d(k, step_pos, theta=self.rope_theta)
@@ -199,10 +213,17 @@ class CausalSlidingWindowAttn(nn.Module):
 
         scale = 1.0 / math.sqrt(float(Dh))
         with fp32_island(x_step.device):
-            scores = torch.einsum("bhd,bwhd->bhw", q_rot.float(), k_buf.float()) * scale
-            scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf")))
-            attn = F.softmax(scores, dim=-1)
-            ctx = torch.einsum("bhw,bwhd->bhd", attn, v_buf.float()).reshape(B, D)
+            if G == 1:
+                scores = torch.einsum("bhd,bwhd->bhw", q_rot.float(), k_buf.float()) * scale
+                scores = torch.where(mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf")))
+                attn = F.softmax(scores, dim=-1)
+                ctx = torch.einsum("bhw,bwhd->bhd", attn, v_buf.float()).reshape(B, D)
+            else:
+                q_g = q_rot.float().view(B, H_kv, G, Dh)
+                scores = torch.einsum("bhgd,bwhd->bhgw", q_g, k_buf.float()) * scale
+                scores = torch.where(mask.view(B, 1, 1, W), scores, torch.full_like(scores, float("-inf")))
+                attn = F.softmax(scores, dim=-1)
+                ctx = torch.einsum("bhgw,bwhd->bhgd", attn, v_buf.float()).reshape(B, D)
 
         out = x_step + self.w_o(ctx.to(orig_dtype))
         next_state = SlidingWindowState(
@@ -223,12 +244,12 @@ class CausalSlidingWindowAttn(nn.Module):
     ) -> torch.Tensor:
         """Read-only SWA query for `--auto-ponder` (attends to committed KV window without mutating state!)."""
         B, D = x_step.shape
-        H, Dh, W = self.n_heads, self.d_head, self.window_size
+        H, H_kv, G, Dh, W = self.n_heads, self.n_kv_heads, self.n_kv_groups, self.d_head, self.window_size
         orig_dtype = x_step.dtype
 
         cur_pos = (state.step_pos - 1).clamp_min(0)
         x_n = self.norm(x_step)
-        q, _, _ = self.w_qkv(x_n).chunk(3, dim=-1)
+        q, _, _ = self.w_qkv(x_n).split([self.d_model, self.kv_dim, self.kv_dim], dim=-1)
         q = self.q_norm(q.view(B, H, Dh))
         q_rot = apply_rope_1d(q, cur_pos, theta=self.rope_theta)
 
@@ -239,10 +260,17 @@ class CausalSlidingWindowAttn(nn.Module):
 
         scale = 1.0 / math.sqrt(float(Dh))
         with fp32_island(x_step.device):
-            scores = torch.einsum("bhd,bwhd->bhw", q_rot.float(), state.k_buf.float()) * scale
-            scores = torch.where(safe_mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf")))
-            attn = F.softmax(scores, dim=-1)
-            ctx = torch.einsum("bhw,bwhd->bhd", attn, state.v_buf.float()).reshape(B, D)
+            if G == 1:
+                scores = torch.einsum("bhd,bwhd->bhw", q_rot.float(), state.k_buf.float()) * scale
+                scores = torch.where(safe_mask.unsqueeze(1), scores, torch.full_like(scores, float("-inf")))
+                attn = F.softmax(scores, dim=-1)
+                ctx = torch.einsum("bhw,bwhd->bhd", attn, state.v_buf.float()).reshape(B, D)
+            else:
+                q_g = q_rot.float().view(B, H_kv, G, Dh)
+                scores = torch.einsum("bhgd,bwhd->bhgw", q_g, state.k_buf.float()) * scale
+                scores = torch.where(safe_mask.view(B, 1, 1, W), scores, torch.full_like(scores, float("-inf")))
+                attn = F.softmax(scores, dim=-1)
+                ctx = torch.einsum("bhgw,bwhd->bhgd", attn, state.v_buf.float()).reshape(B, D)
             ctx = torch.where(has_any, ctx, torch.zeros_like(ctx))
 
         return x_step + self.w_o(ctx.to(orig_dtype))
@@ -294,6 +322,7 @@ class SlidingWindowBackboneLayer(nn.Module):
             window_size=cfg.swa_window,
             rope_theta=cfg.rope_theta,
             eps=cfg.eps,
+            n_kv_heads=cfg.effective_swa_kv_heads,
         )
         self.moe = DecoupledMoE(
             d_model=cfg.d_model,

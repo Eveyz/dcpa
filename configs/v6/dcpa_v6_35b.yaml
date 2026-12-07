@@ -1,0 +1,101 @@
+# DCPA v6 35B Platform Frontier Ultra (35B-A3.7B, SM90/SM100 BF16/FP8 F.grouped_mm, E=64 Top-3->4, GQA 4:1, True Ouro + Midpoint Episodic)
+# Exact footprint: 35.260B total | 3.728B active/pass (10.6%) | 8L Pre -> 2048-slot Ep -> 4L Core x 4 -> 8L Coda (20L->32L depth!) | O(1) 120.1 MB fp32 (~87.3 MB bf16) state
+# Target hardware: 64x-128x H100/H200/B200 cluster (REQUIRES FSDP2 + Expert Parallelism EP=8 [64/8 = 8 experts/GPU])
+# Global batch @ 64 GPUs: 64 x 2 lanes x 32768 B x grad_accum 4 = 16.0 MB/step (~4.0M BPE-equiv tokens/step)
+# Data budget: Lean 500k steps = 8.0 TB (~2.0T tok, 2.0 ep on 4.0 TB unique); Frontier 750k steps @ 32 MB/step = 24 TB (~6.0T tok, 2.0 ep on 12 TB unique)
+schema_version: 6
+architecture: dcpa_v6_brain
+experiment_name: dcpa_v6_35b
+preset: v6_35b
+
+model:
+  vocab_size: 256
+  grid_lanes: 2
+  grid_bytes: 32768
+  grid_segs: 6144
+  max_patch_len: 16
+  target_patch_rate: 0.1666667
+  d_byte: 768
+  n_byte_heads: 12
+  byte_window: 64
+  n_enc_layers: 2
+  n_dec_layers: 2
+  byte_ffn_hidden: 2048
+  d_model: 4096
+  n_heads: 32
+  swa_kv_heads: 8
+  prelude_layers: [delta, delta, delta, swa, delta, delta, delta, swa]
+  core_layers: [delta, delta, delta, swa]
+  coda_layers: [delta, delta, delta, swa, delta, delta, delta, swa]
+  swa_window: 1024
+  delta_heads: 32
+  delta_dk: 128
+  delta_dv: 128
+  delta_chunk_size: 64
+  delta_conv_kernel: 4
+  loop_step_choices: [4]
+  loop_step_probs: [1.0]
+  loop_default_eval_steps: 4
+  loop_bptt_steps: 4
+  lambda_deep_sup: 0.30
+  loop_aux_exit_mode: random
+  loop_deep_top0_moe: false
+  use_episodic_bank: true
+  ep_num_slots: 2048
+  ep_dk: 128
+  ep_dv: 512
+  ep_chunk_size: 128
+  ep_writes_per_chunk: 2
+  ep_overwrite_sim: 0.82
+  ep_hit_sim: 0.65
+  ep_slot_decay: 0.995
+  ep_sink_max: 5.5
+  lambda_ep_ortho: 0.01
+  num_experts: 64
+  top_k_experts: 3
+  shared_hidden: 2112
+  routed_hidden: 2112
+  patcher_mode: surprise
+  lambda_fast_ce: 0.10
+  use_surprise_memory: true
+  use_surprise_adaptive_moe: true
+  top_k_surprise: 4
+  surprise_moe_threshold: 1.0
+  lr: 1.5e-4
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+
+data:
+  idx_format: "<QIBBBB"
+  corpus_profile: v6_35b_bilingual_4t
+  episodic_mix_prob: 0.03
+  anneal_cap_prob: 0.45
+  domain_weights:
+    0: 0.36
+    1: 0.22
+    2: 0.14
+    3: 0.16
+    4: 0.04
+    5: 0.08
+
+hardware:
+  amp: auto
+  bf16: true
+  allow_tf32: true
+  compile_model: true
+  grad_checkpoint: true
+  grad_accum_steps: 4
+
+wandb:
+  enabled: true
+  project: dcpa-v6-brain
+  mode: online
+  log_every_steps: 10
+
+training:
+  total_steps: 500000
+  warmup_steps: 5000
+  wsd_decay_fraction: 0.18
+  min_lr_ratio: 0.05
+  eval_every_steps: 1000
+  save_every_steps: 2000

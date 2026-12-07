@@ -98,6 +98,7 @@ class DCPAV6Config:
     # setting `core_layers=()` recovers the flat / Route-A Midpoint-Episodic control.
     d_model: int = 512
     n_heads: int = 8
+    swa_kv_heads: Optional[int] = None  # None -> MHA (= n_heads); set < n_heads for GQA (e.g. 4:1 on 3B/7B/35B)
     prelude_layers: tuple[str, ...] = ("delta", "delta", "swa")
     core_layers: tuple[str, ...] = ("delta", "swa")
     coda_layers: tuple[str, ...] = ("delta", "delta", "swa")
@@ -190,6 +191,11 @@ class DCPAV6Config:
             raise ValueError(f"d_byte={self.d_byte} must be divisible by n_byte_heads={self.n_byte_heads} with even d_head")
         if self.d_model % self.n_heads != 0 or (self.d_model // self.n_heads) % 2 != 0:
             raise ValueError(f"d_model={self.d_model} must be divisible by n_heads={self.n_heads} with even d_head")
+        if self.swa_kv_heads is not None:
+            if self.swa_kv_heads < 1 or self.swa_kv_heads > self.n_heads or (self.n_heads % self.swa_kv_heads) != 0:
+                raise ValueError(
+                    f"swa_kv_heads={self.swa_kv_heads} must be a positive divisor of n_heads={self.n_heads}"
+                )
         if self.grid_bytes % self.byte_window != 0:
             raise ValueError(f"grid_bytes ({self.grid_bytes}) must be divisible by byte_window ({self.byte_window})")
         if self.grid_segs % self.swa_window != 0:
@@ -266,11 +272,15 @@ class DCPAV6Config:
         return self.d_model // self.n_heads
 
     @property
+    def effective_swa_kv_heads(self) -> int:
+        return self.n_heads if self.swa_kv_heads is None else int(self.swa_kv_heads)
+
+    @property
     def d_byte_head(self) -> int:
         return self.d_byte // self.n_byte_heads
 
     # ------------------------------------------------------------------
-    # Canonical Presets (Micro / 22M / 48M Ablations / 200M / 500M)
+    # Canonical Presets (Micro / 22M / 48M / 200M / 500M / 3B / 7B / 35B)
     # ------------------------------------------------------------------
 
     @classmethod
@@ -609,6 +619,144 @@ class DCPAV6Config:
             lr=3e-4,
         )
 
+    @classmethod
+    def v6_3b(cls) -> DCPAV6Config:
+        """3B Desktop/Single-Node Flagship: True Ouro + Midpoint Episodic + GQA 4:1 (4L Pre -> 768-slot Ep -> 4L Core x 4 -> 4L Coda, E=32 Top-2->3, `3.044B` total / `517M` active `17.0%`, 12L->24L depth, O(1) `23.1 MB` BF16)."""
+        return cls(
+            grid_lanes=8,
+            grid_bytes=8192,
+            grid_segs=1536,
+            d_byte=512,
+            n_byte_heads=8,
+            byte_window=32,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=1536,
+            d_model=2048,
+            n_heads=16,
+            swa_kv_heads=4,
+            prelude_layers=("delta", "delta", "delta", "swa"),
+            core_layers=("delta", "delta", "delta", "swa"),
+            coda_layers=("delta", "delta", "delta", "swa"),
+            swa_window=256,
+            delta_heads=16,
+            delta_dk=128,
+            delta_dv=128,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            loop_step_choices=(4,),
+            loop_step_probs=(1.0,),
+            loop_default_eval_steps=4,
+            loop_bptt_steps=4,
+            lambda_deep_sup=0.30,
+            loop_aux_exit_mode="random",
+            loop_deep_top0_moe=False,
+            use_episodic_bank=True,
+            ep_num_slots=768,
+            ep_dk=64,
+            ep_dv=384,
+            ep_chunk_size=64,
+            ep_writes_per_chunk=2,
+            num_experts=32,
+            top_k_experts=2,
+            top_k_surprise=3,
+            shared_hidden=1152,
+            routed_hidden=1152,
+            lr=2.5e-4,
+        )
+
+    @classmethod
+    def v6_7b(cls) -> DCPAV6Config:
+        """7B Cloud High-Concurrency Pro: True Ouro + Midpoint Episodic + GQA 4:1 (8L Pre -> 1024-slot Ep -> 4L Core x 4 -> 4L Coda, E=32 Top-2->3, `6.978B` total / `1.129B` active `16.2%`, 16L->28L depth, O(1) `38.7 MB` BF16)."""
+        return cls(
+            grid_lanes=4,
+            grid_bytes=16384,
+            grid_segs=3072,
+            d_byte=640,
+            n_byte_heads=10,
+            byte_window=64,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=1792,
+            d_model=2560,
+            n_heads=20,
+            swa_kv_heads=5,
+            prelude_layers=("delta", "delta", "delta", "swa", "delta", "delta", "delta", "swa"),
+            core_layers=("delta", "delta", "delta", "swa"),
+            coda_layers=("delta", "delta", "delta", "swa"),
+            swa_window=512,
+            delta_heads=20,
+            delta_dk=128,
+            delta_dv=128,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            loop_step_choices=(4,),
+            loop_step_probs=(1.0,),
+            loop_default_eval_steps=4,
+            loop_bptt_steps=4,
+            lambda_deep_sup=0.30,
+            loop_aux_exit_mode="random",
+            loop_deep_top0_moe=False,
+            use_episodic_bank=True,
+            ep_num_slots=1024,
+            ep_dk=64,
+            ep_dv=512,
+            ep_chunk_size=64,
+            ep_writes_per_chunk=2,
+            num_experts=32,
+            top_k_experts=2,
+            top_k_surprise=3,
+            shared_hidden=1600,
+            routed_hidden=1600,
+            lr=2.0e-4,
+        )
+
+    @classmethod
+    def v6_35b(cls) -> DCPAV6Config:
+        """35B Platform Frontier Ultra (35B-A3.7B): True Ouro + Midpoint Episodic + GQA 4:1 (8L Pre -> 2048-slot Ep -> 4L Core x 4 -> 8L Coda, E=64 Top-3->4, `35.26B` total / `3.73B` active `10.6%`, 20L->32L depth, O(1) `87.3 MB` BF16)."""
+        return cls(
+            grid_lanes=2,
+            grid_bytes=32768,
+            grid_segs=6144,
+            d_byte=768,
+            n_byte_heads=12,
+            byte_window=64,
+            n_enc_layers=2,
+            n_dec_layers=2,
+            byte_ffn_hidden=2048,
+            d_model=4096,
+            n_heads=32,
+            swa_kv_heads=8,
+            prelude_layers=("delta", "delta", "delta", "swa", "delta", "delta", "delta", "swa"),
+            core_layers=("delta", "delta", "delta", "swa"),
+            coda_layers=("delta", "delta", "delta", "swa", "delta", "delta", "delta", "swa"),
+            swa_window=1024,
+            delta_heads=32,
+            delta_dk=128,
+            delta_dv=128,
+            delta_chunk_size=64,
+            delta_conv_kernel=4,
+            loop_step_choices=(4,),
+            loop_step_probs=(1.0,),
+            loop_default_eval_steps=4,
+            loop_bptt_steps=4,
+            lambda_deep_sup=0.30,
+            loop_aux_exit_mode="random",
+            loop_deep_top0_moe=False,
+            use_episodic_bank=True,
+            ep_num_slots=2048,
+            ep_dk=128,
+            ep_dv=512,
+            ep_chunk_size=128,
+            ep_writes_per_chunk=2,
+            num_experts=64,
+            top_k_experts=3,
+            top_k_surprise=4,
+            shared_hidden=2112,
+            routed_hidden=2112,
+            lr=1.5e-4,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["prelude_layers"] = list(self.prelude_layers)
@@ -639,6 +787,8 @@ class DCPAV6Config:
             "ep_dv": self.ep_dv,
             "num_experts": self.num_experts,
         }
+        if self.swa_kv_heads is not None and int(self.swa_kv_heads) != int(self.n_heads):
+            sig["swa_kv_heads"] = int(self.swa_kv_heads)
         payload = json.dumps(sig, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:16]
 

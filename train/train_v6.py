@@ -72,6 +72,9 @@ V6_PRESETS = {
     "v6_48m": DCPAV6Config.v6_48m,
     "v6_200m": DCPAV6Config.v6_200m,
     "v6_500m": DCPAV6Config.v6_500m,
+    "v6_3b": DCPAV6Config.v6_3b,
+    "v6_7b": DCPAV6Config.v6_7b,
+    "v6_35b": DCPAV6Config.v6_35b,
 }
 
 

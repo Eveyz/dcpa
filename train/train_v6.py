@@ -14,6 +14,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import gc
 import json
 import math
@@ -76,6 +77,43 @@ V6_PRESETS = {
     "v6_7b": DCPAV6Config.v6_7b,
     "v6_35b": DCPAV6Config.v6_35b,
 }
+
+
+# Purely synthetic/templated capability shards are capped during WSD annealing so their
+# ultra-low entropy (bpb~0.003-0.10) never dominates annealing steps or drags patcher `s_ema`.
+SYNTHETIC_ANNEAL_CAP_SHARES: dict[str, float] = {
+    "cap_brain_stress": 0.04,
+    "cap_toolcall": 0.04,
+}
+
+
+def compute_anneal_shard_weights(shard_names: list[str], raw_sizes: list[float]) -> list[float]:
+    """Size-proportional WSD annealing weights with gentle caps on purely templated synthetic shards."""
+    if not shard_names:
+        return []
+    raw = [max(float(s), 1.0) for s in raw_sizes]
+    non_syn_total = sum(w for nm, w in zip(shard_names, raw) if nm not in SYNTHETIC_ANNEAL_CAP_SHARES)
+    if non_syn_total <= 0.0:
+        return raw
+    # Compute capped shares while keeping total normalized weight = 1.0
+    tot_raw = sum(raw)
+    shares = [w / tot_raw for w in raw]
+    capped_sum = 0.0
+    uncapped_idx: list[int] = []
+    for i, nm in enumerate(shard_names):
+        cap = SYNTHETIC_ANNEAL_CAP_SHARES.get(nm)
+        if cap is not None and shares[i] > cap:
+            shares[i] = cap
+            capped_sum += cap
+        else:
+            uncapped_idx.append(i)
+    if uncapped_idx and capped_sum > 0.0:
+        rem = max(1e-6, 1.0 - capped_sum)
+        u_sum = sum(shares[i] for i in uncapped_idx)
+        if u_sum > 0.0:
+            for i in uncapped_idx:
+                shares[i] = shares[i] * (rem / u_sum)
+    return shares
 
 
 def load_v6_config_from_yaml(path: str | Path, preset_override: Optional[str] = None) -> tuple[DCPAV6Config, dict[str, Any]]:
@@ -595,13 +633,15 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
         anneal_loaders: list[Any] = []
         anneal_iters: list[Iterator[StaticGridBatch]] = []
-        anneal_weights: list[float] = []
+        anneal_raw_sizes: list[float] = []
+        anneal_names: list[str] = []
         if args.anneal_cap_dir and anneal_cap_prob > 0.0:
             cap_dir = Path(args.anneal_cap_dir)
             if cap_dir.is_dir():
                 for c_idx, c_bin in enumerate(sorted(cap_dir.glob("cap_*_train.bin"))):
                     c_idx_p = c_bin.with_suffix(".idx")
                     if c_idx_p.is_file() and c_bin.stat().st_size > 0:
+                        shard_key = c_bin.stem[:-6] if c_bin.stem.endswith("_train") else c_bin.stem
                         cap_dom_w: Optional[dict[int, float]] = None
                         if dom_w:
                             # Restrict capability shards strictly to configured training domains (e.g. EN+Formal+Python)
@@ -625,13 +665,20 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                         )
                         anneal_loaders.append(c_ld)
                         anneal_iters.append(iter(c_ld))
-                        anneal_weights.append(float(c_bin.stat().st_size))
+                        anneal_raw_sizes.append(float(c_bin.stat().st_size))
+                        anneal_names.append(shard_key)
+                anneal_weights = compute_anneal_shard_weights(anneal_names, anneal_raw_sizes)
                 if anneal_loaders and dist_ctx.is_primary:
+                    a_tot = sum(anneal_weights) or 1.0
+                    a_desc = ", ".join(f"{nm}={w / a_tot:.2f}" for nm, w in zip(anneal_names, anneal_weights))
                     print(
                         f"[Anneal] Loaded {len(anneal_loaders)} high-density capability shards from {cap_dir} "
-                        f"(max_prob={anneal_cap_prob:.2f} during final {decay_frac * 100:.0f}% WSD cooldown)",
+                        f"(max_prob={anneal_cap_prob:.2f} during final {decay_frac * 100:.0f}% WSD cooldown; "
+                        f"shares: {a_desc})",
                         flush=True,
                     )
+        else:
+            anneal_weights = []
 
         sft_cap_loaders: list[Any] = []
         sft_cap_iters: list[Iterator[StaticGridBatch]] = []
@@ -692,6 +739,9 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                         flush=True,
                     )
 
+        is_sft_primary = str(args.bin_prefix).startswith(("sft_", "agent_"))
+        batch_nat_queue: deque[bool] = deque()
+
         def next_batch_cpu() -> StaticGridBatch:
             nonlocal train_iter, replay_iter
             r_draw = mix_rng.random()
@@ -701,7 +751,9 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 else 0.0
             )
             eff_sft_cap_prob = sft_cap_prob if sft_cap_loaders else 0.0
+            is_natural_batch = False
             if replay_iter is not None and replay_loader is not None and r_draw < replay_prob:
+                is_natural_batch = True
                 try:
                     batch = next(replay_iter)
                 except StopIteration:
@@ -722,6 +774,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     anneal_iters[chosen] = iter(anneal_loaders[chosen])
                     batch = next(anneal_iters[chosen])
             else:
+                is_natural_batch = not is_sft_primary
                 try:
                     batch = next(train_iter)
                 except StopIteration:
@@ -737,6 +790,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     eff_ep_prob,
                     seed=args.seed + 31337 + dist_ctx.rank * 10007 + ep_seed_counter[0],
                 )
+            batch_nat_queue.append(is_natural_batch)
             return batch
 
         val_exists = val_bin.exists() and val_idx.exists()
@@ -762,6 +816,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 yield make_synthetic_batch(cfg.grid_lanes, cfg.grid_bytes, args.seed + 999 + dist_ctx.rank * 997)
     else:
         step_counter = [0]
+        batch_nat_queue = deque()
 
         def next_batch_cpu() -> StaticGridBatch:
             step_counter[0] += 1
@@ -778,6 +833,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                     eff_ep_prob,
                     seed=args.seed + 31337 + dist_ctx.rank * 10007 + ep_seed_counter[0],
                 )
+            batch_nat_queue.append(True)
             return batch
 
         def val_iter_fn():
@@ -817,19 +873,22 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
 
         optimizer.zero_grad(set_to_none=True)
         accum_counts: Optional[list[torch.Tensor]] = None
-        accum_rate: Optional[torch.Tensor] = None
-        accum_surp_mean: Optional[torch.Tensor] = None
-        accum_surp_std: Optional[torch.Tensor] = None
+        accum_rate = torch.zeros((), device=device, dtype=torch.float32)
+        accum_surp_mean = torch.zeros((), device=device, dtype=torch.float32)
+        accum_surp_std = torch.zeros((), device=device, dtype=torch.float32)
+        accum_nat_count = torch.zeros((), device=device, dtype=torch.float32)
         accum_churn_mean: Optional[torch.Tensor] = None
         accum_churn_std: Optional[torch.Tensor] = None
         accum_churn_count: Optional[torch.Tensor] = None
         last_deep_arousal: Optional[list[Optional[torch.Tensor]]] = None
         last_deep_mask: Optional[torch.Tensor] = None
         last_out = None
+        last_nat_out = None
 
         for micro in range(grad_accum):
             current_step_ref[0] = step
             batch_dev = prefetcher.pop_or_fetch(next_batch_cpu)
+            is_nat_micro = batch_nat_queue.popleft() if batch_nat_queue else True
             if micro + 1 < grad_accum or step + 1 < total_steps:
                 current_step_ref[0] = step if (micro + 1 < grad_accum) else (step + 1)
                 prefetcher.prefetch(next_batch_cpu)
@@ -850,6 +909,8 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             else:
                 scaled_loss.backward()
             last_out = out
+            if is_nat_micro:
+                last_nat_out = out
             if any(a is not None for a in out.arousal_deep):
                 last_deep_arousal = out.arousal_deep
                 last_deep_mask = out.seg_map.seg_valid
@@ -860,16 +921,15 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 for i, c in enumerate(out.expert_counts):
                     accum_counts[i] = accum_counts[i] + c.detach()
 
-            br = out.metrics_tensors.get("boundary_rate")
-            if br is not None:
-                br_val = br.detach().float() / float(grad_accum)
-                accum_rate = br_val.clone() if accum_rate is None else (accum_rate + br_val)
-
-            if cfg.uses_reflex_surprise:
-                sm_val = out.surp_mean_batch.detach().float() / float(grad_accum)
-                ss_val = out.surp_std_batch.detach().float() / float(grad_accum)
-                accum_surp_mean = sm_val.clone() if accum_surp_mean is None else (accum_surp_mean + sm_val)
-                accum_surp_std = ss_val.clone() if accum_surp_std is None else (accum_surp_std + ss_val)
+            # Protect patcher `s_ema / b_rate / tau_base_top2` from low-entropy synthetic cap/SFT batches!
+            if is_nat_micro:
+                accum_nat_count = accum_nat_count + 1.0
+                br = out.metrics_tensors.get("boundary_rate")
+                if br is not None:
+                    accum_rate = accum_rate + br.detach().float()
+                if cfg.uses_reflex_surprise:
+                    accum_surp_mean = accum_surp_mean + out.surp_mean_batch.detach().float()
+                    accum_surp_std = accum_surp_std + out.surp_std_batch.detach().float()
             if out.has_churn_stats:
                 cc_val = out.churn_count_batch.detach().float()
                 cm_val = out.churn_mean_batch.detach().float() * cc_val
@@ -893,15 +953,28 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
                 for c in accum_counts:
                     if c.numel() > 0:
                         sync_tensor_avg_(c, dist_ctx)
-            if accum_rate is not None:
-                sync_tensor_avg_(accum_rate, dist_ctx)
-            if accum_surp_mean is not None:
-                sync_tensor_avg_(accum_surp_mean, dist_ctx)
-            if accum_surp_std is not None:
-                sync_tensor_avg_(accum_surp_std, dist_ctx)
+            sync_tensor_avg_(accum_nat_count, dist_ctx)
+            sync_tensor_avg_(accum_rate, dist_ctx)
+            sync_tensor_avg_(accum_surp_mean, dist_ctx)
+            sync_tensor_avg_(accum_surp_std, dist_ctx)
             if accum_churn_mean is not None and accum_churn_std is not None:
                 sync_tensor_avg_(accum_churn_mean, dist_ctx)
                 sync_tensor_avg_(accum_churn_std, dist_ctx)
+
+        has_nat_stats = float(accum_nat_count.item()) > 0.0
+        if has_nat_stats:
+            rate_avg: Optional[torch.Tensor] = accum_rate / accum_nat_count.clamp_min(1e-6)
+            surp_mean_avg: Optional[torch.Tensor] = (
+                (accum_surp_mean / accum_nat_count.clamp_min(1e-6)) if cfg.uses_reflex_surprise else None
+            )
+            surp_std_avg: Optional[torch.Tensor] = (
+                (accum_surp_std / accum_nat_count.clamp_min(1e-6)) if cfg.uses_reflex_surprise else None
+            )
+        else:
+            rate_avg = None
+            surp_mean_avg = None
+            surp_std_avg = None
+        step_freeze_patcher = bool(freeze_patcher_stats or (not has_nat_stats))
 
         if use_fp16:
             scaler.unscale_(optimizer)
@@ -933,19 +1006,19 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
         assert last_out is not None
         if opt_stepped:
             model.post_optimizer_step(
-                last_out,
+                last_nat_out if last_nat_out is not None else last_out,
                 expert_counts_override=accum_counts,
-                boundary_rate_override=accum_rate,
-                surp_mean_override=accum_surp_mean,
-                surp_std_override=accum_surp_std,
+                boundary_rate_override=rate_avg,
+                surp_mean_override=surp_mean_avg,
+                surp_std_override=surp_std_avg,
                 churn_mean_override=accum_churn_mean,
                 churn_std_override=accum_churn_std,
                 churn_count_override=accum_churn_count,
                 arousal_deep_override=last_deep_arousal,
                 arousal_deep_mask_override=last_deep_mask,
-                freeze_patcher_stats=freeze_patcher_stats,
+                freeze_patcher_stats=step_freeze_patcher,
             )
-            if dist_ctx.world_size > 1 and not freeze_patcher_stats:
+            if dist_ctx.world_size > 1 and not step_freeze_patcher:
                 for layer in model.all_unique_layers:
                     sync_tensor_avg_(layer.moe.tau_base_top2, dist_ctx)
                     sync_tensor_avg_(layer.moe.tau_deep_skip, dist_ctx)

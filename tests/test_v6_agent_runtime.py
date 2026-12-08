@@ -369,3 +369,20 @@ def test_drive_fuse_inplace_copy_preserves_inode_no_orphans(tmp_path: Path):
     assert ino_after == ino_before, "In-place Drive FUSE copy must preserve inode (same Drive File ID)!"
     assert dst.read_bytes() == b"second-checkpoint-payload-updated"
     assert not (tmp_path / ".ckpt_latest.pt.tmp").exists()
+
+
+def test_wsd_anneal_synthetic_cap_and_patcher_protection():
+    """Verify purely templated synthetic shards are capped <= 4% each during WSD annealing."""
+    from train.train_v6 import compute_anneal_shard_weights
+
+    names = ["cap_brain_stress", "cap_code", "cap_instruct", "cap_reasoning", "cap_toolcall", "cap_writing"]
+    # Simulate 500M-like sizes where brain_stress & toolcall would otherwise take ~25% combined
+    sizes = [2400.0, 2400.0, 1800.0, 2400.0, 800.0, 1800.0]
+    w = compute_anneal_shard_weights(names, sizes)
+    assert abs(sum(w) - 1.0) < 1e-6
+    by_name = dict(zip(names, w))
+    assert by_name["cap_brain_stress"] <= 0.04 + 1e-6
+    assert by_name["cap_toolcall"] <= 0.04 + 1e-6
+    # Real HF shards retain >= 92% of WSD annealing steps
+    assert (by_name["cap_code"] + by_name["cap_instruct"] + by_name["cap_reasoning"] + by_name["cap_writing"]) >= 0.92 - 1e-6
+

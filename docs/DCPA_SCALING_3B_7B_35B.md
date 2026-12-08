@@ -36,18 +36,50 @@
 | **`v6_35b`** | **Lean 生产起步** *(YAML 默认)* | `v6_35b_bilingual_4t` | **`4.0 TB`** *(~1.0T tok)* | **`8.0 TB`** (`2.0T tok`, `2.0 ep`) | `16.0 MB/step` × **`500,000` 步** | `1.5e-4` |
 | **`v6_35b`** | **Flagship 旗舰满血** | 多源全量池 (`12 TB`) | **`12.0 TB`** *(~3.0T tok)* | **`24.0 TB`** (`6.0T tok`, `2.0 ep`) | `32.0 MB/step` × **`750,000` 步** | `1.5e-4` |
 
-### 2.2 6 域主力语料配比（3B+ 不再局限于纯英文，解锁中英双语 + 多语言代码）
+### 2.2 对标 2025–2026 SOTA 开源模型的真实数据体量差距与四大升级支柱
 
-| `lang_id` | 领域 | 采样权重 (`domain_weights`) | 核心数据源（均已接通 `data/build_corpus.py`） | 35B Full (`12 TB`) 额外扩容源 |
+| 行业 SOTA 参考模型 | 参数规模 | 预训练总 Token 量 | 折合纯文本 (~4B/tok) | 相对我们的定位说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| **SmolLM3** (HF) | `3B` | **`11.2T`** | ~`45 TB` | 极限 Inference-Optimal Overtraining；我们 `3B Lean (200B)` 是低成本起跑线，打榜需拉到 `2T–6T+` |
+| **OLMo 2 / OLMo 3** (AI2) | `7B / 32B` | **`4T – 6T`** | ~`16 – 24 TB` | 全开源透明配方（`OLMo-mix / Dolma 3` + `Dolmino` 退火 + `Tülu 3 RLVR`） |
+| **DeepSeek-V3** | `671B-A37B` | **`14.8T`** | ~`60 TB` | 高纯度网页 + 数学/代码 + FP8 原生训练 |
+| **Qwen3** *(含 30B-A3B)* | `0.6B – 235B` | **`36T`** *(Stage 2 退火 5T)* | ~`140 TB` | 海量合成教科书 + Qwen2.5-VL PDF OCR + 32K 长上下文延展 |
+
+为缩小与 2025–2026 SOTA 的原料代差，我们已在 [cognitive_v2_sources.py](../data/cognitive_v2_sources.py)、[build_corpus.py](../data/build_corpus.py)（`--sota-scale-mix`）和 [prepare_vast_corpus.py](../data/prepare_vast_corpus.py) 中直接接入经过 HuggingFace 实测校验的 **四大 SOTA 升级支柱**，并彻底修复了长文档预切分上限：
+
+1. **支柱 ① — 巨量去重网页 + 学术 PDF / 书籍 OCR 底座** *(替代 100BT 小抽样)*：
+   - **`mlfoundations/dclm-baseline-1.0`** *(ungated, 3.8T tok)* + **`HuggingFaceFW/fineweb-edu:full`** *(ungated, `default` 全量 1.3T tok, `score >= 3.0`)*
+   - **`HuggingFaceFW/finepdfs:eng_Latn`** & **`HuggingFaceFW/finepdfs:cmn_Hani`** *(ungated, 开源版教材/手册/论文 PDF OCR)*
+   - **`allenai/dolmino-mix-1124:pes2o`** *(ungated, Semantic Scholar 学术论文)*
+2. **支柱 ② — 前沿数学与退火神料**：
+   - **`LLM360/MegaMath:web-pro`** *(ungated, 数学专用清洗网页)* + **`allenai/dolmino-mix-1124:math`** *(ungated, OLMo 2 官方数学退火集)* + `FineMath-4plus` + `OpenMathInstruct-2`
+3. **支柱 ③ — 仓库级真实代码 + 单测验真代码指令**：
+   - **`bigcode/starcoderdata:python`** & **`javascript`** *(gated=auto, 原始真实仓库文件，无 SWH S3 间接拉取障碍)* + **`nvidia/OpenCodeInstruct`** *(ungated, 5M 条单测验真代码解，自动过滤 `average_test_score >= 0.8` 并提取纯 Python 块过 AST 校验)* + `CommitPackFT` + `OpenCodeReasoning-1/2` + `python-edu`
+   - *(35B 全量多语言扩展可额外通过 Software Heritage S3 离线拉取 `bigcode/the-stack-v2-dedup` 600+ 语言整仓拼接)*
+4. **支柱 ④ — 2025–2026 Mid-Training & 合成长推理链全家桶**：
+   - **`HuggingFaceTB/smoltalk2:mid-openthoughts3`** *(ungated, SmolLM3 官方 Mid-Training 推理集；另有 `SFT/LongAlign_64k_Qwen3_32B_yarn_131k_think` 可用于长上下文 SFT)*
+   - **`nvidia/Llama-Nemotron-Post-Training-Dataset:math`** & **`:code`** *(ungated, R1 风格长推理链)*
+   - **`open-thoughts/OpenThoughts3-1.2M`** *(ungated, 1.2M 多学科蒸馏推理链)*
+5. **长文不腰斩修复（`max_chunk_bytes` 自动随 `grid_bytes` 缩放）**：
+   - 新增 `recommended_max_chunk_bytes(grid_bytes)`（保留 `~6.25%` 车道余量，按 64B 对齐）与 `--grid-bytes` 自动推导：
+     - `200M / 500M`（`grid_bytes=4096`）→ 严格保持 **`3800 B`**（零改动、100% 向后兼容）
+     - **`v6_3b`**（`grid_bytes=8192`）→ 自动放大至 **`7680 B`**
+     - **`v6_7b`**（`grid_bytes=16384`）→ 自动放大至 **`15360 B`**
+     - **`v6_35b`**（`grid_bytes=32768`）→ 自动放大至 **`30720 B`**
+   - 确保 FinePDFs 教材、peS2o 论文和完整代码文件不会被人为切碎成 3.8 KB，真正喂饱 `768–2048` 海马体槽与长程 DeltaNet。
+
+### 2.3 6 域主力语料配比（`--sota-scale-mix` 自动生效于 3B / 7B / 35B）
+
+| `lang_id` | 领域 | 采样权重 (`domain_weights`) | 3B / 7B / 35B 已接通主力数据源（`--sota-scale-mix`） | 35B Full (`12 TB+`) 额外扩容源 |
 | :---: | :--- | :---: | :--- | :--- |
-| `0` | **英文通用与百科/STEM** | **`36%`** | `wikimedia/wikipedia` (22%) + `Cosmopedia-v2` (27%) + `StackExchange` (11%) + `FineWeb-Edu >= 3` | + `DCLM-Baseline` / `Nemotron-CC-v2.1` 全量 |
-| `1` | **中文高纯度教育/百科** | **`22%`** *(~18% 语义占比)* | `chinese-cosmopedia` + `chinese-fineweb-edu-v2` + `Fineweb-Edu-Chinese-V2.1` + `FineWeb2-HQ` + `CCI3-HQ` | + `CCI3-HQ` / `FineWeb2-HQ` 全量 + `OI-Wiki` |
-| `2` | **数学与形式逻辑** | **`14%`** | `OpenMathInstruct-2` (36%) + `FineMath-4plus` (42%) + `OpenWebMath` | + `MegaMath` / `Nemotron-CC-Math` / Lean 4 |
-| `3` | **Python 工程与代码推理** | **`16%`** | `CommitPackFT` (5%) + `OpenCodeReasoning-1/2` (25%) + `python-edu` (55%) + `swallow-code-v2` | + `The-Stack-v2` (Python/C++/Rust/Go) + `SWE-smith` |
+| `0` | **英文通用与 PDF/学术** | **`36%`** | `Wikipedia` (6%) + `FinePDFs eng_Latn` (16%) + `Dolmino peS2o` (10%) + `Cosmopedia-v2` (12%) + `StackExchange` (6%) + `FineWeb-Edu full` (28%) + `DCLM-Baseline 1.0` | + `Dolma 3` / `Nemotron-CC-v2.1` 全量 |
+| `1` | **中文教育与 PDF/百科** | **`22%`** *(~18% 语义占比)* | `FinePDFs cmn_Hani` (18%) + `chinese-cosmopedia` (14%) + `chinese-fineweb-edu-v2` (28%) + `Fineweb-Edu-Chinese-V2.1` (18%) + `FineWeb2-HQ` + `CCI3-HQ` | + `CCI3-HQ` / `FineWeb2-HQ` 全量 + `OI-Wiki` |
+| `2` | **数学与长推理链** | **`14%`** | `MegaMath web-pro` (28%) + `Dolmino math` (14%) + `FineMath-4plus` (20%) + `OpenMathInstruct-2` (16%) + `SmolTalk2 Mid/OT3` (8%) + `Llama-Nemotron math` (8%) + `OpenWebMath` | + `OpenThoughts3-1.2M` 全量 + Lean 4 |
+| `3` | **Python 工程与代码推理** | **`16%`** | `CommitPackFT` (5%) + `OpenCodeInstruct` (12%) + `OpenCodeReasoning-2` (10%) + `python-edu` (28%) + `StarCoderData python` (30%) + `swallow-code-v2` | + `The-Stack-v2` (Python/C++/Rust/Go) + `SWE-smith` |
 | `4` | **SQL / Schema / 结构化** | **`4%`** | `sql-create-context` + CTE/JSON/YAML 结构化规范 | + `Spider / Bird-SQL` + OpenAPI 规范 |
-| `5` | **JavaScript / TypeScript** | **`8%`** | `Nemotron-CC-Code-v1` + `the-stack-smol-xl` (AST 过滤) | + `The-Stack-v2` (TS/JS/Web) |
+| `5` | **JavaScript / TypeScript** | **`8%`** | `StarCoderData js` (45%) + `Nemotron-CC-Code-v1` (35%) + `the-stack-smol-xl` (AST 过滤) | + `The-Stack-v2` (TS/JS/Web) |
 
-### 2.3 后训练四件套数据体量（WSD 退火 → SFT → 长流 Agent → 沙盒 GRPO → 睡眠插件）
+### 2.4 后训练四件套数据体量（WSD 退火 → SFT → 长流 Agent → 沙盒 GRPO → 睡眠插件）
 
 | 阶段 | `v6_3b` | `v6_7b` | `v6_35b` | 关键目标 |
 | :--- | :--- | :--- | :--- | :--- |

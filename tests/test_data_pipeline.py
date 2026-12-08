@@ -558,3 +558,87 @@ def test_8_cap_agent_long_and_500m_plan(tmp_path: Path):
     assert PROFILES["v6_500m_en_115g"].cap_agent_long_mb == 2000.0
     # Backward compatibility: v6_200m_en_45g archive verification stays unchanged for existing Drive archive
     assert PROFILES["v6_200m_en_45g"].cap_agent_long_mb == 0.0
+
+
+def test_9_sota_2025_2026_sources_and_dynamic_max_chunk_bytes(tmp_path: Path):
+    """Verify 4-pillar SOTA 2025-2026 descriptors, automatic max_chunk_bytes scaling by grid_bytes, and unbroken long docs."""
+    from data.build_corpus import build_corpus
+    from data.cognitive_v2_sources import (
+        V3_FLAT_SOURCE_DESCRIPTORS,
+        prechunk_document,
+        recommended_max_chunk_bytes,
+    )
+    from data.prepare_vast_corpus import PROFILES, build_job_plan
+
+    # 1. Exact grid_bytes -> max_chunk_bytes mapping (preserves 3800 for 4096, scales up for 8K/16K/32K!)
+    assert recommended_max_chunk_bytes(4096) == 3800
+    assert recommended_max_chunk_bytes(8192) == 7680
+    assert recommended_max_chunk_bytes(16384) == 15360
+    assert recommended_max_chunk_bytes(32768) == 30720
+
+    # 2. All 14 live-verified SOTA 2025-2026 descriptors registered with unique source_ids
+    expected_sota = [
+        "mlfoundations/dclm-baseline-1.0",
+        "HuggingFaceFW/fineweb-edu:full",
+        "HuggingFaceFW/finepdfs:eng_Latn",
+        "HuggingFaceFW/finepdfs:cmn_Hani",
+        "allenai/dolmino-mix-1124:pes2o",
+        "LLM360/MegaMath:web-pro",
+        "allenai/dolmino-mix-1124:math",
+        "bigcode/starcoderdata:python",
+        "bigcode/starcoderdata:javascript",
+        "nvidia/OpenCodeInstruct",
+        "HuggingFaceTB/smoltalk2:mid-openthoughts3",
+        "nvidia/Llama-Nemotron-Post-Training-Dataset:math",
+        "nvidia/Llama-Nemotron-Post-Training-Dataset:code",
+        "open-thoughts/OpenThoughts3-1.2M",
+    ]
+    for key in expected_sota:
+        assert key in V3_FLAT_SOURCE_DESCRIPTORS, f"Missing SOTA source descriptor: {key}"
+    all_sids = [d.source_id for d in V3_FLAT_SOURCE_DESCRIPTORS.values()]
+    assert len(all_sids) == len(set(all_sids)), "Duplicate source_id in V3_FLAT_SOURCE_DESCRIPTORS!"
+
+    # 3. Unbroken 12 KB continuous document stays 1 single chunk at 16 KB grid (vs 4 chunks at 3800 B!)
+    para = ("Dynamic programming decomposes complex optimization problems into overlapping subproblems. " * 4).strip()
+    long_doc = "\n\n".join(f"Section {i}: {para}" for i in range(36))
+    assert 11_000 <= len(long_doc.encode("utf-8")) <= 15_000
+    chunks_4k = prechunk_document(long_doc, lang_id=0, max_chunk_bytes=recommended_max_chunk_bytes(4096))
+    chunks_16k = prechunk_document(long_doc, lang_id=0, max_chunk_bytes=recommended_max_chunk_bytes(16384))
+    assert len(chunks_4k) >= 3
+    assert len(chunks_16k) == 1
+
+    # 4. prepare_vast_corpus emits scaled --max-chunk-bytes + --sota-scale-mix for 3B/7B/35B, keeping 500M untouched!
+    for prof_name, exp_chunk, exp_sota in [
+        ("v6_500m_en_115g", "3800", False),
+        ("v6_3b_bilingual_450g", "7680", True),
+        ("v6_7b_bilingual_1t", "15360", True),
+        ("v6_35b_bilingual_4t", "30720", True),
+    ]:
+        cmd = build_job_plan(tmp_path / prof_name, PROFILES[prof_name])["corpus_5domain"]
+        mc_idx = cmd.index("--max-chunk-bytes")
+        assert cmd[mc_idx + 1] == exp_chunk
+        assert ("--sota-scale-mix" in cmd) is exp_sota
+        if not exp_sota:
+            assert "--flagship-500m-mix" in cmd
+
+    # 5. End-to-end offline build_corpus smoke with grid_bytes=16384 + sota_scale_mix=True
+    out_dir = tmp_path / "sota_16k_smoke"
+    meta = build_corpus(
+        out_dir=out_dir,
+        smoke_quota=True,
+        v3_flat=True,
+        write_loss_mask=False,
+        grid_bytes=16384,
+        sota_scale_mix=True,
+        offline=True,
+        workers=1,
+        allowed_domains=[0, 2, 3],
+    )
+    assert meta["max_chunk_bytes"] == 15360
+    assert meta["sota_scale_mix"] is True
+    train_meta_disk = json.loads((out_dir / "train.meta.json").read_text(encoding="utf-8"))
+    assert train_meta_disk["max_chunk_bytes"] == 15360
+    assert train_meta_disk["sota_scale_mix"] is True
+    assert (out_dir / "train.bin").is_file() and (out_dir / "train.idx").is_file()
+    assert not (out_dir / "train.loss_mask.bin").exists()
+

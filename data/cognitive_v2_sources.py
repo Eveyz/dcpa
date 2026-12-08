@@ -81,6 +81,35 @@ SID_STACKEXCHANGE_QA_V6 = 57
 SID_OPENMATHINSTRUCT2_V6 = 58
 SID_COMMITPACKFT_PY_V6 = 59
 SID_PYTHON_EDU_V6 = 60
+# DCPA v6 3B/7B/35B SOTA 2025-2026 Frontier Scale Sources (61..74)
+SID_DCLM_BASELINE_V6 = 61
+SID_FINEWEB_EDU_FULL_V6 = 62
+SID_FINEPDFS_EN_V6 = 63
+SID_FINEPDFS_ZH_V6 = 64
+SID_DOLMINO_PES2O_V6 = 65
+SID_MEGAMATH_WEB_PRO_V6 = 66
+SID_DOLMINO_MATH_V6 = 67
+SID_STARCODERDATA_PY_V6 = 68
+SID_STARCODERDATA_JS_V6 = 69
+SID_OPENCODEINSTRUCT_V6 = 70
+SID_SMOLTALK2_MID_OT3_V6 = 71
+SID_NEMOTRON_PT_MATH_V6 = 72
+SID_NEMOTRON_PT_CODE_V6 = 73
+SID_OPENTHOUGHTS3_V6 = 74
+
+
+def recommended_max_chunk_bytes(grid_bytes: int) -> int:
+    """Compute lossless pre-chunk ceiling matched to model `grid_bytes` (~6-7% lane headroom).
+
+    Preserves exact legacy `3800` B for `grid_bytes == 4096` (200M/500M), and scales linearly
+    to `7680` (8 KB / 3B), `15360` (16 KB / 7B), `30720` (32 KB / 35B) so long PDFs, papers,
+    and repositories fill the wider SWA + EpisodicSlotBank windows without artificial 3.8 KB cuts.
+    """
+    gb = max(256, int(grid_bytes))
+    if gb == 4096:
+        return 3800
+    # Keep ~6.25% headroom (15/16 of grid_bytes), rounded down to multiple of 64 bytes
+    return max(256, ((gb * 15) // 16) & ~63)
 
 
 @dataclass(frozen=True)
@@ -320,6 +349,150 @@ V3_FLAT_SOURCE_DESCRIPTORS: dict[str, SourceDescriptor] = {
         text_fields=("text", "content"),
         description="Ungated clean educational Python modules (SmolLM Corpus python-edu).",
         config_name="python-edu",
+        split="train",
+    ),
+    # --- 3B / 7B / 35B SOTA 2025-2026 Frontier Scale Sources ---
+    "mlfoundations/dclm-baseline-1.0": SourceDescriptor(
+        repo_id="mlfoundations/dclm-baseline-1.0",
+        source_id=SID_DCLM_BASELINE_V6,
+        lang_id=0,
+        stage_tier=2,
+        text_fields=("text",),
+        description="Ungated 3.8T-token quality-filtered general English web corpus (MLFoundations DCLM-Baseline 1.0).",
+        config_name="default",
+        split="train",
+    ),
+    "HuggingFaceFW/fineweb-edu:full": SourceDescriptor(
+        repo_id="HuggingFaceFW/fineweb-edu",
+        source_id=SID_FINEWEB_EDU_FULL_V6,
+        lang_id=0,
+        stage_tier=2,
+        text_fields=("text",),
+        description="Ungated full 1.3T-token educational English web corpus (FineWeb-Edu default, score>=3.0).",
+        config_name="default",
+        split="train",
+    ),
+    "HuggingFaceFW/finepdfs:eng_Latn": SourceDescriptor(
+        repo_id="HuggingFaceFW/finepdfs",
+        source_id=SID_FINEPDFS_EN_V6,
+        lang_id=0,
+        stage_tier=3,
+        text_fields=("text",),
+        description="Ungated high-purity OCR-extracted English PDFs, textbooks, and technical manuals (FinePDFs eng_Latn).",
+        config_name="eng_Latn",
+        split="train",
+    ),
+    "HuggingFaceFW/finepdfs:cmn_Hani": SourceDescriptor(
+        repo_id="HuggingFaceFW/finepdfs",
+        source_id=SID_FINEPDFS_ZH_V6,
+        lang_id=1,
+        stage_tier=3,
+        text_fields=("text",),
+        description="Ungated high-purity OCR-extracted Chinese PDFs, textbooks, and papers (FinePDFs cmn_Hani).",
+        config_name="cmn_Hani",
+        split="train",
+    ),
+    "allenai/dolmino-mix-1124:pes2o": SourceDescriptor(
+        repo_id="allenai/dolmino-mix-1124",
+        source_id=SID_DOLMINO_PES2O_V6,
+        lang_id=0,
+        stage_tier=3,
+        text_fields=("text",),
+        description="Ungated academic STEM research papers from OLMo 2 annealing mix (Dolmino peS2o).",
+        config_name="pes2o",
+        split="train",
+    ),
+    "LLM360/MegaMath:web-pro": SourceDescriptor(
+        repo_id="LLM360/MegaMath",
+        source_id=SID_MEGAMATH_WEB_PRO_V6,
+        lang_id=2,
+        stage_tier=2,
+        text_fields=("text",),
+        description="Ungated frontier-scale mathematical web corpus (LLM360 MegaMath megamath-web-pro).",
+        config_name=None,
+        split="train",
+        data_dir="megamath-web-pro",
+    ),
+    "allenai/dolmino-mix-1124:math": SourceDescriptor(
+        repo_id="allenai/dolmino-mix-1124",
+        source_id=SID_DOLMINO_MATH_V6,
+        lang_id=2,
+        stage_tier=3,
+        text_fields=("text",),
+        description="Ungated OLMo 2 curated mathematical annealing subset (Dolmino math).",
+        config_name="math",
+        split="train",
+    ),
+    "bigcode/starcoderdata:python": SourceDescriptor(
+        repo_id="bigcode/starcoderdata",
+        source_id=SID_STARCODERDATA_PY_V6,
+        lang_id=3,
+        stage_tier=2,
+        text_fields=("content", "text"),
+        description="Large-scale permissive real-world Python source repositories (StarCoderData python; gated=auto).",
+        config_name=None,
+        split="train",
+        data_dir="python",
+    ),
+    "bigcode/starcoderdata:javascript": SourceDescriptor(
+        repo_id="bigcode/starcoderdata",
+        source_id=SID_STARCODERDATA_JS_V6,
+        lang_id=5,
+        stage_tier=2,
+        text_fields=("content", "text"),
+        description="Large-scale permissive real-world JavaScript repositories (StarCoderData javascript; gated=auto).",
+        config_name=None,
+        split="train",
+        data_dir="javascript",
+    ),
+    "nvidia/OpenCodeInstruct": SourceDescriptor(
+        repo_id="nvidia/OpenCodeInstruct",
+        source_id=SID_OPENCODEINSTRUCT_V6,
+        lang_id=3,
+        stage_tier=3,
+        text_fields=("output", "input"),
+        description="Ungated 5M unit-test-verified code instruction solutions (OpenCodeInstruct; extracts clean Python blocks).",
+        config_name="train",
+        split="train",
+    ),
+    "HuggingFaceTB/smoltalk2:mid-openthoughts3": SourceDescriptor(
+        repo_id="HuggingFaceTB/smoltalk2",
+        source_id=SID_SMOLTALK2_MID_OT3_V6,
+        lang_id=2,
+        stage_tier=3,
+        text_fields=("messages",),
+        description="Ungated SmolLM3 official Mid-Training long reasoning traces (SmolTalk2 Mid/OpenThoughts3_1.2M).",
+        config_name="Mid",
+        split="OpenThoughts3_1.2M",
+    ),
+    "nvidia/Llama-Nemotron-Post-Training-Dataset:math": SourceDescriptor(
+        repo_id="nvidia/Llama-Nemotron-Post-Training-Dataset",
+        source_id=SID_NEMOTRON_PT_MATH_V6,
+        lang_id=2,
+        stage_tier=3,
+        text_fields=("input", "output"),
+        description="Ungated NVIDIA R1-style mathematical reasoning & solution traces (Llama-Nemotron SFT/math).",
+        config_name="SFT",
+        split="math",
+    ),
+    "nvidia/Llama-Nemotron-Post-Training-Dataset:code": SourceDescriptor(
+        repo_id="nvidia/Llama-Nemotron-Post-Training-Dataset",
+        source_id=SID_NEMOTRON_PT_CODE_V6,
+        lang_id=3,
+        stage_tier=3,
+        text_fields=("input", "output"),
+        description="Ungated NVIDIA R1-style code reasoning solutions (Llama-Nemotron SFT/code; extracts clean Python blocks).",
+        config_name="SFT",
+        split="code",
+    ),
+    "open-thoughts/OpenThoughts3-1.2M": SourceDescriptor(
+        repo_id="open-thoughts/OpenThoughts3-1.2M",
+        source_id=SID_OPENTHOUGHTS3_V6,
+        lang_id=2,
+        stage_tier=3,
+        text_fields=("conversations",),
+        description="Ungated 1.2M distilled multi-domain math/science/code reasoning chains (OpenThoughts3-1.2M).",
+        config_name="default",
         split="train",
     ),
 }
@@ -1324,7 +1497,7 @@ def stream_v3_flat_source(
             ds = load_dataset(*load_args, split=desc.split, streaming=True, **extra_kw, **hf_token_kwargs())
         for row in ds:
             text_val = ""
-            if repo_id == "HuggingFaceFW/fineweb-edu":
+            if repo_id in ("HuggingFaceFW/fineweb-edu", "HuggingFaceFW/fineweb-edu:full"):
                 sc = row.get("score")
                 if sc is not None and float(sc) < 3.0:
                     continue
@@ -1358,13 +1531,43 @@ def stream_v3_flat_source(
                 sol = str(row.get("generated_solution") or "").strip()
                 if prob and sol:
                     text_val = f"Problem:\n{prob}\n\nSolution:\n{sol}\n"
+            elif repo_id == "nvidia/OpenCodeInstruct":
+                avg_sc = row.get("average_test_score")
+                if avg_sc is not None:
+                    try:
+                        if float(avg_sc) < 0.8:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                out_raw = str(row.get("output") or "").strip()
+                py_blocks = re.findall(r"```(?:python|py)\s*\n(.*?)```", out_raw, flags=re.DOTALL | re.IGNORECASE)
+                if py_blocks:
+                    text_val = "\n\n".join(b.strip() for b in py_blocks if b.strip()) + "\n"
+            elif repo_id.startswith("nvidia/Llama-Nemotron-Post-Training-Dataset"):
+                inp = row.get("input")
+                out_raw = str(row.get("output") or "").strip()
+                if isinstance(inp, list):
+                    q_parts = [
+                        str(t.get("content") or t.get("value") or "").strip()
+                        for t in inp
+                        if isinstance(t, dict)
+                    ]
+                    q_txt = "\n".join(p for p in q_parts if p)
+                else:
+                    q_txt = str(inp or "").strip()
+                if desc.lang_id == 3:
+                    py_blocks = re.findall(r"```(?:python|py)\s*\n(.*?)```", out_raw, flags=re.DOTALL | re.IGNORECASE)
+                    if py_blocks:
+                        text_val = "\n\n".join(b.strip() for b in py_blocks if b.strip()) + "\n"
+                elif q_txt and out_raw:
+                    text_val = f"Problem:\n{q_txt}\n\nSolution:\n{out_raw}\n"
             else:
                 for field in desc.text_fields:
                     v = row.get(field)
                     if isinstance(v, str) and v.strip():
                         text_val = v
                         break
-                    if field == "conversations" and isinstance(v, list):
+                    if field in ("conversations", "messages") and isinstance(v, list):
                         parts = [
                             str(turn.get("value") or turn.get("content") or "").strip()
                             for turn in v

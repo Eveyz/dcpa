@@ -35,7 +35,7 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from data.cognitive_v2_sources import V3_FLAT_SOURCE_DESCRIPTORS
+from data.cognitive_v2_sources import V3_FLAT_SOURCE_DESCRIPTORS, recommended_max_chunk_bytes
 from data.ragged_dataloader import IDX_RECORD_FMT, IDX_RECORD_SIZE
 
 
@@ -63,10 +63,19 @@ class DataProfileSpec:
     cap_agent_long_mb: float = 0.0
     corpus_loss_mask: Optional[bool] = None
     flagship_500m_mix: bool = False
+    sota_scale_mix: bool = False
+    grid_bytes: int = 4096
+    max_chunk_bytes: Optional[int] = None
 
     @property
     def effective_corpus_loss_mask(self) -> bool:
         return bool(self.v3_flat) if self.corpus_loss_mask is None else bool(self.corpus_loss_mask)
+
+    @property
+    def effective_max_chunk_bytes(self) -> int:
+        if self.max_chunk_bytes is not None:
+            return int(self.max_chunk_bytes)
+        return recommended_max_chunk_bytes(self.grid_bytes)
 
 
 PROFILES: dict[str, DataProfileSpec] = {
@@ -454,9 +463,9 @@ PROFILES: dict[str, DataProfileSpec] = {
     "v6_3b_bilingual_450g": DataProfileSpec(
         name="v6_3b_bilingual_450g",
         description=(
-            "DCPA v6 3B (3.04B / 517M active) Lean-Production 6-domain bilingual corpus (~450 GB unique text: "
-            "~408 GB pretrain [EN+ZH+Formal/Math+Python+SQL+JS] + ~36 GB 7-shard WSD cap_data + 5 GB SFT; "
-            "~112B unique / ~200B seen BPE-equiv tokens @ 1.8 ep on 8xH100; pretrain omits .loss_mask.bin)."
+            "DCPA v6 3B (3.04B / 517M active) Lean-Production 6-domain bilingual SOTA corpus (~450 GB unique text, "
+            "max_chunk_bytes=7680 matched to 8 KB grid: ~408 GB pretrain [DCLM + FineWeb-Edu full + FinePDFs EN/ZH + "
+            "Dolmino + MegaMath + SmolTalk2/Nemotron + StarCoderData/OpenCodeInstruct] + ~36 GB 7-shard cap_data + 5 GB SFT)."
         ),
         smoke_quota=False,
         corpus_scale_factor=950.0,
@@ -478,13 +487,15 @@ PROFILES: dict[str, DataProfileSpec] = {
         en_chat_sft=False,
         corpus_loss_mask=False,
         flagship_500m_mix=True,
+        sota_scale_mix=True,
+        grid_bytes=8192,
     ),
     "v6_7b_bilingual_1t": DataProfileSpec(
         name="v6_7b_bilingual_1t",
         description=(
-            "DCPA v6 7B (6.98B / 1.13B active) Cloud-Pro 6-domain bilingual corpus (~1.05 TB unique text: "
-            "~960 GB pretrain [EN+ZH+Formal/Math+Python+SQL+JS] + ~78 GB 7-shard WSD cap_data + 10 GB SFT; "
-            "~260B unique / ~500B seen BPE-equiv tokens @ 2.0 ep on 16xH100; pretrain omits .loss_mask.bin)."
+            "DCPA v6 7B (6.98B / 1.13B active) Cloud-Pro 6-domain bilingual SOTA corpus (~1.05 TB unique text, "
+            "max_chunk_bytes=15360 matched to 16 KB grid: ~960 GB pretrain [DCLM + FineWeb-Edu full + FinePDFs EN/ZH + "
+            "Dolmino + MegaMath + SmolTalk2/Nemotron + StarCoderData/OpenCodeInstruct] + ~78 GB 7-shard cap_data + 10 GB SFT)."
         ),
         smoke_quota=False,
         corpus_scale_factor=2240.0,
@@ -506,13 +517,15 @@ PROFILES: dict[str, DataProfileSpec] = {
         en_chat_sft=False,
         corpus_loss_mask=False,
         flagship_500m_mix=True,
+        sota_scale_mix=True,
+        grid_bytes=16384,
     ),
     "v6_35b_bilingual_4t": DataProfileSpec(
         name="v6_35b_bilingual_4t",
         description=(
-            "DCPA v6 35B (35.26B / 3.73B active) Frontier Ultra 6-domain bilingual corpus (~4.0 TB unique text: "
-            "~3.75 TB pretrain [EN+ZH+Formal/Math+Python+SQL+JS] + ~210 GB 7-shard WSD cap_data + 25 GB SFT; "
-            "~1.0T unique / ~2.0T seen BPE-equiv tokens @ 2.0 ep on 64xH100/B200; pretrain omits .loss_mask.bin)."
+            "DCPA v6 35B (35.26B / 3.73B active) Frontier Ultra 6-domain bilingual SOTA corpus (~4.0 TB unique text, "
+            "max_chunk_bytes=30720 matched to 32 KB grid: ~3.75 TB pretrain [DCLM + FineWeb-Edu full + FinePDFs EN/ZH + "
+            "Dolmino + MegaMath + SmolTalk2/Nemotron + StarCoderData/OpenCodeInstruct] + ~210 GB 7-shard cap_data + 25 GB SFT)."
         ),
         smoke_quota=False,
         corpus_scale_factor=8750.0,
@@ -534,6 +547,8 @@ PROFILES: dict[str, DataProfileSpec] = {
         en_chat_sft=False,
         corpus_loss_mask=False,
         flagship_500m_mix=True,
+        sota_scale_mix=True,
+        grid_bytes=32768,
     ),
 }
 
@@ -739,11 +754,17 @@ def build_job_plan(
     python_bin: str = sys.executable,
     seed: int = 2026,
     offline_synthetic: bool = False,
+    grid_bytes_override: Optional[int] = None,
 ) -> dict[str, list[str]]:
-    """Construct the 5 concurrent builder command lines."""
+    """Construct the concurrent builder command lines."""
     data_dir = nvme_root / "data"
     cap_dir = nvme_root / "cap_data"
     sft_dir = nvme_root / "sft_data"
+    eff_max_chunk = (
+        recommended_max_chunk_bytes(grid_bytes_override)
+        if grid_bytes_override is not None
+        else spec.effective_max_chunk_bytes
+    )
 
     corpus_cmd = [
         python_bin,
@@ -766,7 +787,10 @@ def build_job_plan(
     if spec.v3_flat:
         corpus_cmd.append("--v3-flat")
         corpus_cmd.append("--write-loss-mask" if spec.effective_corpus_loss_mask else "--no-loss-mask")
-    if spec.flagship_500m_mix:
+        corpus_cmd.extend(["--max-chunk-bytes", str(eff_max_chunk)])
+    if spec.sota_scale_mix:
+        corpus_cmd.append("--sota-scale-mix")
+    elif spec.flagship_500m_mix:
         corpus_cmd.append("--flagship-500m-mix")
     if spec.domains:
         corpus_cmd.extend(["--domains", spec.domains])
@@ -952,6 +976,7 @@ def prepare_vast_corpus(
     max_parallel_jobs: int = 6,
     seed: int = 2026,
     offline_synthetic: bool = False,
+    grid_bytes: Optional[int] = None,
 ) -> dict[str, Any]:
     if profile not in PROFILES:
         raise ValueError(f"Unknown profile {profile!r}; choose from {sorted(PROFILES)}")
@@ -962,7 +987,19 @@ def prepare_vast_corpus(
     if resolved_str.startswith(("/content/drive", "/mnt/gdrive")):
         raise ValueError(f"Refusing to place Vast.ai NVMe shards on FUSE mount: {resolved_str}")
 
-    plan = build_job_plan(root, spec, seed=seed, offline_synthetic=offline_synthetic)
+    eff_grid_bytes = int(grid_bytes) if grid_bytes is not None else int(spec.grid_bytes)
+    eff_max_chunk = (
+        recommended_max_chunk_bytes(grid_bytes)
+        if grid_bytes is not None
+        else spec.effective_max_chunk_bytes
+    )
+    plan = build_job_plan(
+        root,
+        spec,
+        seed=seed,
+        offline_synthetic=offline_synthetic,
+        grid_bytes_override=grid_bytes,
+    )
     env_overrides = {
         "HF_HUB_ENABLE_HF_TRANSFER": "1",
         "HF_XET_HIGH_PERFORMANCE": "1",
@@ -996,6 +1033,9 @@ def prepare_vast_corpus(
             "profile": spec.name,
             "description": spec.description,
             "v3_flat": spec.v3_flat,
+            "sota_scale_mix": spec.sota_scale_mix,
+            "grid_bytes": eff_grid_bytes,
+            "max_chunk_bytes": eff_max_chunk,
             "v3_sources": sorted(V3_FLAT_SOURCE_DESCRIPTORS.keys()) if spec.v3_flat else [],
             "nvme_root": str(root),
             "data_dir": str(root / "data"),
@@ -1177,6 +1217,12 @@ def main() -> None:
         help="Optional output .tar.zst path to snapshot all built shards.",
     )
     ap.add_argument("--max-parallel-jobs", type=int, default=6)
+    ap.add_argument(
+        "--grid-bytes",
+        type=int,
+        default=None,
+        help="Optional model grid_bytes override (e.g. 8192/16384/32768) to auto-scale pretrain --max-chunk-bytes.",
+    )
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--force", action="store_true", help="Rebuild even if valid shards already exist.")
     ap.add_argument("--offline-synthetic", action="store_true", help="Pass --offline to capability/SFT builders.")
@@ -1198,6 +1244,7 @@ def main() -> None:
         max_parallel_jobs=args.max_parallel_jobs,
         seed=args.seed,
         offline_synthetic=args.offline_synthetic,
+        grid_bytes=args.grid_bytes,
     )
     if args.dry_run:
         print(json.dumps(res, indent=2, ensure_ascii=False))

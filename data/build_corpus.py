@@ -63,6 +63,7 @@ from data.cognitive_v2_sources import (
     encode_fixed_point_loss_mask,
     infer_corpus_style_id,
     prechunk_document,
+    recommended_max_chunk_bytes,
     scan_code_lexical,
     stream_en_cosmopedia_s2,
     stream_en_finephrase_s1,
@@ -1334,8 +1335,9 @@ def _populate_v3_flat_domain(
     seed: int = 2026,
     max_chunk_bytes: int = 3800,
     flagship_500m_mix: bool = False,
+    sota_scale_mix: bool = False,
 ) -> dict[str, Any]:
-    """Populate one DCPA-Flat v3.3 / v6-500M domain (`0..5`) with lossless pre-chunking & optional per-source caps."""
+    """Populate one DCPA-Flat v3.3 / v6-500M / v6-3B..35B domain (`0..5`) with lossless pre-chunking & per-source caps."""
     t0 = time.perf_counter()
 
     def _emit_prechunked(raw_text: str, sid: int) -> None:
@@ -1355,7 +1357,53 @@ def _populate_v3_flat_domain(
 
     if not offline:
         total_target = acc.train_target + acc.val_target
-        if flagship_500m_mix:
+        if sota_scale_mix:
+            # 2025-2026 Frontier 3B/7B/35B 4-Pillar SOTA mix (DCLM + FineWeb-Edu full + FinePDFs + Dolmino peS2o/math +
+            # MegaMath + SmolTalk2/Llama-Nemotron reasoning traces + StarCoderData/OpenCodeInstruct/CommitPackFT)
+            v3_sota_by_lang: dict[int, tuple[tuple[str, float], ...]] = {
+                0: (
+                    ("wikimedia/wikipedia", 0.06),
+                    ("HuggingFaceFW/finepdfs:eng_Latn", 0.16),
+                    ("allenai/dolmino-mix-1124:pes2o", 0.10),
+                    ("HuggingFaceTB/smollm-corpus", 0.12),
+                    ("HuggingFaceH4/stack-exchange-preferences", 0.06),
+                    ("HuggingFaceFW/fineweb-edu:full", 0.28),
+                    ("mlfoundations/dclm-baseline-1.0", 1.00),
+                ),
+                1: (
+                    ("HuggingFaceFW/finepdfs:cmn_Hani", 0.18),
+                    ("opencsg/chinese-cosmopedia", 0.14),
+                    ("opencsg/chinese-fineweb-edu-v2", 0.28),
+                    ("opencsg/Fineweb-Edu-Chinese-V2.1", 0.18),
+                    ("epfml/FineWeb2-HQ", 1.00),
+                    ("BAAI/CCI3-HQ", 1.00),
+                ),
+                2: (
+                    ("LLM360/MegaMath:web-pro", 0.28),
+                    ("allenai/dolmino-mix-1124:math", 0.14),
+                    ("HuggingFaceTB/finemath", 0.20),
+                    ("nvidia/OpenMathInstruct-2", 0.16),
+                    ("HuggingFaceTB/smoltalk2:mid-openthoughts3", 0.08),
+                    ("nvidia/Llama-Nemotron-Post-Training-Dataset:math", 0.08),
+                    ("open-web-math/open-web-math", 1.00),
+                ),
+                3: (
+                    ("bigcode/commitpackft", 0.05),
+                    ("nvidia/OpenCodeInstruct", 0.12),
+                    ("nvidia/OpenCodeReasoning-2", 0.10),
+                    ("HuggingFaceTB/smollm-corpus:python-edu", 0.28),
+                    ("bigcode/starcoderdata:python", 0.30),
+                    ("tokyotech-llm/swallow-code-v2", 1.00),
+                ),
+                4: (),
+                5: (
+                    ("bigcode/starcoderdata:javascript", 0.45),
+                    ("nvidia/Nemotron-CC-Code-v1", 0.35),
+                    ("bigcode/the-stack-smol-xl", 1.00),
+                ),
+            }
+            source_plan = v3_sota_by_lang.get(lang_id, ())
+        elif flagship_500m_mix:
             # Explicit per-source sub-quotas guarantee every high-value source enters the 500M flagship corpus!
             v3_plan_by_lang: dict[int, tuple[tuple[str, float], ...]] = {
                 0: (
@@ -1426,7 +1474,7 @@ def _populate_v3_flat_domain(
                 break
             src_start_bytes = acc.train_bytes + acc.val_bytes
             src_cap_bytes = int(total_target * share) if share < 0.999 else total_target
-            tag = "v6_500m" if flagship_500m_mix else "v3_flat"
+            tag = "v6_sota" if sota_scale_mix else ("v6_500m" if flagship_500m_mix else "v3_flat")
             print(
                 f"  -> [{tag} | lang_id={lang_id}] streaming {repo_id} "
                 f"(cap={src_cap_bytes / (1024*1024):.1f} MB)...",
@@ -1483,6 +1531,7 @@ def _populate_single_domain(
     seed: int = 2026,
     max_chunk_bytes: int = 3800,
     flagship_500m_mix: bool = False,
+    sota_scale_mix: bool = False,
 ) -> dict[str, Any]:
     """Populate a single `lang_id` (`0..5`) via `emit_fn(acc, doc_bytes, source_id, max_depth, [loss_mask_bytes])`."""
     if v3_flat:
@@ -1497,6 +1546,7 @@ def _populate_single_domain(
             seed=seed,
             max_chunk_bytes=max_chunk_bytes,
             flagship_500m_mix=flagship_500m_mix,
+            sota_scale_mix=sota_scale_mix,
         )
     if cognitive_v2:
         return _populate_cognitive_v2_domain(
@@ -1716,6 +1766,7 @@ def _worker_spool_domain(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
         max_chunk_bytes,
         offline,
         flagship_500m_mix,
+        sota_scale_mix,
     ) = args_tuple
     spool_dir = Path(spool_dir_str)
     spool_dir.mkdir(parents=True, exist_ok=True)
@@ -1791,6 +1842,7 @@ def _worker_spool_domain(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
             seed=seed,
             max_chunk_bytes=max_chunk_bytes,
             flagship_500m_mix=flagship_500m_mix,
+            sota_scale_mix=sota_scale_mix,
         )
     return {
         "lang_id": lang_id,
@@ -1815,13 +1867,19 @@ def build_corpus(
     cognitive_v2: bool = False,
     v3_flat: bool = False,
     write_loss_mask: Optional[bool] = None,
-    max_chunk_bytes: int = 3800,
+    max_chunk_bytes: Optional[int] = None,
+    grid_bytes: Optional[int] = None,
     offline: bool = False,
     hf_token: Optional[str] = None,
     allowed_domains: Optional[tuple[int, ...] | list[int] | set[int]] = None,
     flagship_500m_mix: bool = False,
+    sota_scale_mix: bool = False,
 ) -> dict[str, Any]:
     """Stream, filter, deduplicate, and write DCPA `.bin/.idx/.meta.json` (and optional `.loss_mask.bin`) shards."""
+    if max_chunk_bytes is None:
+        eff_max_chunk_bytes = recommended_max_chunk_bytes(grid_bytes) if grid_bytes is not None else 3800
+    else:
+        eff_max_chunk_bytes = int(max_chunk_bytes)
     if v3_flat:
         cognitive_v2 = True
     eff_write_loss_mask = bool(v3_flat) if write_loss_mask is None else bool(write_loss_mask)
@@ -1985,9 +2043,10 @@ def build_corpus(
                         bool(cognitive_v2),
                         bool(v3_flat),
                         bool(write_loss_mask),
-                        int(max_chunk_bytes),
+                        int(eff_max_chunk_bytes),
                         bool(offline),
                         bool(flagship_500m_mix),
+                        bool(sota_scale_mix),
                     )
                     for lid in active_ids
                 ]
@@ -2070,8 +2129,9 @@ def build_corpus(
                     v3_flat=bool(v3_flat),
                     offline=bool(offline),
                     seed=seed,
-                    max_chunk_bytes=int(max_chunk_bytes),
+                    max_chunk_bytes=int(eff_max_chunk_bytes),
                     flagship_500m_mix=bool(flagship_500m_mix),
+                    sota_scale_mix=bool(sota_scale_mix),
                 )
 
     def _file_blake2b(path: Path) -> str:
@@ -2087,6 +2147,8 @@ def build_corpus(
         "mode": mode,
         "scale_factor": float(scale_factor),
         "stem_upgrade": bool(stem_upgrade),
+        "max_chunk_bytes": int(eff_max_chunk_bytes),
+        "sota_scale_mix": bool(sota_scale_mix),
         "seed": seed,
         "idx_format": IDX_RECORD_FMT,
         "idx_record_bytes": IDX_RECORD_SIZE,
@@ -2132,6 +2194,8 @@ def build_corpus(
         "stem_upgrade": bool(stem_upgrade),
         "cognitive_v2": bool(cognitive_v2),
         "v3_flat": bool(v3_flat),
+        "max_chunk_bytes": int(eff_max_chunk_bytes),
+        "sota_scale_mix": bool(sota_scale_mix),
         "write_loss_mask": bool(write_loss_mask),
         "loss_mask_encoding": "fixed_point_x10" if write_loss_mask else None,
         "offline": bool(offline),
@@ -2258,10 +2322,21 @@ def main() -> None:
         help="Use explicit per-source 500M flagship sub-quotas (Wikipedia + StackExchange + Cosmopedia + FineWeb-Edu + OpenMathInstruct-2 + FineMath + CommitPackFT + OpenCodeReasoning + Swallow-Code).",
     )
     ap.add_argument(
+        "--sota-scale-mix",
+        action="store_true",
+        help="Use 2025-2026 frontier 3B/7B/35B 4-pillar SOTA mix (DCLM-Baseline + FineWeb-Edu full + FinePDFs EN/ZH + Dolmino peS2o/math + MegaMath + SmolTalk2/Llama-Nemotron reasoning + StarCoderData/OpenCodeInstruct).",
+    )
+    ap.add_argument(
+        "--grid-bytes",
+        type=int,
+        default=None,
+        help="Optional model grid_bytes (e.g. 4096/8192/16384/32768) used to auto-scale --max-chunk-bytes when not explicitly set.",
+    )
+    ap.add_argument(
         "--max-chunk-bytes",
         type=int,
-        default=3800,
-        help="Maximum UTF-8 byte length per lossless pre-chunk in --v3-flat mode (default: 3800).",
+        default=None,
+        help="Maximum UTF-8 byte length per lossless pre-chunk in --v3-flat mode (default: auto from --grid-bytes or 3800).",
     )
     ap.add_argument(
         "--offline",
@@ -2299,10 +2374,12 @@ def main() -> None:
         v3_flat=args.v3_flat,
         write_loss_mask=args.write_loss_mask,
         max_chunk_bytes=args.max_chunk_bytes,
+        grid_bytes=args.grid_bytes,
         offline=args.offline,
         hf_token=args.hf_token,
         allowed_domains=dom_list,
         flagship_500m_mix=args.flagship_500m_mix,
+        sota_scale_mix=args.sota_scale_mix,
     )
 
 

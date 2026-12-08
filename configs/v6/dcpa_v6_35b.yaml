@@ -69,7 +69,7 @@ data:
   idx_format: "<QIBBBB"
   corpus_profile: v6_35b_bilingual_4t
   episodic_mix_prob: 0.03
-  anneal_cap_prob: 0.45
+  anneal_cap_prob: 0.20
   domain_weights:
     0: 0.36
     1: 0.22

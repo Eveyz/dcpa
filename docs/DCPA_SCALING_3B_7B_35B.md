@@ -83,7 +83,7 @@
 
 | 阶段 | `v6_3b` | `v6_7b` | `v6_35b` | 关键目标 |
 | :--- | :--- | :--- | :--- | :--- |
-| **WSD 能力退火包 (`cap_data`, 后 18% 按 45% 混采)** | **`36 GB`** (7 分片) | **`78 GB`** (7 分片) | **`210 GB`** (7 分片) | 推理 / 代码 / 指令 / 写作 / 工具 / 抗噪记忆 / 长程 Agent |
+| **WSD 能力退火包 (`cap_data`, 后 18% 按 20% 混采)** | **`36 GB`** (7 分片) | **`78 GB`** (7 分片) | **`210 GB`** (7 分片) | 80% 自然语料保语感 + 20% 推理 / 代码 / 指令 / 写作 / 抗噪记忆 / Agent |
 | **均衡 SFT (`sft_data` + `cap_data` 混采)** | `5 GB` 池，跑 `2.5–4 GB` (`lr=3e-5`) | `10 GB` 池，跑 `5–8 GB` (`lr=2e-5`) | `25 GB` 池，跑 `12–20 GB` (`lr=1.5e-5`) | 中英自然对话 + 多轮记忆覆写 + 代码/推理 + 轻 Agent 平衡 |
 | **超长连续流 SFT (`agent_long16k/32k`)** | `16 KB`, `500` 步 (`lr=1e-5`) | `32 KB`, `600` 步 (`lr=8e-6`) | `64 KB`, `800` 步 (`lr=5e-6`) | 锤炼 `768–2048` 海马体槽跨 50–100+ 分块零衰减 |
 | **本地沙盒 GRPO (`train_agent_rl_v6.py`)** | `300` 步, `G=8`, `kl=0.04` | `500` 步, `G=8`, `kl=0.04` | `800` 步, `G=8`, `kl=0.03` | Python TIR / 多文件改代码 / 运维排障 / 防注入真实奖励 |
@@ -138,7 +138,7 @@ torchrun --standalone --nproc_per_node=8 train/train_v6.py \
   --config configs/v6/dcpa_v6_3b.yaml \
   --data-dir /raid/dcpa_3b/data \
   --anneal-cap-dir /raid/dcpa_3b/cap_data \
-  --anneal-cap-prob 0.45 \
+  --anneal-cap-prob 0.20 \
   --out-dir /raid/runs/pretrain_3b_bilingual \
   --resume auto --amp bf16 --compile --grad-checkpoint \
   --eval-loop-depths 1,2,3,4,6

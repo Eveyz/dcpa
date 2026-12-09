@@ -2104,14 +2104,34 @@ def collect_qwen4_mlp_input_samples(
 
 
 def _compute_masked_causal_nll(logits: torch.Tensor, input_ids: torch.Tensor, loss_mask: Optional[torch.Tensor]) -> torch.Tensor:
-    shift_logits = logits[:, :-1, :].float()
+    """Memory-efficient masked causal NLL: only upcasts & runs FP32 CE on `w > 0` tokens.
+
+    On 248K-vocab models (Qwen3.5/Qwen4) with response-only supervision (30-80 active tokens out of
+    1536), slicing before `.float()` saves >4 GiB of FP32 logit/softmax/grad VRAM with bit-exact parity!
+    """
     shift_labels = input_ids[:, 1:].to(device=logits.device, dtype=torch.long)
-    ce = F.cross_entropy(shift_logits.reshape(-1, shift_logits.shape[-1]), shift_labels.reshape(-1), reduction="none").view_as(shift_labels)
     if loss_mask is not None:
         w = loss_mask[:, 1:].to(device=logits.device, dtype=torch.float32)
-    else:
-        w = torch.ones_like(ce)
-    return (ce * w).sum() / w.sum().clamp_min(1.0)
+        active = w > 0.0
+        if bool(active.any().item()):
+            sel_logits = logits[:, :-1, :][active].float()
+            sel_labels = shift_labels[active]
+            sel_w = w[active]
+            ce = F.cross_entropy(sel_logits, sel_labels, reduction="none")
+            return (ce * sel_w).sum() / sel_w.sum().clamp_min(1.0)
+        return logits[:, :1, :1].sum().float() * 0.0
+    # Chunk over sequence length when all tokens are active to avoid peak FP32 [B, T, V] spikes
+    B, Tm1, V = logits[:, :-1, :].shape
+    if B * Tm1 <= 256:
+        return F.cross_entropy(logits[:, :-1, :].reshape(-1, V).float(), shift_labels.reshape(-1), reduction="mean")
+    flat_l = logits[:, :-1, :].reshape(-1, V)
+    flat_y = shift_labels.reshape(-1)
+    n_tot = flat_y.shape[0]
+    acc = torch.zeros((), device=logits.device, dtype=torch.float32)
+    for start in range(0, n_tot, 256):
+        end = min(start + 256, n_tot)
+        acc = acc + F.cross_entropy(flat_l[start:end].float(), flat_y[start:end], reduction="sum")
+    return acc / float(max(n_tot, 1))
 
 
 @torch.no_grad()

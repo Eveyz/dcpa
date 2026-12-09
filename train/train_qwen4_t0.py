@@ -473,10 +473,20 @@ def run_episodic_graft_loop(
             finally:
                 wrapper.episodic_bank = ep_bak
             with torch.no_grad():
-                bl = base_out.logits[:, :-1, :].float()
-                ce_raw = F.cross_entropy(
-                    bl.reshape(-1, bl.shape[-1]), ids[:, 1:].reshape(-1), reduction="none"
-                ).view_as(ids[:, 1:])
+                # Chunked FP32 CE avoids materializing a 1.42 GiB [B, T, 248K] FP32 logit tensor on L4 24G!
+                b_lg = base_out.logits[:, :-1, :]
+                b_y = ids[:, 1:]
+                B_s, Tm1_s, V_s = b_lg.shape
+                ce_chunks: list[torch.Tensor] = []
+                for t0 in range(0, Tm1_s, 256):
+                    t1 = min(t0 + 256, Tm1_s)
+                    c_ce = F.cross_entropy(
+                        b_lg[:, t0:t1, :].reshape(-1, V_s).float(),
+                        b_y[:, t0:t1].reshape(-1),
+                        reduction="none",
+                    ).view(B_s, t1 - t0)
+                    ce_chunks.append(c_ce)
+                ce_raw = torch.cat(ce_chunks, dim=1)
                 val_m = am[:, 1:].float()
                 mu = float((ce_raw * val_m).sum().item() / max(float(val_m.sum().item()), 1.0))
                 sd = math.sqrt(max(float((((ce_raw - mu) ** 2) * val_m).sum().item() / max(float(val_m.sum().item()), 1.0)), 0.0625))
@@ -485,20 +495,32 @@ def run_episodic_graft_loop(
                 s_rel = torch.zeros_like(lm)
                 s_rel[:, 1:] = ((ce_raw - s_ema_run) / max(s_std_run, 0.25)).clamp(-4.0, 4.0) * val_m
                 surp_cache[b_idx] = s_rel.detach().cpu()
+            del base_out, b_lg, ce_chunks, ce_raw, val_m, s_rel
+            if ref_dev.type == "cuda" and step_i == start_step:
+                torch.cuda.empty_cache()
         surp = surp_cache[b_idx].to(ref_dev)
 
         with wrapper.qsa_train_window_scope(eff_qsa_win):
             with amp_autocast(ref_dev, enabled=eff_bf16):
                 out = wrapper(ids, attention_mask=am, token_surprise=surp, use_cache=False)
-            shift_logits = out.logits[:, :-1, :].float()
-            shift_labels = ids[:, 1:]
-            ce = F.cross_entropy(shift_logits.reshape(-1, shift_logits.shape[-1]), shift_labels.reshape(-1), reduction="none").view_as(shift_labels)
+            # Sparse response-only FP32 CE: slices ONLY `w > 0` tokens (~30/1536) before `.float()`,
+            # cutting FP32 logit/softmax/grad peak VRAM by >4 GiB on 248K-vocab Qwen3.5/Qwen4!
             w = lm[:, 1:].float()
-            loss_lang = (ce * w).sum() / w.sum().clamp_min(1.0)
+            active = w > 0.0
+            if bool(active.any().item()):
+                sel_logits = out.logits[:, :-1, :][active].float()
+                sel_labels = ids[:, 1:][active]
+                sel_w = w[active]
+                ce = F.cross_entropy(sel_logits, sel_labels, reduction="none")
+                loss_lang = (ce * sel_w).sum() / sel_w.sum().clamp_min(1.0)
+            else:
+                loss_lang = out.logits[:, :1, :1].sum().float() * 0.0
             loss_ortho = wrapper.last_ortho_loss if wrapper.last_ortho_loss is not None else torch.zeros((), device=ref_dev)
             loss = loss_lang + 0.01 * loss_ortho.to(loss_lang.device)
+            loss_val = float(loss_lang.item())
             loss.backward()
         wrapper.clear_forward_cache()
+        del out, loss, loss_lang, loss_ortho
         torch.nn.utils.clip_grad_norm_(wrapper.episodic_bank.parameters(), 1.0)
         opt.step()
         cur_step = step_i + 1
@@ -507,7 +529,7 @@ def run_episodic_graft_loop(
             gate_v = float(torch.tanh(wrapper.episodic_bank.gate_out).item())
             mass = float(wrapper.last_episodic_stats.get("mean_attn_mass", 0.0))
             print(
-                f"  [Tier-2 Episodic] step {cur_step}/{n_steps} | loss={float(loss_lang.item()):.4f} "
+                f"  [Tier-2 Episodic] step {cur_step}/{n_steps} | loss={loss_val:.4f} "
                 f"| gate={gate_v:.4f} | ep_mass={mass:.3f}",
                 flush=True,
             )
@@ -563,11 +585,21 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
         except Exception:
             pass
     ref_dev = wrapper._layer_device(wrapper.info.episodic_write_layer)
-    if ref_dev.type == "cuda" and hasattr(wrapper.base_model, "gradient_checkpointing_enable"):
-        try:
-            wrapper.base_model.gradient_checkpointing_enable()
-        except Exception:
-            pass
+    if ref_dev.type == "cuda":
+        for ck_tgt in (
+            wrapper.base_model,
+            getattr(getattr(wrapper.base_model, "model", None), "language_model", None),
+        ):
+            if ck_tgt is not None and hasattr(ck_tgt, "gradient_checkpointing_enable"):
+                try:
+                    ck_tgt.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                except TypeError:
+                    try:
+                        ck_tgt.gradient_checkpointing_enable()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
 
     data_dir = Path(args.data_dir)
     t2_train_rows = load_jsonl(data_dir / "episodic_tier2_train.jsonl")

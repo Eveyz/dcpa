@@ -2229,11 +2229,21 @@ def train_qwen4_plugin(
             wrapper.base_model.enable_input_require_grads()
         except Exception:
             pass
-    if ref_dev.type == "cuda" and hasattr(wrapper.base_model, "gradient_checkpointing_enable"):
-        try:
-            wrapper.base_model.gradient_checkpointing_enable()
-        except Exception:
-            pass
+    if ref_dev.type == "cuda":
+        for ck_tgt in (
+            wrapper.base_model,
+            getattr(getattr(wrapper.base_model, "model", None), "language_model", None),
+        ):
+            if ck_tgt is not None and hasattr(ck_tgt, "gradient_checkpointing_enable"):
+                try:
+                    ck_tgt.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                except TypeError:
+                    try:
+                        ck_tgt.gradient_checkpointing_enable()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
 
     n_main = max(1, int(steps))
     n_polish = max(6, min(30, n_main // 4)) if polish_steps is None else max(0, int(polish_steps))
@@ -2512,6 +2522,7 @@ def train_qwen4_plugin(
                 + float(diversity_weight) * (div_l / nf)
             )
             loss.backward()
+            del out, nll, rep_l, att_l, div_l, loss
             torch.nn.utils.clip_grad_norm_(plugin_mod.parameters(), 1.0)
             opt.step()
             main_step = step_i + 1
@@ -2605,6 +2616,7 @@ def train_qwen4_plugin(
                     out = wrapper(ids, attention_mask=am_d, use_cache=False)
                 nll_p = _compute_masked_causal_nll(out.logits, ids, lm_d)
                 nll_p.backward()
+                del out, nll_p
                 torch.nn.utils.clip_grad_norm_([plugin_mod.w_gu, plugin_mod.w_d, plugin_mod.alpha_raw], 1.0)
                 opt_p.step()
                 with torch.no_grad():
@@ -3062,9 +3074,13 @@ class GlassBoxSession:
         step0_plug: dict[str, float] = {}
         final_text: Optional[str] = None
 
+        # When 0-VRAM Sidecar already retrieved verbatim evidence into the active SWA window,
+        # avoid injecting neural episodic_bank residual on top (prevents synthetic slot bias from corrupting digits).
+        eff_ep_state = None if sidecar_hits else self.ep_state
+
         for step_i in range(max(1, int(max_new_tokens))):
             call_kw: dict[str, Any] = {
-                "episodic_stream_state": self.ep_state,
+                "episodic_stream_state": eff_ep_state,
                 "record_telemetry": True,
                 "use_cache": True,
             }

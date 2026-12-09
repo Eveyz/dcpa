@@ -2522,6 +2522,9 @@ def train_qwen4_plugin(
                 + float(diversity_weight) * (div_l / nf)
             )
             loss.backward()
+            nll_v = float(nll.item())
+            rep_v = float((rep_l / nf).item())
+            att_v = float((att_l / nf).item())
             del out, nll, rep_l, att_l, div_l, loss
             torch.nn.utils.clip_grad_norm_(plugin_mod.parameters(), 1.0)
             opt.step()
@@ -2529,8 +2532,8 @@ def train_qwen4_plugin(
 
             if log_every > 0 and (main_step % log_every == 0 or main_step == 1 or main_step == n_main):
                 print(
-                    f"  [Qwen4 Plugin:{pack_id}] step {main_step}/{n_main} | nll={float(nll.item()):.4f} "
-                    f"| rep={float((rep_l / nf).item()):.5f} | att={float((att_l / nf).item()):.5f}",
+                    f"  [Qwen4 Plugin:{pack_id}] step {main_step}/{n_main} | nll={nll_v:.4f} "
+                    f"| rep={rep_v:.5f} | att={att_v:.5f}",
                     flush=True,
                 )
             if ckpt_p is not None and save_every > 0 and (main_step % int(save_every) == 0) and main_step < n_main:

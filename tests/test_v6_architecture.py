@@ -30,7 +30,7 @@ for _p in (str(_REPO_ROOT), str(_TRAIN_PY)):
         sys.path.insert(0, _p)
 
 from data.episodic_mixer import inject_episodic_lanes, make_episodic_batch
-from data.prepare_vast_corpus import PROFILES as CORPUS_PROFILES
+from data.prepare_vast_corpus import PROFILES as CORPUS_PROFILES, compute_effective_min_free_gb
 from dcpa import (
     DCPAModelV6,
     DCPAV6Config,
@@ -42,7 +42,14 @@ from dcpa import (
 from dcpa.chat_v6 import O1ChatSession, load_v6_model
 from dcpa.modules.episodic_bank import EpisodicSlotBank
 from dcpa.modules.moe import DecoupledMoE
-from train.train_v6 import V6_PRESETS, load_v6_config_from_yaml, wsd_anneal_cap_prob, wsd_episodic_mix_prob
+from train.train_v6 import (
+    V6_PRESETS,
+    evaluate_v6,
+    load_v6_config_from_yaml,
+    save_checkpoint,
+    wsd_anneal_cap_prob,
+    wsd_episodic_mix_prob,
+)
 
 
 def _make_batch(P: int, T: int, seed: int = 123, two_docs: bool = True) -> StaticGridBatch:
@@ -77,8 +84,8 @@ def test_v6_presets_and_yaml_configs():
         if cfg.use_episodic_bank:
             assert cfg.grid_segs % cfg.ep_chunk_size == 0
 
-    # Canonical flagship presets use True Ouro Full-BPTT Loop + Midpoint EpisodicSlotBank (`W=128`)
-    for fn in (DCPAV6Config.v6_22m, DCPAV6Config.v6_48m, DCPAV6Config.v6_200m, DCPAV6Config.v6_500m):
+    # Canonical flagship presets (22M/48M/200M keep W=128, R=(4,); 500M upgrades to W=256, R=(4,6), write_threshold=0.25)
+    for fn in (DCPAV6Config.v6_22m, DCPAV6Config.v6_48m, DCPAV6Config.v6_200m):
         c_flag = fn()
         assert c_flag.has_loop_core is True
         assert len(c_flag.prelude_layers) == len(c_flag.coda_layers) >= 3
@@ -86,6 +93,21 @@ def test_v6_presets_and_yaml_configs():
         assert c_flag.loop_aux_exit_mode == "random" and c_flag.loop_deep_top0_moe is False
         assert c_flag.use_episodic_bank is True
         assert c_flag.swa_window == 128
+        assert c_flag.ep_write_threshold == 0.0
+    # Strictly lock v6_200m arch_fingerprint so existing Milestone 2 sleep plugins remain 100% compatible!
+    assert DCPAV6Config.v6_200m().arch_fingerprint() == "67c8a47acd9435be"
+
+    c_500_pre = DCPAV6Config.v6_500m()
+    c_500_yml, raw_500 = load_v6_config_from_yaml(_REPO_ROOT / "configs" / "v6" / "dcpa_v6_500m.yaml")
+    assert c_500_pre.swa_window == 256
+    assert c_500_pre.loop_step_choices == (4, 6) and c_500_pre.loop_step_probs == (0.85, 0.15)
+    assert c_500_pre.loop_bptt_steps == 4 and c_500_pre.loop_aux_exit_mode == "random"
+    assert c_500_pre.ep_slot_decay == pytest.approx(0.9985) and c_500_pre.ep_write_threshold == pytest.approx(0.25)
+    assert {k: v for k, v in c_500_yml.to_dict().items() if k != "target_patch_rate"} == {
+        k: v for k, v in c_500_pre.to_dict().items() if k != "target_patch_rate"
+    }
+    assert raw_500["data"]["episodic_mix_prob"] == pytest.approx(0.04)
+    assert raw_500["training"]["save_every_steps"] == 1000
     assert DCPAV6Config.v6_48m_ouro() == DCPAV6Config.v6_48m()
     c_flat_ep = DCPAV6Config.v6_48m_flat_ep()
     assert (not c_flat_ep.has_loop_core) and c_flat_ep.use_episodic_bank
@@ -717,7 +739,23 @@ def test_episodic_mixer_and_ddp_step_sync():
     for p in range(4):
         anch = torch.where(ep_chat_4k.loss_weight[p] >= 2.5)[0]
         assert anch.numel() >= 10
-        assert int(anch[0].item()) > 1600, f"Chat overwrite target should sit deep in 4KB lane, got {int(anch[0].item())}"
+        raw_c = bytes(ep_chat_4k.x_bytes[p][ep_chat_4k.doc_id_byte[p] >= 0].tolist())
+        upd_pos = raw_c.find(b"Updated:")
+        assert upd_pos > 300
+        assert int(anch[0].item()) - upd_pos > 1536, (
+            f"4KB chat overwrite post-update gap must exceed W_swa=256 (~1536B), got {int(anch[0].item()) - upd_pos}"
+        )
+
+    ep_struct_4k = make_episodic_batch(grid_lanes=4, grid_bytes=4096, seed=4243, force_overwrite=True, style="structured")
+    for p in range(4):
+        anch = torch.where(ep_struct_4k.loss_weight[p] >= 2.5)[0]
+        assert anch.numel() >= 8
+        raw_s = bytes(ep_struct_4k.x_bytes[p][ep_struct_4k.doc_id_byte[p] >= 0].tolist())
+        upd_pos = raw_s.find(b"[UPDATE]")
+        assert upd_pos > 400
+        assert int(anch[0].item()) - upd_pos > 1650, (
+            f"4KB structured overwrite post-update gap must exceed W_swa=256 (~1536B), got {int(anch[0].item()) - upd_pos}"
+        )
 
     # Verify WSD cooldown smoothly lowers episodic mix rate & ramps capability annealing during final decay
     assert wsd_episodic_mix_prob(0, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)
@@ -759,6 +797,7 @@ def test_train_v6_smoke_chat_and_two_rank_gloo_ddp(tmp_path):
     assert "[DCPA v6]" in res1.stdout
     assert "val_bpb_R1=" in res1.stdout
     assert "val_ep_ow_bpb=" in res1.stdout
+    assert "val_ep_chat_bpb=" in res1.stdout
     assert (out_single / "ckpt_final.pt").is_file()
 
     model, step = load_v6_model(out_single / "ckpt_final.pt", device=torch.device("cpu"))
@@ -869,4 +908,123 @@ def test_scaling_presets_3b_7b_35b_yaml_meta_and_corpus_profiles(tmp_path: Path)
         assert prof.domains == "0,1,2,3,4,5" and prof.corpus_loss_mask is False and prof.flagship_500m_mix is True
         plan = build_job_plan(tmp_path / preset_name, prof)
         assert len(plan) >= 8
+
+
+def test_episodic_write_threshold_r6_tbptt_fp32_export_and_colab_guards(tmp_path: Path):
+    """Verify all pre-500M upgrades: write_threshold skip + streaming parity, R=[4,6] TBPTT=4 grad flow,
+    FP32 0D/1D safetensors export, val_ep_chat_bpb eval probe, local archive disk guard, and Colab notebook."""
+    import json
+    from safetensors.torch import load_file as st_load_file
+
+    # 1. EpisodicSlotBank ep_write_threshold skips low-salience filler chunks cleanly
+    cfg_thr = DCPAV6Config(**{**DCPAV6Config.v6_micro().to_dict(), "ep_write_threshold": 0.80, "ep_slot_decay": 0.9985})
+    bank = EpisodicSlotBank(cfg_thr).eval()
+    st = bank.init_state(1)
+    k = torch.zeros((1, 4, cfg_thr.ep_dk))
+    k[0, 0, 0] = 1.0
+    k[0, 1, 1] = 1.0
+    v = torch.ones((1, 4, cfg_thr.ep_dv))
+    val_c = torch.tensor([[True, True, False, False]])
+    doc_c = torch.zeros((1, 4), dtype=torch.int32)
+
+    # Both below 0.80 -> ZERO slots written, finite 0.0 overwrite rate
+    sk0, sv0, si0, sval0, sdoc0, ow0 = bank._chunk_write_step(
+        k, v, torch.tensor([[0.60, 0.75, 0.0, 0.0]]), val_c, doc_c,
+        st.slot_keys, st.slot_vals, st.slot_imp, st.slot_valid, st.slot_doc_id,
+    )
+    assert int(sval0.sum().item()) == 0 and float(ow0.item()) == 0.0
+
+    # One above 0.80 -> exactly 1 slot written
+    sk1, sv1, si1, sval1, sdoc1, _ = bank._chunk_write_step(
+        k, v, torch.tensor([[0.90, 0.70, 0.0, 0.0]]), val_c, doc_c,
+        sk0, sv0, si0, sval0, sdoc0,
+    )
+    assert int(sval1.sum().item()) == 1
+
+    # 2. Full model with v6_500m-style R=(4,6), bptt=4, ep_write_threshold=0.25, ep_slot_decay=0.9985:
+    #    both R=6 backward (TBPTT=4) AND batched<->streaming parity pass!
+    torch.manual_seed(314)
+    cfg_500_like = DCPAV6Config(
+        **{
+            **DCPAV6Config.v6_micro().to_dict(),
+            "loop_step_choices": (4, 6),
+            "loop_step_probs": (0.85, 0.15),
+            "loop_bptt_steps": 4,
+            "loop_aux_exit_mode": "random",
+            "loop_deep_top0_moe": False,
+            "ep_slot_decay": 0.9985,
+            "ep_write_threshold": 0.25,
+        }
+    )
+    model = DCPAModelV6(cfg_500_like).train()
+    b_tr = _make_batch(P=2, T=cfg_500_like.grid_bytes, seed=77, two_docs=False)
+    out_r6 = model(b_tr, loop_steps=6, aux_exit_step=4)
+    assert out_r6.loop_steps_used == 6
+    out_r6.loss_total.backward()
+    assert torch.isfinite(out_r6.loss_total)
+    for mod_name, mod in (("prelude", model.prelude), ("episodic", model.episodic_bank), ("core", model.core), ("coda", model.coda)):
+        assert mod is not None
+        assert sum(p.grad.abs().sum().item() for p in mod.parameters() if p.grad is not None) > 0.0, mod_name
+
+    model.eval()
+    b1 = _make_batch(P=1, T=cfg_500_like.grid_bytes, seed=88, two_docs=False)
+    with torch.no_grad():
+        ob = model(b1, loop_steps=4)
+        st_m = model.init_stream_state(1, think_steps=4)
+        slg = []
+        for t in range(cfg_500_like.grid_bytes):
+            lg, st_m = model.step_streaming_predict(st_m)
+            slg.append(lg[0])
+            _, st_m = model.step_streaming_absorb(b1.x_bytes[:, t].long(), st_m, think_steps=4)
+        assert (ob.byte_logits[0] - torch.stack(slg, dim=0)).abs().max().item() < 1e-4
+
+    # 3. evaluate_v6 reports BOTH val_ep_ow_bpb (structured) and val_ep_chat_bpb (natural multi-turn chat)
+    val_m = evaluate_v6(
+        model,
+        lambda: iter([b_tr]),
+        torch.device("cpu"),
+        None,
+        num_batches=1,
+        eval_loop_depths=(1, 4, 6),
+        run_episodic_probe=True,
+        seed=123,
+    )
+    assert "val_ep_ow_bpb" in val_m and "val_ep_chat_bpb" in val_m
+    assert val_m["val_ep_ow_bpb"] > 0.0 and val_m["val_ep_chat_bpb"] > 0.0
+    assert "val_bpb_R6" in val_m
+
+    # 4. save_checkpoint safetensors export keeps 2D+ weights FP16 and ALL 0D/1D control buffers & norms FP32!
+    opt = torch.optim.AdamW(model.parameter_groups(), lr=1e-3)
+    save_checkpoint(tmp_path, model, opt, 10, cfg_500_like, tag="final", export_safetensors=True, strict=True)
+    st_path = tmp_path / "weights_final_fp16.safetensors"
+    assert st_path.is_file()
+    st_sd = st_load_file(str(st_path))
+    n_fp16_2d, n_fp32_01d = 0, 0
+    for k_t, t in st_sd.items():
+        if t.is_floating_point():
+            if t.ndim >= 2:
+                assert t.dtype == torch.float16, f"Expected FP16 for 2D+ tensor {k_t}, got {t.dtype}"
+                n_fp16_2d += 1
+            else:
+                assert t.dtype == torch.float32, f"Expected FP32 for 0D/1D tensor {k_t}, got {t.dtype}"
+                n_fp32_01d += 1
+    assert n_fp16_2d > 20 and n_fp32_01d > 15
+    assert st_sd["patcher.b_rate"].dtype == torch.float32
+    assert st_sd["patcher.s_ema"].dtype == torch.float32
+    assert st_sd["churn_ema"].dtype == torch.float32
+    assert st_sd["episodic_bank.b_sink"].dtype == torch.float32
+    m_reloaded, _ = load_v6_model(st_path, device=torch.device("cpu"))
+    assert m_reloaded.cfg.ep_write_threshold == pytest.approx(0.25)
+
+    # 5. Local --from-archive disk guard allows 117 GB free for 500M archive unpack while keeping 1.25x for local pack
+    assert compute_effective_min_free_gb(150.0, from_archive="/content/drive/MyDrive/x.tar.zst", pack_archive=None) == 117.0
+    assert compute_effective_min_free_gb(150.0, from_archive=None, pack_archive="/tmp/x.tar.zst") == 187.5
+    assert compute_effective_min_free_gb(150.0, from_archive=None, pack_archive=None) == 150.0
+    assert compute_effective_min_free_gb(150.0, from_archive="https://example.com/x.tar.zst", pack_archive=None) == 150.0
+
+    # 6. Colab notebook stays valid JSON with updated 500M settings
+    nb = json.loads((_REPO_ROOT / "notebooks" / "Colab_DCPA_V6_Train.ipynb").read_text(encoding="utf-8"))
+    nb_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    assert "episodic_mix_prob=0.04" in nb_src and "max_wall_hours=23.3" in nb_src
+
 

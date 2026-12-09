@@ -137,6 +137,7 @@ class DCPAV6Config:
     ep_overwrite_sim: float = 0.82
     ep_hit_sim: float = 0.65  # Access-based LRU refresh threshold for frequently queried core facts
     ep_slot_decay: float = 0.995
+    ep_write_threshold: float = 0.0  # Skip low-salience filler writes (`sal <= threshold`; 0.25 on 500M)
     ep_sink_max: float = 5.5
     lambda_ep_ortho: float = 0.01
 
@@ -204,6 +205,8 @@ class DCPAV6Config:
             raise ValueError(f"grid_segs ({self.grid_segs}) must be divisible by delta_chunk_size ({self.delta_chunk_size})")
         if self.use_episodic_bank and (self.grid_segs % self.ep_chunk_size != 0):
             raise ValueError(f"grid_segs ({self.grid_segs}) must be divisible by ep_chunk_size ({self.ep_chunk_size})")
+        if not (0.0 <= float(self.ep_write_threshold) < 1.0):
+            raise ValueError(f"ep_write_threshold must be in [0.0, 1.0), got {self.ep_write_threshold}")
 
         for band_name, band in (
             ("prelude_layers", self.prelude_layers),
@@ -576,7 +579,7 @@ class DCPAV6Config:
 
     @classmethod
     def v6_500m(cls) -> DCPAV6Config:
-        """500M Pure-EN Flagship (SM80+ BF16 F.grouped_mm): True Ouro + Midpoint Episodic (4L Pre -> 512-slot Ep -> 4L Core x 4 -> 4L Coda, 3:1, E=16 Top-2->3, `510.71M` total / `153.87M` active, 12L->24L depth)."""
+        """500M Pure-EN Flagship (SM80+ BF16 F.grouped_mm): True Ouro R=[4,6] + Midpoint Episodic (4L Pre -> 512-slot Ep -> 4L Core x 4..6 -> 4L Coda, 3:1, W=256, E=16 Top-2->3, `510.71M` total / `153.87M` active)."""
         return cls(
             grid_lanes=16,
             grid_bytes=4096,
@@ -592,14 +595,14 @@ class DCPAV6Config:
             prelude_layers=("delta", "delta", "delta", "swa"),
             core_layers=("delta", "delta", "delta", "swa"),
             coda_layers=("delta", "delta", "delta", "swa"),
-            swa_window=128,
+            swa_window=256,
             delta_heads=16,
             delta_dk=64,
             delta_dv=64,
             delta_chunk_size=64,
             delta_conv_kernel=4,
-            loop_step_choices=(4,),
-            loop_step_probs=(1.0,),
+            loop_step_choices=(4, 6),
+            loop_step_probs=(0.85, 0.15),
             loop_default_eval_steps=4,
             loop_bptt_steps=4,
             lambda_deep_sup=0.30,
@@ -611,6 +614,8 @@ class DCPAV6Config:
             ep_dv=256,
             ep_chunk_size=64,
             ep_writes_per_chunk=2,
+            ep_slot_decay=0.9985,
+            ep_write_threshold=0.25,
             num_experts=16,
             top_k_experts=2,
             top_k_surprise=3,

@@ -965,6 +965,28 @@ def _pack_archive(nvme_root: Path, out_archive: Path) -> None:
     print(f"[prepare_vast] Archive ready: {out_archive} ({sz_mb:.1f} MB)", flush=True)
 
 
+def compute_effective_min_free_gb(
+    spec_min_free_gb: float,
+    *,
+    from_archive: Optional[str] = None,
+    pack_archive: Optional[str | Path] = None,
+) -> float:
+    """Compute required free NVMe GB accounting for archive restore vs local tar.zst packing.
+
+    - Local/Drive `--from-archive` restore without packing needs no HF cache or builder spools,
+      so `0.78x` (e.g. `150 -> 117 GB` for 107 GiB unpacked 500M) avoids false failures on 235 GB Colab NVMe.
+    - Packing `.tar.zst` onto the same local NVMe needs `+0.25x` extra headroom for the archive.
+    """
+    pack_off_nvme = bool(pack_archive) and str(pack_archive).startswith(("/content/drive", "/mnt/gdrive"))
+    restore_local = bool(from_archive) and not str(from_archive).startswith(("http://", "https://"))
+    local_pack = bool(pack_archive) and not pack_off_nvme
+    if restore_local and not pack_archive:
+        return round(float(spec_min_free_gb) * 0.78, 1)
+    if local_pack and not restore_local:
+        return round(float(spec_min_free_gb) * 1.25, 1)
+    return float(spec_min_free_gb)
+
+
 def prepare_vast_corpus(
     *,
     profile: str = "v2_stem_10g",
@@ -1053,12 +1075,9 @@ def prepare_vast_corpus(
         (root / sub).mkdir(parents=True, exist_ok=True)
 
     free_gb = shutil.disk_usage(root).free / (1024**3)
-    # spec.min_free_gb already tracks ~1.05x unpacked size (.bin + .loss_mask.bin).
-    # Packing .tar.zst onto the same local NVMe needs extra ~0.25x headroom for the compressed archive.
-    pack_off_nvme = bool(pack_archive) and str(pack_archive).startswith(("/content/drive", "/mnt/gdrive"))
-    restore_local = bool(from_archive) and not str(from_archive).startswith(("http://", "https://"))
-    local_pack = bool(pack_archive) and not pack_off_nvme
-    eff_min_free_gb = spec.min_free_gb * (1.25 if (local_pack and not restore_local) else 1.0)
+    eff_min_free_gb = compute_effective_min_free_gb(
+        spec.min_free_gb, from_archive=from_archive, pack_archive=pack_archive
+    )
     if free_gb < eff_min_free_gb:
         raise RuntimeError(
             f"Insufficient free NVMe space in {root}: {free_gb:.1f} GB available, "

@@ -1,5 +1,5 @@
-# DCPA v6 500M Pure-EN Flagship (SM80+ BF16 F.grouped_mm, E=16 Top-2->3 Anti-Starvation MoE, True Ouro + Midpoint Episodic)
-# Exact footprint: 510.71M total | 153.87M active/pass (30.1%!) | 4L Pre -> 512-slot Ep -> 4L Core x 4 -> 4L Coda (3:1, 12L->24L depth!) | O(1) 11.82 MB fp32 (~5.9 MB bf16) state
+# DCPA v6 500M Pure-EN Flagship (SM80+ BF16 F.grouped_mm, E=16 Top-2->3 Anti-Starvation MoE, True Ouro R=[4,6] + Midpoint Episodic, W=256)
+# Exact footprint: 510.71M total | 153.87M active/pass (30.1%!) | 4L Pre -> 512-slot Ep (decay=0.9985, thr=0.25) -> 4L Core x 4..6 -> 4L Coda (3:1, 12L->24..32L depth!) | O(1) 17.82 MB fp32 (11.63 MB bf16) state
 # Concentrated Pure-EN (Wikipedia + Cosmopedia + StackExchange + FineWeb-Edu>=3) + Formal/OpenMathInstruct-2 + Python/CommitPackFT (`domains 0,2,3`, `v6_500m_en_115g`)!
 schema_version: 6
 architecture: dcpa_v6_brain
@@ -24,14 +24,14 @@ model:
   prelude_layers: [delta, delta, delta, swa]
   core_layers: [delta, delta, delta, swa]
   coda_layers: [delta, delta, delta, swa]
-  swa_window: 128
+  swa_window: 256
   delta_heads: 16
   delta_dk: 64
   delta_dv: 64
   delta_chunk_size: 64
   delta_conv_kernel: 4
-  loop_step_choices: [4]
-  loop_step_probs: [1.0]
+  loop_step_choices: [4, 6]
+  loop_step_probs: [0.85, 0.15]
   loop_default_eval_steps: 4
   loop_bptt_steps: 4
   lambda_deep_sup: 0.30
@@ -45,7 +45,8 @@ model:
   ep_writes_per_chunk: 2
   ep_overwrite_sim: 0.82
   ep_hit_sim: 0.65
-  ep_slot_decay: 0.995
+  ep_slot_decay: 0.9985
+  ep_write_threshold: 0.25
   ep_sink_max: 5.5
   lambda_ep_ortho: 0.01
   num_experts: 16
@@ -65,7 +66,7 @@ model:
 data:
   idx_format: "<QIBBBB"
   corpus_profile: v6_500m_en_115g
-  episodic_mix_prob: 0.03
+  episodic_mix_prob: 0.04
   anneal_cap_prob: 0.20
   domain_weights:
     0: 0.72
@@ -92,4 +93,4 @@ training:
   wsd_decay_fraction: 0.18
   min_lr_ratio: 0.05
   eval_every_steps: 1000
-  save_every_steps: 2000
+  save_every_steps: 1000

@@ -69,6 +69,7 @@ class EpisodicSlotBank(nn.Module):
         self.overwrite_sim = float(cfg.ep_overwrite_sim)
         self.hit_sim = float(cfg.ep_hit_sim)
         self.slot_decay = float(cfg.ep_slot_decay)
+        self.write_threshold = float(cfg.ep_write_threshold)
         self.sink_max = float(cfg.ep_sink_max)
         self.eps = float(cfg.eps)
 
@@ -177,7 +178,7 @@ class EpisodicSlotBank(nn.Module):
 
         cand_k = cand_keys_c.gather(1, top_idx.unsqueeze(-1).expand(P, m, self.d_k))
         cand_v = cand_vals_c.gather(1, top_idx.unsqueeze(-1).expand(P, m, self.d_v))
-        cand_ok = (top_sal > 0.0) & any_valid.unsqueeze(1)
+        cand_ok = (top_sal > self.write_threshold) & any_valid.unsqueeze(1)
 
         ow_count = torch.zeros((), device=dev, dtype=torch.float32)
         wr_count = torch.zeros((), device=dev, dtype=torch.float32)

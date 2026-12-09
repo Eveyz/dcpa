@@ -186,7 +186,7 @@ def _make_chat_distractors(rng: random.Random, target_bytes: int) -> bytes:
             du, da = _CHAT_DISTRACTOR_TURNS[order[idx]]
             idx += 1
             turn = f"\x1eU\n{du}\n\x1fA\n{da}\x04\n".encode("utf-8")
-            if len(turn) <= rem + 40:
+            if len(turn) <= rem:
                 chunks.append(turn)
                 tot += len(turn)
                 continue
@@ -206,7 +206,7 @@ def _make_chat_distractors(rng: random.Random, target_bytes: int) -> bytes:
 
 
 def _compute_gaps(rng: random.Random, avail_filler: int, max_bytes: int, is_overwrite: bool) -> tuple[int, int]:
-    """Choose filler gaps strictly exceeding SWA W=128 (~768B) and scaling cleanly up to T=4096..16384."""
+    """Choose filler gaps strictly exceeding SWA (`W=128` ~768B on T<4KB; `W=256` ~1536B on T>=4KB)."""
     if avail_filler < 40:
         if is_overwrite:
             g1 = avail_filler // 2
@@ -214,10 +214,15 @@ def _compute_gaps(rng: random.Random, avail_filler: int, max_bytes: int, is_over
         return avail_filler, 0
 
     if is_overwrite:
-        # Scale max post-update gap with budget: ~920B on T=2048, ~2000B on T=4096, ~4000B on T=8192+
-        max_hi2 = min(4096, max(920, max_bytes // 2))
-        hi2 = min(int(avail_filler * 0.58), max_hi2)
-        lo2 = 800 if hi2 >= 800 else min(hi2, max(0, int(hi2 * 0.75)))
+        # Scale post-update gap so T=2048 stays >800B (W=128) and T>=4096 stays >=1720B (strictly > W=256 ~1536B)
+        if max_bytes >= 4096:
+            max_hi2 = min(4096, max(1800, int(max_bytes * 0.58)))
+            hi2 = min(int(avail_filler * 0.64), max_hi2)
+            lo2 = 1720 if hi2 >= 1720 else min(hi2, max(0, int(hi2 * 0.75)))
+        else:
+            max_hi2 = min(4096, max(920, max_bytes // 2))
+            hi2 = min(int(avail_filler * 0.58), max_hi2)
+            lo2 = 800 if hi2 >= 800 else min(hi2, max(0, int(hi2 * 0.75)))
         gap2 = rng.randint(lo2, hi2) if hi2 > 0 else 0
         rem1 = max(0, avail_filler - gap2)
         max_hi1 = min(2048, max(740, max_bytes // 3))
@@ -226,9 +231,14 @@ def _compute_gaps(rng: random.Random, avail_filler: int, max_bytes: int, is_over
         gap1 = rng.randint(lo1, hi1) if hi1 > 0 else 0
         return gap1, gap2
 
-    max_hi = min(6144, max(1300, int(max_bytes * 0.75)))
-    hi = min(avail_filler, max_hi)
-    lo = 820 if hi >= 920 else max(0, int(hi * 0.65))
+    if max_bytes >= 4096:
+        max_hi = min(6144, max(1900, int(max_bytes * 0.78)))
+        hi = min(avail_filler, max_hi)
+        lo = 1720 if hi >= 1820 else max(0, int(hi * 0.65))
+    else:
+        max_hi = min(6144, max(1300, int(max_bytes * 0.75)))
+        hi = min(avail_filler, max_hi)
+        lo = 820 if hi >= 920 else max(0, int(hi * 0.65))
     gap = rng.randint(lo, hi) if hi > 0 else 0
     return gap, 0
 
@@ -279,18 +289,23 @@ def synthesize_episodic_document(
 
     if eff_style == "chat":
         if is_overwrite:
-            u1 = rng.choice(_CHAT_BIND_TEMPLATES).format(proj=proj, k1=k1, v1=v1_old, k2=k2, v2=v2)
-            a1 = f"Noted: {proj} {k1} is `{v1_old}` and {k2} is `{v2}`."
-            hdr = f"\x1eU\n{u1}\n\x1fA\n{a1}\x04\n".encode("utf-8")
+            if max_bytes < 512:
+                hdr = f"\x1eU\n{proj} {k1}: `{v1_old}`.\n\x1fA\nSaved.\x04\n".encode("utf-8")
+                upd = f"\x1eU\nUpdate {proj} {k1} to `{v1_new}`.\n\x1fA\nUpdated.\x04\n".encode("utf-8")
+                qry = f"\x1eU\nLatest {proj} {k1}?\n\x1fA\n".encode("utf-8")
+            else:
+                u1 = rng.choice(_CHAT_BIND_TEMPLATES).format(proj=proj, k1=k1, v1=v1_old, k2=k2, v2=v2)
+                a1 = f"Noted: {proj} {k1} is `{v1_old}` and {k2} is `{v2}`."
+                hdr = f"\x1eU\n{u1}\n\x1fA\n{a1}\x04\n".encode("utf-8")
 
-            u2 = rng.choice(_CHAT_UPDATE_TEMPLATES).format(proj=proj, k1=k1, v_old=v1_old, v_new=v1_new, k2=k2)
-            a2 = f"Updated: {proj}'s {k1} is now `{v1_new}`."
-            upd = f"\x1eU\n{u2}\n\x1fA\n{a2}\x04\n".encode("utf-8")
+                u2 = rng.choice(_CHAT_UPDATE_TEMPLATES).format(proj=proj, k1=k1, v_old=v1_old, v_new=v1_new, k2=k2)
+                a2 = f"Updated: {proj}'s {k1} is now `{v1_new}`."
+                upd = f"\x1eU\n{u2}\n\x1fA\n{a2}\x04\n".encode("utf-8")
 
-            q_tmpl, a_pref_tmpl = rng.choice(_CHAT_QUERY_OW_TEMPLATES)
-            u3 = q_tmpl.format(proj=proj, k1=k1)
-            a_pref = a_pref_tmpl.format(proj=proj, k1=k1)
-            qry = f"\x1eU\n{u3}\n\x1fA\n{a_pref}".encode("utf-8")
+                q_tmpl, a_pref_tmpl = rng.choice(_CHAT_QUERY_OW_TEMPLATES)
+                u3 = q_tmpl.format(proj=proj, k1=k1)
+                a_pref = a_pref_tmpl.format(proj=proj, k1=k1)
+                qry = f"\x1eU\n{u3}\n\x1fA\n{a_pref}".encode("utf-8")
             ans = f"`{v1_new}`".encode("utf-8")
             tail = b".\x04\n"
 
@@ -306,15 +321,20 @@ def synthesize_episodic_document(
             _append(ans, 3.0)
             _append(tail, 1.0)
         else:
-            u1 = rng.choice(_CHAT_BIND_TEMPLATES).format(proj=proj, k1=k1, v1=v1_old, k2=k2, v2=v2)
-            a1 = f"Got it — saved {proj} {k1} `{v1_old}` and {k2} `{v2}`."
-            hdr = f"\x1eU\n{u1}\n\x1fA\n{a1}\x04\n".encode("utf-8")
+            if max_bytes < 512:
+                hdr = f"\x1eU\n{proj} {k1}: `{v1_old}`; {k2}: `{v2}`.\n\x1fA\nSaved.\x04\n".encode("utf-8")
+                target_k, target_v = (k1, v1_old) if rng.random() < 0.7 else (k2, v2)
+                qry = f"\x1eU\nRecall {proj} {target_k}?\n\x1fA\n".encode("utf-8")
+            else:
+                u1 = rng.choice(_CHAT_BIND_TEMPLATES).format(proj=proj, k1=k1, v1=v1_old, k2=k2, v2=v2)
+                a1 = f"Got it — saved {proj} {k1} `{v1_old}` and {k2} `{v2}`."
+                hdr = f"\x1eU\n{u1}\n\x1fA\n{a1}\x04\n".encode("utf-8")
 
-            target_k, target_v = (k1, v1_old) if rng.random() < 0.7 else (k2, v2)
-            q_tmpl, a_pref_tmpl = rng.choice(_CHAT_QUERY_BIND_TEMPLATES)
-            u2 = q_tmpl.format(proj=proj, tk=target_k)
-            a_pref = a_pref_tmpl.format(proj=proj, tk=target_k)
-            qry = f"\x1eU\n{u2}\n\x1fA\n{a_pref}".encode("utf-8")
+                target_k, target_v = (k1, v1_old) if rng.random() < 0.7 else (k2, v2)
+                q_tmpl, a_pref_tmpl = rng.choice(_CHAT_QUERY_BIND_TEMPLATES)
+                u2 = q_tmpl.format(proj=proj, tk=target_k)
+                a_pref = a_pref_tmpl.format(proj=proj, tk=target_k)
+                qry = f"\x1eU\n{u2}\n\x1fA\n{a_pref}".encode("utf-8")
             ans = f"`{target_v}`".encode("utf-8")
             tail = b".\x04\n"
 

@@ -327,11 +327,17 @@ def save_checkpoint(
         try:
             from safetensors.torch import save_file as st_save_file
 
+            # Cast 2D+ weight matrices to FP16 for compact inference exports, while preserving ALL
+            # 0D/1D control buffers & norms (b_rate, s_ema, churn_ema, b_bal, tau_*, gate_out, b_sink, RMSNorm) in FP32!
             st_tensors = {
                 k: (
                     v.detach().to("cpu", dtype=torch.float16).contiguous().clone()
-                    if v.is_floating_point()
-                    else v.detach().cpu().contiguous().clone()
+                    if (v.is_floating_point() and v.ndim >= 2)
+                    else (
+                        v.detach().to("cpu", dtype=torch.float32).contiguous().clone()
+                        if v.is_floating_point()
+                        else v.detach().cpu().contiguous().clone()
+                    )
                 )
                 for k, v in payload["model"].items()
             }
@@ -389,16 +395,24 @@ def evaluate_v6(
                 bpb_sum += float((out_r.loss_lang / 0.6931471805599453).detach().float().item())
             res[f"val_bpb_R{int(r_val)}"] = bpb_sum / n
 
-    # Gate 3: Long-range binding & overwrite-correction episodic recall probe
+    # Gate 3: Long-range binding & overwrite-correction episodic recall probes (structured [MEM] + natural chat)
     if run_episodic_probe:
         ep_batch = make_episodic_batch(
-            min(cfg.grid_lanes, 16), cfg.grid_bytes, seed=seed + 777, force_overwrite=True
+            min(cfg.grid_lanes, 16), cfg.grid_bytes, seed=seed + 777, force_overwrite=True, style="structured"
         ).to(device)
         with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
             ep_out = model(ep_batch, use_checkpoint=False)
         ep_m = ep_out.materialize_metrics()
         res["val_ep_ow_bpb"] = ep_m["bpb"]
         res["val_ep_ow_mass"] = ep_m["ep_attn_mass"]
+
+        ep_chat_batch = make_episodic_batch(
+            min(cfg.grid_lanes, 16), cfg.grid_bytes, seed=seed + 778, force_overwrite=True, style="chat"
+        ).to(device)
+        with amp_autocast(device, dtype=(amp_dtype or torch.bfloat16), enabled=(amp_dtype is not None)):
+            ep_chat_out = model(ep_chat_batch, use_checkpoint=False)
+        ep_chat_m = ep_chat_out.materialize_metrics()
+        res["val_ep_chat_bpb"] = ep_chat_m["bpb"]
 
     model.train()
     return res
@@ -1093,7 +1107,7 @@ def _run_training(args: argparse.Namespace, dist_ctx) -> None:
             if dist_ctx.is_primary:
                 keys_show = ["val_bpb", "val_fast_bpb", "val_boundary_rate", "val_overflow_byte_ratio"]
                 keys_show += [k for k in val_m if k.startswith("val_bpb_R")]
-                keys_show += ["val_ep_ow_bpb", "val_ep_ow_mass", "val_ep_attn_mass"]
+                keys_show += ["val_ep_ow_bpb", "val_ep_chat_bpb", "val_ep_ow_mass", "val_ep_attn_mass"]
                 shown = [f"{k}={val_m[k]:.4f}" for k in keys_show if k in val_m]
                 print(f"  [eval @ {step + 1}] " + " ".join(shown), flush=True)
 

@@ -896,8 +896,11 @@ def _sample_v2_code_bugfix_dialogue(rng: random.Random) -> EncodedDialogue:
     return encode_dialogue_turns([(u1, a1), (u2, a2)], lang_id=5, bucket_id=2, style_id=4, allow_assistant_controls=True)
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL | re.IGNORECASE)
+
+
 def _extract_chat_turns(msgs: list[Any], max_turns: int = 4) -> list[tuple[str, str]]:
-    """Extract clean `(user, assistant)` turn pairs from HF `messages` or `conversations` lists."""
+    """Extract clean `(user, assistant)` turn pairs from HF `messages`/`conversations` (stripping any `<think>` tags)."""
     turns: list[tuple[str, str]] = []
     i = 0
     while i < len(msgs) - 1 and len(turns) < max_turns:
@@ -910,7 +913,12 @@ def _extract_chat_turns(msgs: list[Any], max_turns: int = 4) -> list[tuple[str, 
         r1 = str(m1.get("role") or m1.get("from") or "").lower()
         if r0 in ("user", "human") and r1 in ("assistant", "gpt"):
             u = sanitize_raw_text(str(m0.get("content") or m0.get("value") or "")).strip()
-            a = sanitize_raw_text(str(m1.get("content") or m1.get("value") or "")).strip()
+            a_raw = str(m1.get("content") or m1.get("value") or "")
+            a_clean = _THINK_BLOCK_RE.sub("", a_raw)
+            if "<think>" in a_clean.lower() or "</think>" in a_clean.lower():
+                i += 2
+                continue
+            a = sanitize_raw_text(a_clean).strip()
             if u and a and "```rust" not in a.lower():
                 turns.append((u, a))
             i += 2
@@ -922,7 +930,7 @@ def _extract_chat_turns(msgs: list[Any], max_turns: int = 4) -> list[tuple[str, 
 def _stream_hf_v2_logic(
     max_items: int, max_doc_bytes: int, *, en_only: bool = False
 ) -> Iterator[EncodedDialogue]:
-    """Stream real analytical/instruction/multi-turn EN dialogues (OpenHermes-2.5, SmolTalk, UltraChat) + COIG-CQIA."""
+    """Stream 2025 concise distilled instruction/reasoning dialogues (Tulu-3 + SmolTalk2 No-Think) + COIG-CQIA."""
     try:
         from datasets import load_dataset
     except ImportError:
@@ -930,13 +938,20 @@ def _stream_hf_v2_logic(
 
     yielded = 0
     en_cap = max_items if en_only else max(1, max_items // 2)
-    # Put fast sharded-Parquet multi-turn datasets FIRST (SmolTalk & UltraChat start streaming in <2s!)
-    for repo, subset, split_name in (
-        ("HuggingFaceTB/smoltalk", "all", "train"),
-        ("HuggingFaceH4/ultrachat_200k", None, "train_sft"),
-    ):
+    # Balanced sub-quotas across live-verified Parquet SOTA 2025 No-Think sources (zero <think> bloat!)
+    en_sources: tuple[tuple[str, Optional[str], str, float], ...] = (
+        ("allenai/tulu-3-sft-mixture", None, "train", 0.40),
+        ("HuggingFaceTB/smoltalk2", "SFT", "tulu_3_sft_personas_instruction_following_no_think", 0.20),
+        ("HuggingFaceTB/smoltalk2", "SFT", "OpenHermes_2.5_no_think", 0.20),
+        ("HuggingFaceTB/smoltalk2", "SFT", "Mixture_of_Thoughts_science_no_think", 0.10),
+        ("HuggingFaceTB/smoltalk2", "SFT", "OpenThoughts3_1.2M_no_think_no_think", 0.10),
+        ("HuggingFaceTB/smoltalk", "all", "train", 1.00),  # Overflow fallback if any primary split runs short
+    )
+    for repo, subset, split_name, frac in en_sources:
         if yielded >= en_cap:
             break
+        sub_cap = min(en_cap - yielded, max(1, int(round(en_cap * frac))))
+        got_sub = 0
         try:
             ds2 = (
                 load_dataset(repo, split=split_name, streaming=True)
@@ -944,7 +959,7 @@ def _stream_hf_v2_logic(
                 else load_dataset(repo, subset, split=split_name, streaming=True)
             )
             for row in ds2:
-                if yielded >= en_cap:
+                if got_sub >= sub_cap or yielded >= en_cap:
                     break
                 turns = _extract_chat_turns(row.get("messages") or row.get("conversations") or [], max_turns=4)
                 if not turns:
@@ -952,28 +967,10 @@ def _stream_hf_v2_logic(
                 enc = encode_dialogue_turns(turns, lang_id=0, bucket_id=0, style_id=0)
                 if 120 <= len(enc.raw_bytes) <= max_doc_bytes:
                     yield enc
+                    got_sub += 1
                     yielded += 1
         except Exception:
             continue
-
-    if yielded < en_cap:
-        try:
-            ds = load_dataset("teknium/OpenHermes-2.5", split="train", streaming=True)
-            for row in ds:
-                if yielded >= en_cap:
-                    break
-                cat = str(row.get("category") or "").lower()
-                if (not en_only) and cat and cat not in ("logic", "reasoning", "philosophy", "analytical", "math", "general"):
-                    continue
-                turns = _extract_chat_turns(row.get("conversations") or [], max_turns=4)
-                if not turns:
-                    continue
-                enc = encode_dialogue_turns(turns, lang_id=0, bucket_id=0, style_id=0)
-                if 120 <= len(enc.raw_bytes) <= max_doc_bytes:
-                    yield enc
-                    yielded += 1
-        except Exception:
-            pass
 
     if en_only:
         return
@@ -1001,22 +998,25 @@ def _stream_hf_v2_logic(
 
 
 def _stream_hf_v2_writing(max_items: int, max_doc_bytes: int) -> Iterator[EncodedDialogue]:
-    """Stream real natural multi-turn English conversation & writing dialogues (UltraChat-200k, SmolTalk, Creative)."""
+    """Stream 2025 SmolTalk2 No-Think multi-turn English conversation, rewriting, and summarization dialogues."""
     try:
         from datasets import load_dataset
     except ImportError:
         return
 
     yielded = 0
-    for repo, subset, split_name in (
-        ("HuggingFaceH4/ultrachat_200k", None, "train_sft"),
-        ("HuggingFaceTB/smoltalk", "everyday-conversations", "train"),
-        ("HuggingFaceTB/smoltalk", "explore-instruct-rewriting", "train"),
-        ("HuggingFaceTB/smoltalk", "smol-magpie-ultra", "train"),
-        ("Crownelius/Creative-Writing-Multiturn_Enhanced", None, "train"),
-    ):
+    chat_sources: tuple[tuple[str, Optional[str], str, float], ...] = (
+        ("HuggingFaceTB/smoltalk2", "SFT", "smoltalk_smollm3_smol_magpie_ultra_no_think", 0.45),
+        ("HuggingFaceTB/smoltalk2", "SFT", "smoltalk_smollm3_everyday_conversations_no_think", 0.25),
+        ("HuggingFaceTB/smoltalk2", "SFT", "smoltalk_smollm3_explore_instruct_rewriting_no_think", 0.15),
+        ("HuggingFaceTB/smoltalk2", "SFT", "smoltalk_smollm3_smol_summarize_no_think", 0.15),
+        ("HuggingFaceH4/ultrachat_200k", None, "train_sft", 1.00),  # Overflow fallback
+    )
+    for repo, subset, split_name, frac in chat_sources:
         if yielded >= max_items:
             break
+        sub_cap = min(max_items - yielded, max(1, int(round(max_items * frac))))
+        got_sub = 0
         try:
             ds = (
                 load_dataset(repo, split=split_name, streaming=True)
@@ -1024,15 +1024,16 @@ def _stream_hf_v2_writing(max_items: int, max_doc_bytes: int) -> Iterator[Encode
                 else load_dataset(repo, subset, split=split_name, streaming=True)
             )
             for row in ds:
-                if yielded >= max_items:
+                if got_sub >= sub_cap or yielded >= max_items:
                     break
                 turns = _extract_chat_turns(row.get("messages") or row.get("conversations") or [], max_turns=4)
                 if not turns:
                     continue
-                sid = 3 if "Creative-Writing" in repo else 2
+                sid = 3 if "rewriting" in split_name else 2
                 enc = encode_dialogue_turns(turns, lang_id=0, bucket_id=1, style_id=sid)
                 if 120 <= len(enc.raw_bytes) <= max_doc_bytes:
                     yield enc
+                    got_sub += 1
                     yielded += 1
         except Exception:
             continue
@@ -1041,18 +1042,20 @@ def _stream_hf_v2_writing(max_items: int, max_doc_bytes: int) -> Iterator[Encode
 def _stream_hf_v2_code_bugfix(
     rng: random.Random, max_items: int, max_doc_bytes: int, *, en_only: bool = False
 ) -> Iterator[EncodedDialogue]:
-    """Stream real Python/JS coding & bugfix dialogues (`OpenCodeInstruct`, `commitpackft`, `smoltalk/self-oss-instruct`)."""
+    """Stream real Python/JS coding & bugfix dialogues (`OpenCodeInstruct` 65% + `commitpackft` 20% + `smoltalk` 15%)."""
     try:
         from datasets import load_dataset
     except ImportError:
         return
 
     yielded = 0
-    # 1. Unit-test-verified Python code instructions (huge, clean explanations + code)
+    # 1. Unit-test-verified Python code instructions (65% share)
+    oci_cap = max(1, int(round(max_items * 0.65)))
+    got_oci = 0
     try:
         ds_oci = load_dataset("nvidia/OpenCodeInstruct", "train", split="train", streaming=True)
         for row in ds_oci:
-            if yielded >= max_items:
+            if got_oci >= oci_cap or yielded >= max_items:
                 break
             avg_sc = row.get("average_test_score")
             if avg_sc is not None:
@@ -1068,14 +1071,17 @@ def _stream_hf_v2_code_bugfix(
             enc = encode_dialogue_turns([(u, a)], lang_id=3, bucket_id=2, style_id=4)
             if 160 <= len(enc.raw_bytes) <= max_doc_bytes:
                 yield enc
+                got_oci += 1
                 yielded += 1
     except Exception:
         pass
 
-    # 2. Real git commit bugfix pairs (`commitpackft`)
+    # 2. Real git commit bugfix pairs (`commitpackft`, 20% share)
+    cp_cap = min(max_items - yielded, max(1, int(round(max_items * 0.20))))
+    got_cp = 0
     langs = (("python", 3),) if en_only else (("python", 3), ("javascript", 5))
     for lang_cfg, lid in langs:
-        if yielded >= max_items:
+        if got_cp >= cp_cap or yielded >= max_items:
             break
         try:
             ds = load_dataset(
@@ -1085,7 +1091,7 @@ def _stream_hf_v2_code_bugfix(
                 streaming=True,
             )
             for row in ds:
-                if yielded >= max_items:
+                if got_cp >= cp_cap or yielded >= max_items:
                     break
                 old_c = sanitize_raw_text(str(row.get("old_contents", ""))).strip()
                 new_c = sanitize_raw_text(str(row.get("new_contents", ""))).strip()
@@ -1102,11 +1108,12 @@ def _stream_hf_v2_code_bugfix(
                 enc = encode_dialogue_turns([(u, a)], lang_id=lid, bucket_id=2, style_id=4, allow_assistant_controls=True)
                 if len(enc.raw_bytes) <= max_doc_bytes:
                     yield enc
+                    got_cp += 1
                     yielded += 1
         except Exception:
             continue
 
-    # 3. Clean Python coding Q&A (`smoltalk/self-oss-instruct`)
+    # 3. Clean Python coding Q&A (`smoltalk/self-oss-instruct`, remaining share)
     if yielded < max_items:
         try:
             ds_oss = load_dataset("HuggingFaceTB/smoltalk", "self-oss-instruct", split="train", streaming=True)
@@ -1446,7 +1453,7 @@ def build_stage5_sft_corpus(
     val_meta = _write_split("val", val_docs)
 
     summary = {
-        "schema_version": 3 if cognitive_v2 else 1,
+        "schema_version": 4 if cognitive_v2 else 1,
         "cognitive_v2": bool(cognitive_v2),
         "max_doc_bytes": eff_max_doc_bytes,
         "smoke_quota": smoke_quota,

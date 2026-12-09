@@ -257,7 +257,7 @@ class DecoupledMoE(nn.Module):
         x_n: torch.Tensor,
         out_dtype: torch.dtype,
         sample_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Optional[torch.Tensor]:
         N, D = x_n.shape
         dev = x_n.device
         packs = list(self._plugin_packs.values())
@@ -276,7 +276,7 @@ class DecoupledMoE(nn.Module):
                 n_hits = int((top_g > 0.0).sum().item())
                 self._last_plugin_hits = int(getattr(self, "_last_plugin_hits", 0)) + n_hits
                 if n_hits == 0:
-                    return torch.zeros((N, D), device=dev, dtype=out_dtype)
+                    return None
             g_sel = torch.zeros_like(g_all).scatter(1, top_p, top_g)
 
         y_plug = torch.zeros((N, D), device=dev, dtype=torch.float32)
@@ -568,7 +568,9 @@ class DecoupledMoE(nn.Module):
 
         y = x_tm + y_shared + y_routed
         if self._plugin_packs:
-            y = y + self._compute_plugin_residual(x_n, y.dtype, sample_mask=m_tm)
+            plug_res = self._compute_plugin_residual(x_n, y.dtype, sample_mask=m_tm)
+            if plug_res is not None:
+                y = y + plug_res
 
         if is_3d:
             P, S, _ = orig_shape

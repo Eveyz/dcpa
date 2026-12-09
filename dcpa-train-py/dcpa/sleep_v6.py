@@ -1141,6 +1141,18 @@ def train_v6_sleep_plugin(
             w_gu=plugin_mod.w_gu.detach().clone(),
             w_d=plugin_mod.w_d.detach().clone(),
         )
+        # Measure unmounted hardware repeat-call jitter (e.g. CUDA scatter_add FP32 atomicAdd ~3e-5; 0.0 on CPU)
+        model.unmount_expert_pack(pack_id)
+        base_self_jitter = 0.0
+        for r_d in v_depths:
+            r_arg = r_d if cfg.has_loop_core else None
+            for ab, base_log in zip(anchor_batches, base_anchor_logits[r_d]):
+                with amp_autocast(device, enabled=False):
+                    ref_log = model(ab, loop_steps=r_arg).byte_logits.detach().float().cpu()
+                j = float((ref_log - base_log).abs().max().item())
+                if j > base_self_jitter:
+                    base_self_jitter = j
+
         model.mount_expert_pack(final_pack)
 
         target_bpb_after = _eval_weighted_bpb(model, target_batches, loop_steps=eff_loop, use_bf16=eff_bf16)
@@ -1193,6 +1205,9 @@ def train_v6_sleep_plugin(
 
     model.train(was_training)
 
+    # Strict integer-zero live+cached plugin activations (0 hits -> plugin returns None / exact 0.0 contribution),
+    # with CUDA FP32 scatter_add atomicAdd hardware-jitter tolerance (exact <1e-6 on CPU; calibrated floor on CUDA).
+    drift_tol = max(1e-6, 4.0 * base_self_jitter + 1e-5) if device.type == "cuda" else 1e-6
     bpb_gain = float(target_bpb_before - target_bpb_after)
     report = SleepConsolidationReport(
         pack_id=pack_id,
@@ -1211,7 +1226,7 @@ def train_v6_sleep_plugin(
         anchor_max_logit_drift=float(max_drift),
         anchor_plugin_active_rate=float(anchor_hits) / float(max(anchor_total, 1)),
         verified_loop_depths=v_depths,
-        passed_zero_drift=bool(max_drift < 1e-6 and anchor_hits == 0),
+        passed_zero_drift=bool(max_drift <= drift_tol and anchor_hits == 0),
         passed_recall_gain=bool(bpb_gain > 0.0),
         base_arch_fingerprint=cfg.arch_fingerprint(),
     )

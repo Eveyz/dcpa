@@ -10,6 +10,7 @@ import torch
 
 from dcpa import DCPAModelV6, DCPAV6Config, DCPAV6StreamState, PluginExpertPack, StaticGridBatch
 from dcpa.agent_tools_v6 import AgentToolRegistry, build_default_tool_registry
+from dcpa.episodic_archive_v6 import EpisodicArchiveHit, ZeroVramEpisodicArchive
 from dcpa.sleep_v6 import (
     DEFAULT_SLEEP_PACK_ID,
     AwakeEpisode,
@@ -86,6 +87,10 @@ class O1ChatSession:
         tool_registry: Optional[AgentToolRegistry] = None,
         enable_tools: bool = False,
         max_tool_steps: int = 8,
+        enable_episodic_lookup: bool = False,
+        episodic_archive: Optional[ZeroVramEpisodicArchive] = None,
+        episodic_archive_path: Optional[str | Path] = None,
+        episodic_lookup_top_k: int = 1,
     ) -> None:
         self.model = model
         self.device = model.embed.weight.device
@@ -107,10 +112,23 @@ class O1ChatSession:
         self.enable_tools: bool = bool(enable_tools and tool_registry is not None)
         self.max_tool_steps: int = int(max_tool_steps)
         self.tools_header_absorbed: bool = False
+        self._in_assistant_turn: bool = False
         self.last_tool_trace: list[dict[str, Any]] = []
         self.last_turn_raw_bytes: bytes = b""
         self.last_turn_loss_mask: bytes = b""
         self._snapshots: dict[str, tuple[DCPAV6StreamState, int, int, bool]] = {}
+
+        # Layer-3 Strictly 0-VRAM External Episodic Lookup (SQLite FTS5 + chronological overwrite ranking)
+        self.enable_episodic_lookup: bool = bool(enable_episodic_lookup)
+        self.episodic_lookup_top_k: int = max(1, int(episodic_lookup_top_k))
+        if episodic_archive is not None:
+            self.episodic_archive: Optional[ZeroVramEpisodicArchive] = episodic_archive
+        elif self.enable_episodic_lookup or episodic_archive_path is not None:
+            self.episodic_archive = ZeroVramEpisodicArchive(db_path=episodic_archive_path)
+        else:
+            self.episodic_archive = None
+        self.last_lookup_hits: list[EpisodicArchiveHit] = []
+        self.last_lookup_ms: float = 0.0
 
         # Milestone 2 Awake Surprise Capture Ring & Hot-Mount Sleep Plugin Paths
         if sleep_ring is not None:
@@ -133,14 +151,41 @@ class O1ChatSession:
         self.last_turn_surprise: tuple[float, float] = (0.0, 0.0)
         self.last_turn_captured: bool = False
 
-    def reset(self) -> None:
+    def reset(self, *, clear_archive: bool = False) -> None:
         self.state = self.model.init_stream_state(
             batch_size=1, device=self.device, think_steps=self.think_steps if self.model.cfg.has_loop_core else None
         )
         self.turns = 0
         self.total_bytes = 0
         self.tools_header_absorbed = False
+        self._in_assistant_turn = False
         self.last_tool_trace = []
+        self.last_lookup_hits = []
+        self.last_lookup_ms = 0.0
+        if clear_archive and self.episodic_archive is not None:
+            self.episodic_archive.clear()
+
+    def attach_episodic_lookup_tool(self, tool_name: str = "search_memory") -> None:
+        """Expose the 0-VRAM SQLite-FTS5 archive as a native `\\x11C` Agent tool (`search_memory`)."""
+        if self.episodic_archive is None:
+            self.episodic_archive = ZeroVramEpisodicArchive()
+        if self.tool_registry is None:
+            self.tool_registry = AgentToolRegistry(max_obs_bytes=900)
+        arch = self.episodic_archive
+
+        def _search_memory(query: str) -> str:
+            hits, _ = arch.search(query, top_k=max(1, self.episodic_lookup_top_k))
+            if not hits:
+                return "No matching record found in memory archive."
+            return "\n".join(h.text for h in hits)
+
+        self.tool_registry.register(
+            tool_name,
+            (("query", "str"),),
+            "str",
+            "look up exact facts from past conversation memory",
+            _search_memory,
+        )
 
     def set_tool_registry(self, registry: Optional[AgentToolRegistry], *, enable: bool = True) -> None:
         """Attach or swap the sandboxed Agent tool registry."""
@@ -231,6 +276,8 @@ class O1ChatSession:
         if absorb_into_stream:
             self._absorb_bytes(ep.raw_bytes())
             self.flush_episodic()
+        if self.episodic_archive is not None:
+            self.episodic_archive.add_text(fact_text, byte_offset=self.total_bytes)
         return ep
 
     def consolidate_sleep(
@@ -342,11 +389,19 @@ class O1ChatSession:
             self.tools_header_absorbed = True
 
     @torch.no_grad()
-    def inject_tool_step(self, call_str: str, *, stream_stdout: bool = False) -> tuple[bool, str]:
+    def inject_tool_step(
+        self,
+        call_str: str,
+        *,
+        stream_stdout: bool = False,
+        ensure_header: Optional[bool] = None,
+    ) -> tuple[bool, str]:
         """Execute a tool call via registry and inject exact bit-identical `\\x11C..\\x13\\n\\x12O..\\n\\x1fA\\n` bytes."""
         if self.tool_registry is None:
             raise RuntimeError("No tool_registry attached to O1ChatSession")
-        self._ensure_tool_header_absorbed()
+        do_hdr = (not self._in_assistant_turn) if ensure_header is None else bool(ensure_header)
+        if do_hdr:
+            self._ensure_tool_header_absorbed()
         call_b = TOOL_CALL_PREFIX + sanitize_raw_text(call_str).strip().encode("utf-8") + bytes([TOOL_SUSPEND_BYTE])
         self._absorb_bytes(call_b)
         ok, obs_str = self.tool_registry.execute_call_str(call_str)
@@ -372,12 +427,19 @@ class O1ChatSession:
         stream_stdout: bool = False,
         enable_tools: Optional[bool] = None,
         max_tool_steps: Optional[int] = None,
+        use_episodic_lookup: Optional[bool] = None,
     ) -> str:
         tools_active = (
             bool(self.enable_tools if enable_tools is None else enable_tools) and self.tool_registry is not None
         )
+        lookup_active = (
+            bool(self.enable_episodic_lookup if use_episodic_lookup is None else use_episodic_lookup)
+            and self.episodic_archive is not None
+        )
         eff_max_tools = int(self.max_tool_steps if max_tool_steps is None else max_tool_steps)
         self.last_tool_trace = []
+        self.last_lookup_hits = []
+        self.last_lookup_ms = 0.0
 
         if tools_active:
             self._ensure_tool_header_absorbed()
@@ -390,18 +452,27 @@ class O1ChatSession:
             rec_msk.extend(b"\x00" * len(hdr_b))
 
         clean_u = sanitize_raw_text(user_text).strip()
-        u_bytes = clean_u.encode("utf-8", errors="ignore")
+        eff_u = clean_u
+        if lookup_active and self.episodic_archive is not None and clean_u:
+            hits, ms = self.episodic_archive.search(clean_u, top_k=self.episodic_lookup_top_k)
+            self.last_lookup_hits = hits
+            self.last_lookup_ms = ms
+            if hits:
+                eff_u = self.episodic_archive.format_grounded_user_prompt(clean_u, hits)
+        u_bytes = eff_u.encode("utf-8", errors="ignore")
         turn_in = TURN_USER_PREFIX + u_bytes + b"\n" + TURN_ASST_PREFIX
         rec_raw.extend(turn_in)
         rec_msk.extend(b"\x00" * len(turn_in))
 
         peak_s, mean_s = (0.0, 0.0)
         if self.sleep_ring is not None and self.auto_capture_surprise:
-            peak_s, mean_s = self._measure_turn_surprise(u_bytes)
+            peak_s, mean_s = self._measure_turn_surprise(clean_u.encode("utf-8", errors="ignore"))
         self.last_turn_surprise = (peak_s, mean_s)
         self.last_turn_captured = False
 
+        turn_start_bytes = self.total_bytes
         self._absorb_bytes(turn_in)
+        self._in_assistant_turn = True
 
         out = bytearray()
         visible_out = bytearray()
@@ -520,6 +591,7 @@ class O1ChatSession:
             rec_raw.extend(TURN_EOT_SUFFIX)
             rec_msk.extend(bytes([25]) * len(TURN_EOT_SUFFIX))
 
+        self._in_assistant_turn = False
         self.last_turn_raw_bytes = bytes(rec_raw)
         self.last_turn_loss_mask = bytes(rec_msk)
 
@@ -531,6 +603,10 @@ class O1ChatSession:
 
         reply_text = visible_out.decode("utf-8", errors="replace") if tools_active else out.decode("utf-8", errors="replace")
         clean_reply = sanitize_raw_text(reply_text).strip()
+        if self.episodic_archive is not None and clean_u:
+            # Index declarative user facts/updates immediately; only index Q&A turns if the reply carries content
+            if (not clean_u.endswith(("?", "？"))) or len(clean_reply) >= 8:
+                self.episodic_archive.add_turn(clean_u, clean_reply, byte_offset=turn_start_bytes)
         if (
             self.sleep_ring is not None
             and self.auto_capture_surprise
@@ -675,6 +751,8 @@ __all__ = [
     "load_v6_model",
     "O1ChatSession",
     "AgentToolRegistry",
+    "ZeroVramEpisodicArchive",
+    "EpisodicArchiveHit",
     "build_default_tool_registry",
     "run_demo",
     "run_sleep_demo",

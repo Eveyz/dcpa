@@ -51,6 +51,12 @@ def main() -> None:
     ap.add_argument("--demo-sleep", action="store_true", help="Run end-to-end Milestone 2 sleep consolidation demo")
     ap.add_argument("--demo-agent", action="store_true", help="Run O(1) Agent tool + snapshot/rollback demo")
     ap.add_argument("--tools", action="store_true", help="Enable sandboxed binary tool-calling loop (\\x11C..\\x13)")
+    ap.add_argument(
+        "--episodic-lookup",
+        action="store_true",
+        help="Enable 0-VRAM SQLite-FTS5 external episodic lookup archive for million-byte lossless recall",
+    )
+    ap.add_argument("--episodic-db", type=str, default=None, help="Optional persistent SQLite file for --episodic-lookup")
     ap.add_argument("--workspace-root", type=str, default=".", help="Workspace directory jail for file tools")
     ap.add_argument("--allow-writes", action="store_true", help="Allow write_patch tool inside workspace-root")
     ap.add_argument("--max-tool-steps", type=int, default=8, help="Max tool calls per user turn")
@@ -75,7 +81,11 @@ def main() -> None:
         tool_registry=tool_reg,
         enable_tools=bool(args.tools or args.demo_agent),
         max_tool_steps=int(args.max_tool_steps),
+        enable_episodic_lookup=bool(args.episodic_lookup or args.episodic_db),
+        episodic_archive_path=args.episodic_db,
     )
+    if session.enable_episodic_lookup:
+        session.attach_episodic_lookup_tool()
 
     for plug_path in args.plugin:
         pack, _ = session.mount_plugin(plug_path)
@@ -89,7 +99,7 @@ def main() -> None:
     print(
         f"[DCPA v6 Chat] ckpt={args.ckpt} (step={step}) | device={dev} | params={p['trainable_total']:,} | "
         f"R={session.think_steps} | auto_ponder={session.auto_ponder} | O(1) state={session.state_kb():.1f} KB | "
-        f"plugins={model.list_mounted_plugins()}",
+        f"episodic_lookup={'ON' if session.enable_episodic_lookup else 'OFF'} | plugins={model.list_mounted_plugins()}",
         flush=True,
     )
 

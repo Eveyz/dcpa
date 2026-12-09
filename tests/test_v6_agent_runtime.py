@@ -386,3 +386,72 @@ def test_wsd_anneal_synthetic_cap_and_patcher_protection():
     # Real HF shards retain >= 92% of WSD annealing steps
     assert (by_name["cap_code"] + by_name["cap_instruct"] + by_name["cap_reasoning"] + by_name["cap_writing"]) >= 0.92 - 1e-6
 
+
+def test_zero_vram_episodic_archive_and_o1_chat_lookup_integration(tmp_path: Path):
+    """Verify 0-VRAM SQLite-FTS5 archive overwrite ranking, persistence, CJK fallback, O1ChatSession grounding,
+    search_memory tool binding, and safe inject_tool_step(ensure_header=False)."""
+    from dcpa.episodic_archive_v6 import ZeroVramEpisodicArchive
+
+    db_file = tmp_path / "episodic_mem.sqlite"
+    arch = ZeroVramEpisodicArchive(db_path=db_file)
+    arch.add_text("For project ORION, vault_code is NEBULA-1142 and backup_port is 7421.", byte_offset=0)
+    for i in range(400):
+        arch.add_text(f"Ops log #{i}: service billing-api p99={20 + (i % 50)}ms in us-east-1.", byte_offset=(i + 1) * 128)
+    arch.add_text("Update for project ORION: vault_code rotated to QUASAR-8897.", byte_offset=600_000)
+    arch.add_text("服务器银河九号的秘密端口是 9876。", byte_offset=700_000)
+
+    # 1. Chronological recency wins on overwrite updates!
+    hits_ow, ms_ow = arch.search("What is the latest vault_code for project ORION?", top_k=2)
+    assert ms_ow < 100.0 and len(hits_ow) >= 1
+    assert "QUASAR-8897" in hits_ow[0].text
+
+    # 2. Early distant static needle still exact!
+    hits_early, _ = arch.search("What is the backup_port for project ORION?", top_k=1)
+    assert len(hits_early) == 1 and "7421" in hits_early[0].text
+
+    # 3. Absent entity returns 0 hits (anti-WYSIATI clean empty result)
+    hits_none, _ = arch.search("What is the launch_key for project ZEPPELIN?", top_k=2)
+    assert hits_none == []
+
+    # 4. CJK fallback finds Chinese fact cleanly
+    hits_zh, _ = arch.search("银河九号的秘密端口是多少？", top_k=1)
+    assert len(hits_zh) == 1 and "9876" in hits_zh[0].text
+
+    # 5. Persistence across SQLite reopen
+    n_before = arch.stats()["entries"]
+    arch.close()
+    arch_re = ZeroVramEpisodicArchive(db_path=db_file)
+    assert arch_re.stats()["entries"] == n_before
+    hits_re, _ = arch_re.search("ORION vault_code", top_k=1)
+    assert len(hits_re) == 1 and "QUASAR-8897" in hits_re[0].text
+
+    # 6. O1ChatSession integration: records turns, retrieves into last_lookup_hits, keeps O(1) state constant,
+    #    binds `search_memory` tool, and respects `inject_tool_step(ensure_header=False)`
+    torch.manual_seed(17)
+    model = DCPAModelV6(DCPAV6Config.v6_micro()).eval()
+    sess = O1ChatSession(
+        model,
+        think_steps=2,
+        auto_capture_surprise=False,
+        enable_episodic_lookup=True,
+        episodic_archive=arch_re,
+        episodic_lookup_top_k=1,
+    )
+    st_kb_0 = sess.state_kb()
+    sess.attach_episodic_lookup_tool()
+    assert sess.tool_registry is not None and "search_memory" in sess.tool_registry.list_tools()
+
+    _ = sess.ask("What is the latest vault_code for project ORION?", max_new_bytes=12, temperature=0.0)
+    assert len(sess.last_lookup_hits) == 1 and "QUASAR-8897" in sess.last_lookup_hits[0].text
+    assert b"Retrieved memory:" in sess.last_turn_raw_bytes
+    assert abs(sess.state_kb() - st_kb_0) < 1e-6
+
+    # inject_tool_step(ensure_header=False) must NOT absorb tool header mid-turn
+    sess.reset(clear_archive=False)
+    assert sess.tools_header_absorbed is False
+    ok_t, obs_t = sess.inject_tool_step("search_memory(query='ORION vault_code')", ensure_header=False)
+    assert ok_t and "QUASAR-8897" in obs_t
+    assert sess.tools_header_absorbed is False
+    arch_re.close()
+
+

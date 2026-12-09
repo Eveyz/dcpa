@@ -400,10 +400,17 @@ def test_offline_data_forge_and_notebook_integrity(tmp_path: Path) -> None:
     ):
         assert (tmp_path / fname).is_file(), f"Missing generated file: {fname}"
 
-    # Verify all 4 Tier-2 conditioning families exist in episodic_tier2_train.jsonl
+    # Verify all 6 Tier-2 conditioning families exist in episodic_tier2_train.jsonl
     t2_rows = [json.loads(line) for line in (tmp_path / "episodic_tier2_train.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     fams = {r["family"] for r in t2_rows}
-    assert fams == {"conflict_overwrite", "two_hop", "anti_distractor_recall", "honest_abstention"}
+    assert fams == {
+        "chat_overwrite",
+        "conflict_overwrite",
+        "two_hop",
+        "anti_distractor_recall",
+        "honest_abstention",
+        "general_replay",
+    }
 
     # Validate Colab notebook JSON schema and AST-parse EVERY code cell!
     nb_path = _REPO_ROOT / "notebooks" / "Colab_DCPA_Qwen4_T0.ipynb"
@@ -673,5 +680,165 @@ def test_patch_fp8_modules_recompress_and_ple_cpu_pin() -> None:
     assert info["pinned_modules"] == 1
     assert ple_m.ple_ngram_embed.weight.device.type == "cpu"
     assert torch.allclose(ple_m(idx), ref_out)
+
+
+def test_tier2_qsa_blindfold_grad_checkpoint_write_threshold_and_6family_data(tmp_path: Path) -> None:
+    """Verify:
+    1. QSA training-time window blindfold physically blocks QSA layers from attending >= W tokens back
+       while leaving DeltaNet/linear layers untouched.
+    2. Real `gradient_checkpointing_enable()` + `enable_input_require_grads()` + `qsa_train_window`
+       delivers finite non-zero gradients to BOTH write (w_k/w_v/w_sal) and read (w_q/w_o/gate_out)
+       parameters of `Qwen4EpisodicSlotBank` with zero leaked cache after backward.
+    3. `ep_write_threshold` skips low-salience filler writes and round-trips through safetensors metadata.
+    4. Upgraded 6-family Tier-2 dataset & `--tier2-only` fast refresh mode leave personal_facts.txt untouched.
+    """
+    from dcpa.qwen4_graft import build_sliding_window_causal_mask_4d
+
+    torch.manual_seed(2026)
+
+    # 1. Exact QSA blindfold isolation check: zero out linear_attn projections so ONLY QSA mixes tokens!
+    base_qsa = _MockQwen4Model(vocab_size=256, hidden_size=32, n_layers=4).eval()
+    for layer in base_qsa.model.language_model.layers:
+        if hasattr(layer, "linear_attn"):
+            with torch.no_grad():
+                layer.linear_attn.o.weight.zero_()
+    w_qsa = DCPA_Qwen4_GraftWrapper(base_qsa, enable_episodic=False)
+
+    ids_a = torch.randint(2, 200, (1, 24), dtype=torch.long)
+    ids_b = ids_a.clone()
+    ids_b[0, 0] = (ids_a[0, 0] + 17) % 190 + 2  # Mutate token 0 (distance 23 from last token!)
+
+    with torch.no_grad():
+        # Unblindfolded QSA sees token 0 from token 23 -> logits at token 23 MUST differ!
+        diff_full = (w_qsa(ids_a, use_cache=False).logits[0, -1] - w_qsa(ids_b, use_cache=False).logits[0, -1]).abs().max().item()
+        assert diff_full > 1e-4, f"Expected full QSA to attend to token 0, got diff={diff_full}"
+
+        # Blindfolded QSA with W=8 CANNOT attend >= 8 tokens back -> token 23 is 0.0 invariant to token 0!
+        with w_qsa.qsa_train_window_scope(8):
+            la = w_qsa(ids_a, use_cache=False).logits[0, -1]
+            lb = w_qsa(ids_b, use_cache=False).logits[0, -1]
+        diff_win = (la - lb).abs().max().item()
+        assert diff_win < 1e-6, f"QSA blindfold leaked token 0 across W=8: diff={diff_win}"
+
+    # Verify build_sliding_window_causal_mask_4d handles padding without NaN
+    vm = torch.tensor([[1, 1, 1, 1, 0, 0]], dtype=torch.bool)
+    m4 = build_sliding_window_causal_mask_4d(6, 3, valid_mask=vm, dtype=torch.float32)
+    assert m4.shape == (1, 1, 6, 6)
+    assert torch.isfinite(F.softmax(m4, dim=-1)).all()
+
+    # 2. Gradient-checkpointing + QSA blindfold + ep_write_threshold=0.20 end-to-end Tier-2 loop
+    base_ckpt = _MockQwen4Model(vocab_size=256, hidden_size=48, n_layers=8)
+    base_ckpt.enable_input_require_grads()
+    base_ckpt.gradient_checkpointing_enable()
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base_ckpt,
+        enable_episodic=True,
+        ep_num_slots=16,
+        ep_dk=16,
+        ep_dv=32,
+        ep_chunk_size=4,
+        ep_slot_decay=0.9985,
+        ep_write_threshold=0.20,
+        swa_window_cap=32,
+    )
+    wrapper.freeze_base()
+    assert wrapper.episodic_bank is not None
+
+    # Verify write_threshold skips low-salience filler cleanly
+    b_thr = Qwen4EpisodicSlotBank(d_model=32, n_slots=8, d_k=8, d_v=16, chunk_size=4, write_threshold=0.80).eval()
+    st_t = b_thr.init_state(1)
+    k_t = torch.zeros((1, 4, 8))
+    k_t[0, 0, 0] = 1.0
+    v_t = torch.ones((1, 4, 16))
+    _, _, _, sv_skip, _ = b_thr._chunk_write_step(
+        k_t, v_t, torch.tensor([[0.50, 0.70, 0.0, 0.0]]), torch.tensor([[True, True, False, False]]),
+        st_t.slot_keys, st_t.slot_vals, st_t.slot_imp, st_t.slot_valid,
+    )
+    assert int(sv_skip.sum().item()) == 0
+
+    # Verify real gradient flow under gradient_checkpointing + QSA blindfold to BOTH write & read params!
+    # Open gate_out slightly on step 1 check so w_k/w_v/w_q/w_o all receive non-zero first-step grads too!
+    tok = _ByteStubTokenizer()
+    rows_tr = [
+        {"prompt": "Ops Log: Project Orion vault_passkey = ZEL-KAX-4821. " + ("filler log entry " * 6) + "Latest passkey?", "response": "ZEL-KAX-4821"},
+        {"prompt": "User: Remember Falcon port 7421.\nAssistant: Saved.\n" + ("chat turn " * 6) + "User: Port?", "response": "7421"},
+    ]
+    b_tr = tokenize_qa_batches(rows_tr, tok, batch_size=1, max_seq_len=64)
+
+    # First check direct backward under checkpointing + blindfold with non-zero gate
+    with torch.no_grad():
+        wrapper.episodic_bank.gate_out.fill_(0.25)
+    with wrapper.qsa_train_window_scope(12):
+        out_ck = wrapper(b_tr[0]["input_ids"], attention_mask=b_tr[0]["attention_mask"], use_cache=False)
+        loss_ck = F.cross_entropy(out_ck.logits[:, :-1, :].reshape(-1, 256), b_tr[0]["input_ids"][:, 1:].reshape(-1))
+        loss_ck.backward()
+    wrapper.clear_forward_cache()
+    assert wrapper._cur_ep_trace is None
+    for pname in ("w_k", "w_v", "w_q", "w_o"):
+        g = getattr(wrapper.episodic_bank, pname).weight.grad
+        assert g is not None and torch.isfinite(g).all() and float(g.abs().sum().item()) > 0.0, f"Zero grad on {pname} under grad_ckpt!"
+    assert wrapper.episodic_bank.gate_out.grad is not None and float(wrapper.episodic_bank.gate_out.grad.abs().item()) > 0.0
+
+    # Run full resumable loop with qsa_train_window=12 and verify safetensors metadata round-trip
+    wrapper.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        wrapper.episodic_bank.gate_out.zero_()
+    out_ep = tmp_path / "ep_blindfold.safetensors"
+    rep = run_episodic_graft_loop(
+        wrapper,
+        b_tr,
+        b_tr,
+        out_episodic=out_ep,
+        ckpt_path=tmp_path / "ep_blindfold.ckpt.pt",
+        steps=4,
+        lr=5e-3,
+        save_every=2,
+        log_every=2,
+        use_bf16=False,
+        qsa_train_window=12,
+    )
+    assert rep["qsa_train_window"] == 12
+    assert rep["ep_write_threshold"] == pytest.approx(0.20)
+    assert rep["ep_slot_decay"] == pytest.approx(0.9985)
+    w_reload = DCPA_Qwen4_GraftWrapper(_MockQwen4Model(vocab_size=256, hidden_size=48, n_layers=8), enable_episodic=False)
+    meta = w_reload.load_episodic_bank(out_ep)
+    assert float(meta["write_threshold"]) == pytest.approx(0.20)
+    assert float(meta["slot_decay"]) == pytest.approx(0.9985)
+    assert w_reload.episodic_bank is not None and w_reload.episodic_bank.write_threshold == pytest.approx(0.20)
+
+    # 3. Verify 6-family Tier-2 data builder + `--tier2-only` preserves custom personal_facts.txt
+    data_d = tmp_path / "qwen4_data"
+    data_d.mkdir(parents=True, exist_ok=True)
+    custom_facts = data_d / "personal_facts.txt"
+    custom_facts.write_text("Who is Sir Waffle? => My cat.\n", encoding="utf-8")
+    subprocess.run(
+        [
+            sys.executable,
+            str(_REPO_ROOT / "data" / "build_qwen4_graft_data.py"),
+            "--tier2-only",
+            "--out-dir",
+            str(data_d),
+            "--tier2-train",
+            "36",
+            "--tier2-val",
+            "12",
+            "--tier2-filler-chars",
+            "600",
+        ],
+        check=True,
+    )
+    assert custom_facts.read_text(encoding="utf-8") == "Who is Sir Waffle? => My cat.\n"
+    t2_rows = [json.loads(ln) for ln in (data_d / "episodic_tier2_train.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(t2_rows) == 36
+    fams = {r["family"] for r in t2_rows}
+    assert fams == {
+        "chat_overwrite",
+        "conflict_overwrite",
+        "two_hop",
+        "anti_distractor_recall",
+        "honest_abstention",
+        "general_replay",
+    }
+
 
 

@@ -224,7 +224,7 @@ def _parse_tri_mode(val: str) -> str | bool:
     return "auto"
 
 
-def _load_model_from_args(args: argparse.Namespace) -> tuple[nn.Module, Any]:
+def _load_model_from_args(args: argparse.Namespace, *, attn_implementation: Optional[str] = None) -> tuple[nn.Module, Any]:
     return load_hf_qwen4_model(
         args.model_path,
         device_map=args.device_map,
@@ -233,6 +233,7 @@ def _load_model_from_args(args: argparse.Namespace) -> tuple[nn.Module, Any]:
         fp8_autograd_bridge=not bool(args.no_fp8_autograd_bridge),
         offload_ple_to_cpu=_parse_tri_mode(args.offload_ple_cpu),
         recompress_fp8_on_sm80=_parse_tri_mode(args.recompress_fp8_sm80),
+        attn_implementation=attn_implementation,
     )
 
 
@@ -372,12 +373,14 @@ def run_episodic_graft_loop(
     log_every: int = 20,
     max_wall_hours: float = 20.0,
     use_bf16: bool = True,
+    qsa_train_window: Optional[int] = None,
 ) -> dict[str, Any]:
     """Full-state resumable Tier-2 EpisodicSlotBank training loop (saves both `.safetensors` + `.ckpt.pt`)."""
     wrapper.freeze_base()
     assert wrapper.episodic_bank is not None
     ref_dev = wrapper._layer_device(wrapper.info.episodic_write_layer)
     eff_bf16 = bool(use_bf16 and is_bf16_enabled(ref_dev, enabled=True))
+    eff_qsa_win = int(qsa_train_window) if (qsa_train_window is not None and int(qsa_train_window) > 0) else None
 
     out_p = Path(out_episodic)
     ckpt_p = Path(ckpt_path) if ckpt_path else out_p.with_suffix(".ckpt.pt")
@@ -419,10 +422,13 @@ def run_episodic_graft_loop(
         print(f"[Tier-2] Loaded weights-only EpisodicSlotBank from {resume_episodic} (meta={meta})", flush=True)
 
     if val_before is None:
-        val_before = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
+        with wrapper.qsa_train_window_scope(eff_qsa_win):
+            val_before = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
     print(
         f"[Tier-2] Episodic params={sum(p.numel() for p in wrapper.episodic_bank.parameters()):,} "
-        f"| start_step={start_step}/{steps} | val_nll_before={val_before:.4f}",
+        f"| start_step={start_step}/{steps} | qsa_train_window={eff_qsa_win} "
+        f"| write_thr={wrapper.episodic_bank.write_threshold:.2f} | decay={wrapper.episodic_bank.slot_decay:.4f} "
+        f"| val_nll_before={val_before:.4f}",
         flush=True,
     )
 
@@ -481,16 +487,18 @@ def run_episodic_graft_loop(
                 surp_cache[b_idx] = s_rel.detach().cpu()
         surp = surp_cache[b_idx].to(ref_dev)
 
-        with amp_autocast(ref_dev, enabled=eff_bf16):
-            out = wrapper(ids, attention_mask=am, token_surprise=surp, use_cache=False)
-        shift_logits = out.logits[:, :-1, :].float()
-        shift_labels = ids[:, 1:]
-        ce = F.cross_entropy(shift_logits.reshape(-1, shift_logits.shape[-1]), shift_labels.reshape(-1), reduction="none").view_as(shift_labels)
-        w = lm[:, 1:].float()
-        loss_lang = (ce * w).sum() / w.sum().clamp_min(1.0)
-        loss_ortho = wrapper.last_ortho_loss if wrapper.last_ortho_loss is not None else torch.zeros((), device=ref_dev)
-        loss = loss_lang + 0.01 * loss_ortho.to(loss_lang.device)
-        loss.backward()
+        with wrapper.qsa_train_window_scope(eff_qsa_win):
+            with amp_autocast(ref_dev, enabled=eff_bf16):
+                out = wrapper(ids, attention_mask=am, token_surprise=surp, use_cache=False)
+            shift_logits = out.logits[:, :-1, :].float()
+            shift_labels = ids[:, 1:]
+            ce = F.cross_entropy(shift_logits.reshape(-1, shift_logits.shape[-1]), shift_labels.reshape(-1), reduction="none").view_as(shift_labels)
+            w = lm[:, 1:].float()
+            loss_lang = (ce * w).sum() / w.sum().clamp_min(1.0)
+            loss_ortho = wrapper.last_ortho_loss if wrapper.last_ortho_loss is not None else torch.zeros((), device=ref_dev)
+            loss = loss_lang + 0.01 * loss_ortho.to(loss_lang.device)
+            loss.backward()
+        wrapper.clear_forward_cache()
         torch.nn.utils.clip_grad_norm_(wrapper.episodic_bank.parameters(), 1.0)
         opt.step()
         cur_step = step_i + 1
@@ -511,7 +519,8 @@ def run_episodic_graft_loop(
             break
 
     _save_both(cur_step)
-    val_after = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
+    with wrapper.qsa_train_window_scope(eff_qsa_win):
+        val_after = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
     return {
         "out_episodic": str(out_p),
         "ckpt_path": str(ckpt_p),
@@ -524,12 +533,17 @@ def run_episodic_graft_loop(
         "val_nll_gain": float(val_before - val_after),
         "gate_tanh": float(torch.tanh(wrapper.episodic_bank.gate_out).item()),
         "swa_window_cap": wrapper.swa_window_cap,
+        "qsa_train_window": eff_qsa_win,
+        "ep_write_threshold": float(wrapper.episodic_bank.write_threshold),
+        "ep_slot_decay": float(wrapper.episodic_bank.slot_decay),
     }
 
 
 def task_episodic_graft(args: argparse.Namespace) -> None:
     """Tier-2: Train zero-init Midpoint `Qwen4EpisodicSlotBank` onto 100% frozen Qwen4-35B."""
-    model, tok = _load_model_from_args(args)
+    eff_qsa_win = int(args.qsa_train_window) if int(args.qsa_train_window) > 0 else None
+    # Request PyTorch SDPA when QSA training blindfold is active so 4D float window masks work natively
+    model, tok = _load_model_from_args(args, attn_implementation=("sdpa" if eff_qsa_win else None))
     wrapper = DCPA_Qwen4_GraftWrapper(
         model,
         model_id=args.model_id or str(args.model_path),
@@ -539,6 +553,8 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
         ep_dk=int(args.ep_dk),
         ep_dv=int(args.ep_dv),
         ep_chunk_size=int(args.ep_chunk_size),
+        ep_slot_decay=float(args.ep_slot_decay),
+        ep_write_threshold=float(args.ep_write_threshold),
         swa_window_cap=int(args.swa_window_cap) if args.swa_window_cap else None,
     )
     if hasattr(wrapper.base_model, "enable_input_require_grads"):
@@ -577,6 +593,7 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
         log_every=int(args.log_every),
         max_wall_hours=float(args.max_wall_hours),
         use_bf16=not args.no_bf16,
+        qsa_train_window=eff_qsa_win,
     )
     if args.report_json:
         atomic_write_text(json.dumps(rep, indent=2, ensure_ascii=False), args.report_json)
@@ -637,7 +654,7 @@ class _MockCausalMixer(nn.Module):
         self.v = nn.Linear(d, d, bias=False)
         self.o = nn.Linear(d, d, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, T, D = x.shape
         if self.is_linear:
             # Causal decayed prefix-sum (1D linear-attention analog)
@@ -648,13 +665,19 @@ class _MockCausalMixer(nn.Module):
             w = (w / w.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype)
             ctx = torch.matmul(w, v)
             return self.o(ctx * torch.sigmoid(self.q(x)))
-        # Causal scaled dot-product self-attention (QSA analog)
+        # Causal scaled dot-product self-attention (QSA analog; honors optional 4D window blindfold mask!)
         q = self.q(x)
         k = self.k(x)
         v = self.v(x)
         scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(float(D))
         mask = torch.triu(torch.ones((T, T), device=x.device, dtype=torch.bool), diagonal=1)
         scores = scores.masked_fill(mask.unsqueeze(0), -1e4)
+        if attention_mask is not None and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 4:
+            am_2d = attention_mask[:, 0, :, :]
+            if am_2d.dtype == torch.bool:
+                scores = scores.masked_fill(~am_2d, -1e4)
+            else:
+                scores = scores + am_2d.to(dtype=scores.dtype).clamp(min=-1e4)
         attn = F.softmax(scores.float(), dim=-1).to(x.dtype)
         return self.o(torch.matmul(attn, v))
 
@@ -670,9 +693,11 @@ class _MockHybridLayer(nn.Module):
         self.post_attention_layernorm = nn.RMSNorm(d)
         self.mlp = nn.Sequential(nn.Linear(d, d * 2, bias=False), nn.SiLU(), nn.Linear(d * 2, d, bias=False))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        attn_mod = self.linear_attn if hasattr(self, "linear_attn") else self.self_attn
-        h = x + attn_mod(x)
+    def forward(self, x: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if hasattr(self, "linear_attn"):
+            h = x + self.linear_attn(x)
+        else:
+            h = x + self.self_attn(x, attention_mask=attention_mask)
         return h + 0.5 * self.mlp(self.post_attention_layernorm(h))
 
 
@@ -692,11 +717,24 @@ class _MockQwen4Model(nn.Module):
         self.model.language_model.layers = nn.ModuleList([_MockHybridLayer(hidden_size, is_linear=((i + 1) % 4 != 0)) for i in range(n_layers)])
         self.norm = nn.RMSNorm(hidden_size)
         self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+        self._grad_ckpt = False
+        self._input_req_grad = False
+
+    def gradient_checkpointing_enable(self) -> None:
+        self._grad_ckpt = True
+
+    def enable_input_require_grads(self) -> None:
+        self._input_req_grad = True
 
     def forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None, past_key_values: Any = None, use_cache: bool = False, **kw: Any) -> Any:
         h = self.embed(input_ids)
+        if self._input_req_grad and torch.is_grad_enabled() and not h.requires_grad:
+            h = h.detach().requires_grad_(True)
         for layer in self.model.language_model.layers:
-            h = layer(h)
+            if self._grad_ckpt and torch.is_grad_enabled():
+                h = torch.utils.checkpoint.checkpoint(layer, h, use_reentrant=False)
+            else:
+                h = layer(h)
         logits = self.lm_head(self.norm(h))
         return type("Out", (), {"logits": logits, "past_key_values": past_key_values})()
 
@@ -810,6 +848,9 @@ def main() -> None:
     ap.add_argument("--ep-dk", type=int, default=128)
     ap.add_argument("--ep-dv", type=int, default=512)
     ap.add_argument("--ep-chunk-size", type=int, default=64)
+    ap.add_argument("--ep-slot-decay", type=float, default=0.9985)
+    ap.add_argument("--ep-write-threshold", type=float, default=0.20)
+    ap.add_argument("--qsa-train-window", type=int, default=256, help="Local QSA blindfold window during Tier-2 episodic training (0 disables)")
     ap.add_argument("--swa-window-cap", type=int, default=2048)
     ap.add_argument("--log-every", type=int, default=20)
     ap.add_argument("--save-every", type=int, default=25)

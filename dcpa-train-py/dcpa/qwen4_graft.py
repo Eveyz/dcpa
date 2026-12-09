@@ -36,6 +36,7 @@ import contextlib
 import gc
 import hashlib
 import html as _html
+import inspect
 import json
 import math
 import os
@@ -584,6 +585,7 @@ def load_hf_qwen4_model(
     fp8_autograd_bridge: bool = True,
     offload_ple_to_cpu: str | bool = "auto",
     recompress_fp8_on_sm80: str | bool = "auto",
+    attn_implementation: Optional[str] = None,
     trust_remote_code: bool = True,
 ) -> tuple[nn.Module, Any]:
     """Load `Qwen/Qwen4-35B-A3B-FP8` (or Qwen3.5 / standard HF causal LM) + tokenizer.
@@ -633,6 +635,8 @@ def load_hf_qwen4_model(
         "low_cpu_mem_usage": True,
         "trust_remote_code": trust_remote_code,
     }
+    if attn_implementation:
+        kwargs["attn_implementation"] = str(attn_implementation)
     if load_in_4bit:
         from transformers import BitsAndBytesConfig
 
@@ -1093,6 +1097,7 @@ class Qwen4EpisodicSlotBank(nn.Module):
         overwrite_sim: float = 0.82,
         hit_sim: float = 0.65,
         slot_decay: float = 0.995,
+        write_threshold: float = 0.0,
         sink_max: float = 5.5,
         eps: float = 1e-6,
     ) -> None:
@@ -1106,6 +1111,7 @@ class Qwen4EpisodicSlotBank(nn.Module):
         self.overwrite_sim = float(overwrite_sim)
         self.hit_sim = float(hit_sim)
         self.slot_decay = float(slot_decay)
+        self.write_threshold = float(write_threshold)
         self.sink_max = float(sink_max)
         self.eps = float(eps)
 
@@ -1186,7 +1192,7 @@ class Qwen4EpisodicSlotBank(nn.Module):
 
         cand_k = cand_keys_c.gather(1, top_idx.unsqueeze(-1).expand(B, m, self.d_k))
         cand_v = cand_vals_c.gather(1, top_idx.unsqueeze(-1).expand(B, m, self.d_v))
-        cand_ok = top_sal > 0.0
+        cand_ok = top_sal > self.write_threshold
 
         ow_cnt = torch.zeros((), device=dev, dtype=torch.float32)
         wr_cnt = torch.zeros((), device=dev, dtype=torch.float32)
@@ -1468,6 +1474,77 @@ class Qwen4EpisodicSlotBank(nn.Module):
         }
 
 
+def build_sliding_window_causal_mask_4d(
+    seq_len: int,
+    window: int,
+    *,
+    valid_mask: Optional[torch.Tensor] = None,
+    batch_size: int = 1,
+    device: torch.device = torch.device("cpu"),
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Build additive 4D causal sliding-window mask `[B, 1, L, L]` (0.0 attend, min_val masked).
+
+    Token `q` attends to key `k` iff `0 <= q - k < window` AND `k` is non-pad.
+    Padded query rows unmask `(q == k)` so softmax never emits NaN.
+    """
+    L = int(seq_len)
+    W = max(1, int(window))
+    B = int(valid_mask.shape[0]) if valid_mask is not None else int(batch_size)
+    idx = torch.arange(L, device=device, dtype=torch.int64)
+    diff = idx.unsqueeze(1) - idx.unsqueeze(0)  # [L, L] = q - k
+    in_win = (diff >= 0) & (diff < W)
+    if valid_mask is not None:
+        vm = valid_mask.to(device=device, dtype=torch.bool)
+        if vm.shape[1] != L:
+            vm = vm[:, :L]
+        allow = in_win.unsqueeze(0) & vm.unsqueeze(1)
+        diag = (diff == 0).unsqueeze(0)
+        allow = allow | (diag & (~vm.unsqueeze(-1)))
+    else:
+        allow = in_win.unsqueeze(0).expand(B, L, L)
+    min_val = torch.finfo(dtype).min if dtype.is_floating_point else -1.0e4
+    mask = torch.zeros((B, 1, L, L), device=device, dtype=dtype)
+    return mask.masked_fill(~allow.unsqueeze(1), min_val)
+
+
+def _apply_qsa_window_mask(
+    existing_mask: Any,
+    *,
+    window: int,
+    valid_mask: Optional[torch.Tensor],
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Any:
+    """Restrict a QSA attention mask to local window `W` during Tier-2 episodic training."""
+    W = max(1, int(window))
+    L = int(seq_len)
+    if L <= W:
+        return existing_mask
+    if existing_mask is None:
+        return build_sliding_window_causal_mask_4d(
+            L, W, valid_mask=valid_mask, batch_size=batch_size, device=device, dtype=dtype
+        )
+    if isinstance(existing_mask, torch.Tensor):
+        if existing_mask.ndim == 4 and existing_mask.shape[-2] == L and existing_mask.shape[-1] == L:
+            idx = torch.arange(L, device=existing_mask.device, dtype=torch.int64)
+            out_of_win = ((idx.unsqueeze(1) - idx.unsqueeze(0)) >= W).view(1, 1, L, L)
+            if existing_mask.dtype == torch.bool:
+                return existing_mask & (~out_of_win)
+            min_val = torch.finfo(existing_mask.dtype).min if existing_mask.dtype.is_floating_point else -1.0e4
+            return existing_mask.masked_fill(out_of_win, min_val)
+        if existing_mask.ndim == 2 and existing_mask.shape[-1] == L:
+            eff_valid = existing_mask > 0
+            if valid_mask is not None and valid_mask.shape == eff_valid.shape:
+                eff_valid = eff_valid & valid_mask.to(device=eff_valid.device, dtype=torch.bool)
+            return build_sliding_window_causal_mask_4d(
+                L, W, valid_mask=eff_valid, batch_size=batch_size, device=device, dtype=dtype
+            )
+    return existing_mask
+
+
 # ---------------------------------------------------------------------------
 # 4. Unified Graft Wrapper (`DCPA_Qwen4_GraftWrapper`)
 # ---------------------------------------------------------------------------
@@ -1496,6 +1573,8 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         ep_dk: int = 128,
         ep_dv: int = 512,
         ep_chunk_size: int = 64,
+        ep_slot_decay: float = 0.9985,
+        ep_write_threshold: float = 0.0,
         swa_window_cap: Optional[int] = None,
     ) -> None:
         super().__init__()
@@ -1548,9 +1627,11 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
                 d_k=ep_dk,
                 d_v=ep_dv,
                 chunk_size=ep_chunk_size,
+                slot_decay=float(ep_slot_decay),
+                write_threshold=float(ep_write_threshold),
             ).to(device=ref_dev)
 
-        # Runtime hook state (cleared each forward pass)
+        # Runtime hook state (cleared via clear_forward_cache / non-grad finally)
         self._hooks: list[Any] = []
         self._cur_token_surp: Optional[torch.Tensor] = None
         self._cur_valid_mask: Optional[torch.Tensor] = None
@@ -1559,6 +1640,9 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self._cur_ep_sidecar: Optional[EpisodicMetadataSidecar] = None
         self._cur_ep_mask_slot: Optional[int] = None
         self._cur_telemetry_on: bool = False
+        self._cur_grad_active: bool = False
+        self._cur_forward_active: bool = False
+        self._cur_qsa_train_window: Optional[int] = None
         self.last_plugin_attribution: dict[str, float] = {}
         self.last_episodic_stats: dict[str, Any] = {}
         self.last_ortho_loss: Optional[torch.Tensor] = None
@@ -1610,19 +1694,25 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
 
             def _make_ep_hook(layer_idx: int):
                 def _layer_hook(mod: nn.Module, inp: tuple[Any, ...], out: Any) -> Any:
-                    if self.episodic_bank is None:
+                    if self.episodic_bank is None or not self._cur_forward_active:
                         return out
                     h = out[0] if isinstance(out, tuple) else out
                     if not isinstance(h, torch.Tensor) or h.ndim != 3:
                         return out
 
-                    # Write pass at midpoint (sequence training mode; streaming writes are handled explicitly)
+                    # Write pass at midpoint (sequence training mode; streaming writes are handled explicitly).
+                    # Always run deterministically on both forward and checkpoint recomputation so
+                    # `torch.utils.checkpoint(..., use_reentrant=False)` saved-tensor counts match 1:1!
                     if layer_idx == write_idx and self._cur_ep_stream_state is None:
                         bank_dev = self.episodic_bank.w_k.weight.device
                         h_b = h.to(device=bank_dev)
                         surp_b = self._cur_token_surp.to(device=bank_dev) if self._cur_token_surp is not None else None
                         mask_b = self._cur_valid_mask.to(device=bank_dev) if self._cur_valid_mask is not None else None
-                        trace = self.episodic_bank.write_sequence(h_b, surp_b, mask_b)
+                        if self._cur_grad_active:
+                            with torch.enable_grad():
+                                trace = self.episodic_bank.write_sequence(h_b.detach(), surp_b, mask_b)
+                        else:
+                            trace = self.episodic_bank.write_sequence(h_b, surp_b, mask_b)
                         self._cur_ep_trace = trace
                         self.last_ortho_loss = trace["ortho_loss"]
 
@@ -1651,6 +1741,90 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
                 return _layer_hook
 
             self._hooks.append(layer_mod.register_forward_hook(_make_ep_hook(abs_idx)))
+
+        # 3. Training-Time QSA Sliding-Window Blindfold hooks (ONLY on QSA layers; leaves DeltaNet 100% untouched!)
+        for abs_idx in self.info.qsa_layer_indices:
+            layer_mod = self.decoder_layers[abs_idx]
+            target_mod: Optional[nn.Module] = None
+            mask_arg_idx: Optional[int] = None
+            for cand in (layer_mod, getattr(layer_mod, "self_attn", None)):
+                if cand is None:
+                    continue
+                try:
+                    sig = inspect.signature(cand.forward)
+                    p_names = list(sig.parameters.keys())
+                    if "attention_mask" in p_names:
+                        target_mod = cand
+                        mask_arg_idx = p_names.index("attention_mask")
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if target_mod is None or mask_arg_idx is None:
+                continue
+
+            def _make_qsa_blindfold_hook(pos_idx: int):
+                def _pre_hook(mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+                    W = self._cur_qsa_train_window
+                    if W is None or W <= 0:
+                        return None
+                    h_in = args[0] if (args and isinstance(args[0], torch.Tensor)) else kwargs.get("hidden_states")
+                    if not isinstance(h_in, torch.Tensor) or h_in.ndim != 3:
+                        return None
+                    B, L, _ = h_in.shape
+                    if L <= W:
+                        return None
+                    if pos_idx < len(args):
+                        orig_mask = args[pos_idx]
+                        new_mask = _apply_qsa_window_mask(
+                            orig_mask,
+                            window=W,
+                            valid_mask=self._cur_valid_mask,
+                            batch_size=B,
+                            seq_len=L,
+                            device=h_in.device,
+                            dtype=h_in.dtype,
+                        )
+                        new_args = list(args)
+                        new_args[pos_idx] = new_mask
+                        return tuple(new_args), kwargs
+                    orig_mask = kwargs.get("attention_mask", None)
+                    new_mask = _apply_qsa_window_mask(
+                        orig_mask,
+                        window=W,
+                        valid_mask=self._cur_valid_mask,
+                        batch_size=B,
+                        seq_len=L,
+                        device=h_in.device,
+                        dtype=h_in.dtype,
+                    )
+                    new_kwargs = dict(kwargs)
+                    new_kwargs["attention_mask"] = new_mask
+                    return args, new_kwargs
+
+                return _pre_hook
+
+            self._hooks.append(target_mod.register_forward_pre_hook(_make_qsa_blindfold_hook(mask_arg_idx), with_kwargs=True))
+
+    @contextlib.contextmanager
+    def qsa_train_window_scope(self, window: Optional[int]):
+        """Temporarily cap QSA attention to local window `window` across both forward AND backward recomputation."""
+        prev = self._cur_qsa_train_window
+        self._cur_qsa_train_window = int(window) if (window is not None and int(window) > 0) else None
+        try:
+            yield
+        finally:
+            self._cur_qsa_train_window = prev
+
+    def clear_forward_cache(self) -> None:
+        """Release transient per-step episodic traces/masks (call after `loss.backward()` in training)."""
+        self._cur_token_surp = None
+        self._cur_valid_mask = None
+        self._cur_ep_trace = None
+        self._cur_ep_stream_state = None
+        self._cur_ep_mask_slot = None
+        self._cur_telemetry_on = False
+        self._cur_grad_active = False
+        self._cur_forward_active = False
 
     def remove_hooks(self) -> None:
         for h in self._hooks:
@@ -1716,6 +1890,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         token_surprise: Optional[torch.Tensor] = None,
         episodic_stream_state: Optional[Qwen4EpisodicState] = None,
         mask_episodic_slot: Optional[int] = None,
+        qsa_train_window: Optional[int] = None,
         record_telemetry: bool = False,
         **hf_kwargs: Any,
     ) -> Any:
@@ -1725,6 +1900,11 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self._cur_ep_stream_state = episodic_stream_state
         self._cur_ep_mask_slot = mask_episodic_slot
         self._cur_telemetry_on = bool(record_telemetry)
+        self._cur_grad_active = bool(torch.is_grad_enabled())
+        self._cur_forward_active = True
+        prev_qsa_win = self._cur_qsa_train_window
+        if qsa_train_window is not None:
+            self._cur_qsa_train_window = int(qsa_train_window) if int(qsa_train_window) > 0 else None
         self.last_plugin_attribution = {pid: 0.0 for pid in self._mounted_packs}
         self.last_episodic_stats = {}
         self.last_ortho_loss = None
@@ -1738,12 +1918,10 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         try:
             out = self.base_model(input_ids=input_ids, **call_kw)
         finally:
-            self._cur_token_surp = None
-            self._cur_valid_mask = None
-            self._cur_ep_trace = None
-            self._cur_ep_stream_state = None
-            self._cur_ep_mask_slot = None
-            self._cur_telemetry_on = False
+            if qsa_train_window is not None and not self._cur_grad_active:
+                self._cur_qsa_train_window = prev_qsa_win
+            if not self._cur_grad_active:
+                self.clear_forward_cache()
 
         return out
 
@@ -1766,6 +1944,8 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
             "d_k": str(self.episodic_bank.d_k),
             "d_v": str(self.episodic_bank.d_v),
             "chunk_size": str(self.episodic_bank.chunk_size),
+            "slot_decay": str(self.episodic_bank.slot_decay),
+            "write_threshold": str(self.episodic_bank.write_threshold),
         }
         return _atomic_stage_and_commit(p, lambda dst: save_file(tensors, str(dst), metadata=meta))
 
@@ -1784,7 +1964,14 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
                 d_k=int(meta["d_k"]),
                 d_v=int(meta["d_v"]),
                 chunk_size=int(meta["chunk_size"]),
+                slot_decay=float(meta.get("slot_decay", 0.9985)),
+                write_threshold=float(meta.get("write_threshold", 0.0)),
             ).to(device=ref_dev)
+        else:
+            if "slot_decay" in meta:
+                self.episodic_bank.slot_decay = float(meta["slot_decay"])
+            if "write_threshold" in meta:
+                self.episodic_bank.write_threshold = float(meta["write_threshold"])
         self.episodic_bank.load_state_dict(sd, strict=True)
         return meta
 
@@ -2760,6 +2947,7 @@ __all__ = [
     "EpisodicMetadataSidecar",
     "Qwen4EpisodicState",
     "Qwen4EpisodicSlotBank",
+    "build_sliding_window_causal_mask_4d",
     "DCPA_Qwen4_GraftWrapper",
     "GlassBoxStepEvent",
     "GlassBoxSession",

@@ -460,27 +460,84 @@ def _make_long_filler(rng: random.Random, min_chars: int, inject_noise: bool = T
     return "".join(parts)
 
 
-def build_tier2_episodic_examples(
-    n_examples: int = 800,
-    *,
-    filler_chars: int = 2400,
-    seed: int = 2026,
-) -> list[dict[str, Any]]:
-    """Synthesize the 4-family Tier-2 Episodic + Surprise-Reflex conditioning suite.
+_CHAT_DISTRACTORS: tuple[tuple[str, str], ...] = (
+    ("How do I inspect open file descriptors on Linux?", "Run `lsof -p <pid>` or list `/proc/<pid>/fd` to inspect active handles."),
+    ("Why did Postgres autovacuum fall behind on our events table?", "Long idle-in-transaction sessions pin the xmin horizon and block dead-tuple cleanup."),
+    ("What HTTP status should a rate limiter return?", "Return HTTP 429 Too Many Requests along with a `Retry-After` header."),
+    ("Why prefer zstd over gzip for shard archives?", "Zstd delivers comparable compression ratios with 3x to 5x faster decompression."),
+    ("How does TCP slow start ramp congestion window?", "It doubles cwnd each RTT until hitting ssthresh or detecting packet loss."),
+    ("How do bloom filters reduce random disk reads?", "They reject absent keys in RAM with zero false negatives before touching SSTables."),
+    ("What causes Python GIL contention in worker threads?", "CPU-bound bytecode loops serialize on the GIL; offload heavy math to C extensions or separate processes."),
+    ("How do I check disk await latency on Linux?", "Run `iostat -xz 1` and monitor await, queue depth, and device utilization."),
+)
 
-    Families:
-      1. Natural-language conflict overwrite (Slack / PR / Ops correction beyond SWA window)
+
+def _make_chat_filler(rng: random.Random, min_chars: int) -> str:
+    parts: list[str] = []
+    tot = 0
+    step = 0
+    while tot < min_chars:
+        if step % 3 == 0:
+            u, a = rng.choice(_CHAT_DISTRACTORS)
+            s = f"User: {u}\nAssistant: {a}\n"
+        elif step % 3 == 1:
+            s = f"User: Quick ops log check: {_rand_noise_block(rng).strip()}\nAssistant: Logged telemetry digest.\n"
+        else:
+            s = f"User: File this architecture note: {rng.choice(_FILLERS).strip()}\nAssistant: Noted.\n"
+        parts.append(s)
+        tot += len(s)
+        step += 1
+    return "".join(parts)
+
+
+def build_tier2_episodic_examples(
+    n_examples: int = 2000,
+    *,
+    filler_chars: int = 3000,
+    seed: int = 2026,
+    general_anchors: Optional[list[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """Synthesize the 6-family Tier-2 Episodic + Surprise-Reflex conditioning suite.
+
+    Families (strictly exceeding QSA training blindfold `W_train=256` tokens!):
+      0. Natural multi-turn chat overwrite (realistic dialogue turns + mid-chat correction)
+      1. Ops/Slack conflict overwrite (initial log -> filler+noise -> Slack revocation -> filler -> query)
       2. 2-Hop associative retrieval (Project -> Team -> Lead across distant chunks)
-      3. High-surprise distractor resistance (random telemetry hashes embedded in filler)
-      4. Unanswerable honest abstention (asks about a field never mentioned -> calibrates b_sink!)
+      3. High-surprise distractor resistance (dense telemetry hex hashes -> trains `w_sal` filtering)
+      4. Unanswerable honest abstention (asks about a field never mentioned -> calibrates `b_sink`)
+      5. General anchor replay (preserves untouched coding/science/logic fluency as `gate_out` opens)
     """
     rng = random.Random(seed)
+    anchors_pool = list(general_anchors) if general_anchors else list(_BUILTIN_ANCHORS)
     rows: list[dict[str, Any]] = []
 
     for i in range(n_examples):
-        kind = i % 4
+        kind = i % 6
         if kind == 0:
-            # Family 1: Natural-language conflict overwrite
+            # Family 0: Natural multi-turn chat conflict overwrite
+            proj = rng.choice(_PROJECTS)
+            fld, aux_fld = rng.sample(_FIELDS, 2)
+            old_v = _rand_code(rng)
+            new_v = _rand_code(rng)
+            aux_v = _rand_code(rng)
+            while new_v == old_v:
+                new_v = _rand_code(rng)
+            c1 = _make_chat_filler(rng, filler_chars // 2)
+            c2 = _make_chat_filler(rng, filler_chars)
+            prompt = (
+                f"User: Hey, please remember for Project {proj}: our {fld} is `{old_v}` and backup {aux_fld} is `{aux_v}`.\n"
+                f"Assistant: Got it — saved Project {proj} {fld} `{old_v}` and {aux_fld} `{aux_v}`.\n"
+                f"{c1}"
+                f"User: Quick update on Project {proj}: we rotated {fld} from `{old_v}` to `{new_v}`.\n"
+                f"Assistant: Updated — Project {proj}'s active {fld} is now `{new_v}`.\n"
+                f"{c2}"
+                f"User: What is the latest {fld} for Project {proj}?"
+            )
+            resp = f"The latest {fld} for Project {proj} is `{new_v}` (updated from `{old_v}`)."
+            rows.append({"family": "chat_overwrite", "prompt": prompt, "response": resp, "anchor_answer": new_v})
+
+        elif kind == 1:
+            # Family 1: Ops/Slack conflict overwrite
             proj = rng.choice(_PROJECTS)
             fld = rng.choice(_FIELDS)
             old_v = _rand_code(rng)
@@ -500,7 +557,7 @@ def build_tier2_episodic_examples(
             resp = f"The current active {fld} for Project {proj} is {new_v} (replacing the revoked value {old_v})."
             rows.append({"family": "conflict_overwrite", "prompt": prompt, "response": resp, "anchor_answer": new_v})
 
-        elif kind == 1:
+        elif kind == 2:
             # Family 2: 2-Hop associative retrieval (A -> B ... filler ... B -> C ... filler ... Ask A -> C)
             proj = rng.choice(_PROJECTS)
             team = rng.choice(_TEAMS)
@@ -517,7 +574,7 @@ def build_tier2_episodic_examples(
             resp = f"{lead} is the engineering lead responsible for Project {proj} (via {team})."
             rows.append({"family": "two_hop", "prompt": prompt, "response": resp, "anchor_answer": lead})
 
-        elif kind == 2:
+        elif kind == 3:
             # Family 3: High-surprise distractor resistance + exact long-range binding
             proj = rng.choice(_PROJECTS)
             fld = rng.choice(_FIELDS)
@@ -531,7 +588,7 @@ def build_tier2_episodic_examples(
             resp = f"The verified {fld} for Project {proj} is {val}."
             rows.append({"family": "anti_distractor_recall", "prompt": prompt, "response": resp, "anchor_answer": val})
 
-        else:
+        elif kind == 4:
             # Family 4: Unanswerable honest abstention (calibrates b_sink silence!)
             proj = rng.choice(_PROJECTS)
             present_f, missing_f = rng.sample(_FIELDS, 2)
@@ -548,6 +605,17 @@ def build_tier2_episodic_examples(
             )
             rows.append({"family": "honest_abstention", "prompt": prompt, "response": resp, "anchor_answer": "do not mention"})
 
+        else:
+            # Family 5: General anchor replay (keeps b_sink clean & base knowledge zero-degraded)
+            anc = rng.choice(anchors_pool)
+            rows.append(
+                {
+                    "family": "general_replay",
+                    "prompt": str(anc["prompt"]),
+                    "response": str(anc["response"]),
+                }
+            )
+
     return rows
 
 
@@ -563,18 +631,49 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Build all datasets for DCPA-Qwen4 T0 Colab Grafting")
     ap.add_argument("--out-dir", type=str, required=True, help="Output directory (e.g. /content/drive/MyDrive/dcpa_v6/qwen4/data)")
     ap.add_argument("--offline", action="store_true", help="Skip Hugging Face downloads and build fast offline datasets")
+    ap.add_argument("--tier2-only", action="store_true", help="Refresh ONLY episodic_tier2_train/val.jsonl (keeps existing medical/anchors/personal_facts untouched)")
     ap.add_argument("--max-med-train", type=int, default=2400)
     ap.add_argument("--max-med-val", type=int, default=240)
     ap.add_argument("--max-med-qa", type=int, default=120)
     ap.add_argument("--max-anchors", type=int, default=160)
-    ap.add_argument("--tier2-train", type=int, default=800)
-    ap.add_argument("--tier2-val", type=int, default=80)
-    ap.add_argument("--tier2-filler-chars", type=int, default=2400)
+    ap.add_argument("--tier2-train", type=int, default=2000)
+    ap.add_argument("--tier2-val", type=int, default=160)
+    ap.add_argument("--tier2-filler-chars", type=int, default=3000)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
+
+    if args.tier2_only:
+        anc_path = out / "anchors_general.jsonl"
+        anchors_loaded: list[dict[str, Any]] = []
+        if anc_path.is_file():
+            for ln in anc_path.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    anchors_loaded.append(json.loads(ln))
+        t2_train = build_tier2_episodic_examples(
+            args.tier2_train, filler_chars=args.tier2_filler_chars, seed=args.seed + 10, general_anchors=anchors_loaded or None
+        )
+        t2_val = build_tier2_episodic_examples(
+            args.tier2_val, filler_chars=args.tier2_filler_chars, seed=args.seed + 99, general_anchors=anchors_loaded or None
+        )
+        n_t2t = _atomic_write_jsonl(out / "episodic_tier2_train.jsonl", t2_train)
+        n_t2v = _atomic_write_jsonl(out / "episodic_tier2_val.jsonl", t2_val)
+        print(
+            json.dumps(
+                {
+                    "out_dir": str(out),
+                    "tier2_only": True,
+                    "episodic_tier2_train": n_t2t,
+                    "episodic_tier2_val": n_t2v,
+                    "filler_chars": int(args.tier2_filler_chars),
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+        return
 
     # 1. Medical Domain PoC dataset
     if args.offline:
@@ -594,9 +693,13 @@ def main() -> None:
     n_an = _atomic_write_jsonl(out / "anchors_general.jsonl", anchors)
     n_bp = _atomic_write_jsonl(out / "borderline_med_python.jsonl", _BORDERLINE_MED_PYTHON)
 
-    # 2. Tier-2 Episodic + Surprise-Reflex dataset
-    t2_train = build_tier2_episodic_examples(args.tier2_train, filler_chars=args.tier2_filler_chars, seed=args.seed + 10)
-    t2_val = build_tier2_episodic_examples(args.tier2_val, filler_chars=args.tier2_filler_chars, seed=args.seed + 99)
+    # 2. Tier-2 Episodic + Surprise-Reflex 6-family dataset
+    t2_train = build_tier2_episodic_examples(
+        args.tier2_train, filler_chars=args.tier2_filler_chars, seed=args.seed + 10, general_anchors=anchors
+    )
+    t2_val = build_tier2_episodic_examples(
+        args.tier2_val, filler_chars=args.tier2_filler_chars, seed=args.seed + 99, general_anchors=anchors
+    )
     n_t2t = _atomic_write_jsonl(out / "episodic_tier2_train.jsonl", t2_train)
     n_t2v = _atomic_write_jsonl(out / "episodic_tier2_val.jsonl", t2_val)
 

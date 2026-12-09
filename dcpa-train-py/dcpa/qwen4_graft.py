@@ -2473,9 +2473,22 @@ def train_qwen4_plugin(
     if loaded_ckpt is None and ckpt_p is not None:
         _persist_ckpt("main", 0, 0)
 
+    def _cosine_mult(step_idx: int, total_steps: int, *, min_ratio: float = 0.15, warmup_steps: int = 0) -> float:
+        if total_steps <= 1:
+            return 1.0
+        if warmup_steps > 0 and step_idx < warmup_steps:
+            return 0.2 + 0.8 * (float(step_idx + 1) / float(warmup_steps))
+        prog = float(step_idx - warmup_steps) / float(max(1, total_steps - warmup_steps - 1))
+        prog = max(0.0, min(1.0, prog))
+        return float(min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog)))
+
     # 3. Main optimization loop (streams across ALL provided `train_batches`!)
     if phase == "main":
+        main_warmup = min(15, max(0, n_main // 10)) if n_main >= 40 else 0
         for step_i in range(main_step, n_main):
+            lr_mult = _cosine_mult(step_i, n_main, min_ratio=0.15, warmup_steps=main_warmup)
+            opt.param_groups[0]["lr"] = float(lr) * lr_mult
+            opt.param_groups[1]["lr"] = float(lr) * 0.5 * lr_mult
             opt.zero_grad(set_to_none=True)
             pack = plugin_mod.to_pack()
             wrapper.mount_plugin(pack)
@@ -2596,8 +2609,8 @@ def train_qwen4_plugin(
             plugin_mod.proto_keys_raw.requires_grad_(False)
             opt_p = torch.optim.AdamW(
                 [
-                    {"params": [plugin_mod.w_gu, plugin_mod.w_d], "lr": float(lr) * 0.75, "weight_decay": 0.01},
-                    {"params": [plugin_mod.alpha_raw], "lr": float(lr) * 0.5, "weight_decay": 0.0},
+                    {"params": [plugin_mod.w_gu, plugin_mod.w_d], "lr": float(lr) * 0.5, "weight_decay": 0.03},
+                    {"params": [plugin_mod.alpha_raw], "lr": float(lr) * 0.35, "weight_decay": 0.0},
                 ]
             )
             if loaded_ckpt is not None and loaded_ckpt.get("phase") == "polish" and loaded_ckpt.get("opt_polish_state_dict") is not None:
@@ -2607,6 +2620,9 @@ def train_qwen4_plugin(
                     print(f"  [Qwen4 Plugin:{pack_id}] Note: polish optimizer state not restored ({e}); continuing.", flush=True)
 
             for p_i in range(polish_step, n_polish):
+                p_mult = _cosine_mult(p_i, n_polish, min_ratio=0.10, warmup_steps=0)
+                opt_p.param_groups[0]["lr"] = float(lr) * 0.5 * p_mult
+                opt_p.param_groups[1]["lr"] = float(lr) * 0.35 * p_mult
                 opt_p.zero_grad(set_to_none=True)
                 wrapper.mount_plugin(plugin_mod.to_pack())
                 tb = train_batches[p_i % len(train_batches)]

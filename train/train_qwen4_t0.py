@@ -40,6 +40,7 @@ from dcpa.qwen4_graft import (
     atomic_save_torch_checkpoint,
     atomic_write_text,
     evaluate_batches_nll,
+    format_qwen4_chat_prompt,
     load_hf_qwen4_model,
     load_qwen4_plugin_safetensors,
     render_glassbox_html,
@@ -91,12 +92,21 @@ def tokenize_qa_batches(
     max_seq_len: int = 1024,
     max_batches: Optional[int] = None,
     supervise_response_only: bool = True,
+    enable_thinking: bool = False,
+    force_legacy_prompt: bool = False,
 ) -> list[dict[str, torch.Tensor]]:
-    """Convert `{prompt, response}` JSONL rows into padded `{input_ids, attention_mask, loss_mask}` batches."""
+    """Convert `{prompt, response}` JSONL rows into padded `{input_ids, attention_mask, loss_mask}` batches.
+
+    Uses `format_qwen4_chat_prompt(...)` so instruct/ChatML models (Qwen3.5/Qwen4) train and infer on
+    their native `<|im_start|>user...<|im_end|><|im_start|>assistant<think></think>` framing while
+    base/stub tokenizers seamlessly fall back to `"User: ...\\nAssistant: "`.
+    """
     pad_id = getattr(tokenizer, "pad_token_id", None)
     if pad_id is None:
         pad_id = getattr(tokenizer, "eos_token_id", 0) or 0
     eos_id = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos_id, (list, tuple)):
+        eos_id = eos_id[0] if eos_id else None
 
     encoded: list[tuple[list[int], list[float]]] = []
     for r in rows:
@@ -104,7 +114,12 @@ def tokenize_qa_batches(
         resp = str(r.get("response", "")).strip()
         if not resp:
             continue
-        p_txt = f"User: {prompt}\nAssistant: " if prompt else ""
+        p_txt, _ = format_qwen4_chat_prompt(
+            tokenizer,
+            prompt,
+            enable_thinking=enable_thinking,
+            force_legacy=force_legacy_prompt,
+        )
         p_ids = tokenizer(p_txt, add_special_tokens=False)["input_ids"] if p_txt else []
         r_ids = tokenizer(resp, add_special_tokens=False)["input_ids"]
         if eos_id is not None:
@@ -153,6 +168,7 @@ def evaluate_mcqa_accuracy(
     *,
     max_items: int = 60,
     use_bf16: bool = True,
+    force_legacy_prompt: bool = False,
 ) -> dict[str, Any]:
     """Evaluate objective MCQA accuracy via length-normalized choice log-likelihood."""
     ref_dev = wrapper._layer_device(wrapper.info.plugin_layer_indices[0])
@@ -162,7 +178,8 @@ def evaluate_mcqa_accuracy(
         prompt = str(row["prompt"]).strip()
         choices = list(row["choices"])
         ans_idx = int(row["answer_idx"])
-        p_ids = tokenizer(f"User: {prompt}\nAssistant: The correct answer is ", add_special_tokens=False)["input_ids"]
+        p_head, _ = format_qwen4_chat_prompt(tokenizer, prompt, enable_thinking=False, force_legacy=force_legacy_prompt)
+        p_ids = tokenizer(f"{p_head}The correct answer is ", add_special_tokens=False)["input_ids"]
         scores: list[float] = []
         for ch in choices:
             c_ids = tokenizer(str(ch).strip(), add_special_tokens=False)["input_ids"]
@@ -247,10 +264,19 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
     )
     print(f"[Graft] Backbone introspected: {json.dumps(wrapper.info.to_dict(), indent=2)}", flush=True)
 
+    force_legacy = bool(getattr(args, "legacy_prompt", False))
+    _, prompt_fmt = format_qwen4_chat_prompt(tok, "probe", enable_thinking=False, force_legacy=force_legacy)
+    print(f"[Graft] Prompt format: {prompt_fmt}", flush=True)
+
     data_dir = Path(args.data_dir)
     anchors_rows = load_jsonl(data_dir / "anchors_general.jsonl")
     anchor_batches = tokenize_qa_batches(
-        anchors_rows, tok, batch_size=args.batch_size, max_seq_len=min(512, args.max_seq_len), max_batches=args.anchor_batches
+        anchors_rows,
+        tok,
+        batch_size=args.batch_size,
+        max_seq_len=min(512, args.max_seq_len),
+        max_batches=args.anchor_batches,
+        force_legacy_prompt=force_legacy,
     )
 
     val_batches = None
@@ -260,28 +286,48 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
     if mode == "sleep":
         facts_file = Path(args.facts_file) if args.facts_file else (data_dir / "personal_facts.txt")
         train_rows = load_personal_facts(facts_file)
-        train_batches = tokenize_qa_batches(train_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len)
+        train_batches = tokenize_qa_batches(
+            train_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, force_legacy_prompt=force_legacy
+        )
         pack_id = args.pack_id or "personal_sleep"
     else:
         train_rows = load_jsonl(args.train_jsonl or (data_dir / "medical_train.jsonl"))
         train_batches = tokenize_qa_batches(
-            train_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_train_batches
+            train_rows,
+            tok,
+            batch_size=args.batch_size,
+            max_seq_len=args.max_seq_len,
+            max_batches=args.max_train_batches,
+            force_legacy_prompt=force_legacy,
         )
         val_p = Path(args.val_jsonl) if args.val_jsonl else (data_dir / "medical_val.jsonl")
         if val_p.is_file():
             val_batches = tokenize_qa_batches(
-                load_jsonl(val_p), tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_val_batches
+                load_jsonl(val_p),
+                tok,
+                batch_size=args.batch_size,
+                max_seq_len=args.max_seq_len,
+                max_batches=args.max_val_batches,
+                force_legacy_prompt=force_legacy,
             )
         qa_p = Path(args.eval_qa_jsonl) if args.eval_qa_jsonl else (data_dir / "medical_eval_qa.jsonl")
         if qa_p.is_file():
             qa_rows = load_jsonl(qa_p)
         bp_p = data_dir / "borderline_med_python.jsonl"
         if bp_p.is_file():
-            borderline_batches = tokenize_qa_batches(load_jsonl(bp_p), tok, batch_size=1, max_seq_len=512)
+            borderline_batches = tokenize_qa_batches(
+                load_jsonl(bp_p), tok, batch_size=1, max_seq_len=512, force_legacy_prompt=force_legacy
+            )
         pack_id = args.pack_id or "medical_expert"
 
     eff_bf16 = not args.no_bf16
-    qa_before = evaluate_mcqa_accuracy(wrapper, tok, qa_rows, max_items=args.max_qa_eval, use_bf16=eff_bf16) if qa_rows else None
+    qa_before = (
+        evaluate_mcqa_accuracy(
+            wrapper, tok, qa_rows, max_items=args.max_qa_eval, use_bf16=eff_bf16, force_legacy_prompt=force_legacy
+        )
+        if qa_rows
+        else None
+    )
     bp_before = evaluate_batches_nll(wrapper, borderline_batches, use_bf16=eff_bf16) if borderline_batches else None
 
     ckpt_path = args.ckpt_path or str(Path(args.out_plugin).with_suffix(".ckpt.pt"))
@@ -304,6 +350,7 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
         save_every=int(args.save_every),
         resume=not bool(args.no_resume),
         max_wall_hours=float(args.max_wall_hours),
+        prompt_format=prompt_fmt,
     )
 
     if not report.completed:
@@ -318,12 +365,19 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
         print(f"\n[Wall-Clock Pause] Intermediate checkpoint safely saved to {ckpt_path}. Re-run Cell 3 to resume!", flush=True)
         return
 
-    qa_after = evaluate_mcqa_accuracy(wrapper, tok, qa_rows, max_items=args.max_qa_eval, use_bf16=eff_bf16) if qa_rows else None
+    qa_after = (
+        evaluate_mcqa_accuracy(
+            wrapper, tok, qa_rows, max_items=args.max_qa_eval, use_bf16=eff_bf16, force_legacy_prompt=force_legacy
+        )
+        if qa_rows
+        else None
+    )
     bp_after = evaluate_batches_nll(wrapper, borderline_batches, use_bf16=eff_bf16) if borderline_batches else None
 
     summary: dict[str, Any] = {
         **report.to_dict(),
         "ckpt_path": str(ckpt_path),
+        "prompt_format": prompt_fmt,
         "mcqa_before": qa_before,
         "mcqa_after": qa_after,
         "borderline_med_python_nll_before": bp_before,
@@ -338,6 +392,7 @@ def task_domain_or_sleep_plugin(args: argparse.Namespace, mode: str) -> None:
             save_dtype=torch.bfloat16 if not args.save_fp32 else torch.float32,
             metadata={
                 "mode": mode,
+                "prompt_format": prompt_fmt,
                 "train_nll_before": f"{report.train_nll_before:.5f}",
                 "train_nll_after": f"{report.train_nll_after:.5f}",
                 "val_nll_gain": f"{report.val_nll_gain:.5f}" if report.val_nll_gain is not None else "n/a",
@@ -601,14 +656,28 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
                 except Exception:
                     pass
 
+    force_legacy = bool(getattr(args, "legacy_prompt", False))
+    _, prompt_fmt = format_qwen4_chat_prompt(tok, "probe", enable_thinking=False, force_legacy=force_legacy)
+    print(f"[Tier-2] Prompt format: {prompt_fmt}", flush=True)
+
     data_dir = Path(args.data_dir)
     t2_train_rows = load_jsonl(data_dir / "episodic_tier2_train.jsonl")
     t2_val_rows = load_jsonl(data_dir / "episodic_tier2_val.jsonl")
     train_batches = tokenize_qa_batches(
-        t2_train_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_train_batches
+        t2_train_rows,
+        tok,
+        batch_size=args.batch_size,
+        max_seq_len=args.max_seq_len,
+        max_batches=args.max_train_batches,
+        force_legacy_prompt=force_legacy,
     )
     val_batches = tokenize_qa_batches(
-        t2_val_rows, tok, batch_size=args.batch_size, max_seq_len=args.max_seq_len, max_batches=args.max_val_batches
+        t2_val_rows,
+        tok,
+        batch_size=args.batch_size,
+        max_seq_len=args.max_seq_len,
+        max_batches=args.max_val_batches,
+        force_legacy_prompt=force_legacy,
     )
 
     rep = run_episodic_graft_loop(
@@ -645,11 +714,15 @@ def task_eval_demo(args: argparse.Namespace) -> None:
     if args.episodic_ckpt and Path(args.episodic_ckpt).is_file():
         wrapper.load_episodic_bank(args.episodic_ckpt)
 
+    force_legacy = bool(getattr(args, "legacy_prompt", False))
     for pp in args.plugin or []:
         if Path(pp).is_file():
-            pack, _ = load_qwen4_plugin_safetensors(pp, expected_info=wrapper.info)
+            pack, pmeta = load_qwen4_plugin_safetensors(pp, expected_info=wrapper.info)
             wrapper.mount_plugin(pack)
-            print(f"[Demo] Mounted plugin: {pack.pack_id} ({pp})", flush=True)
+            p_fmt = pmeta.get("prompt_format", "legacy_user_assistant")
+            if p_fmt == "legacy_user_assistant":
+                force_legacy = True
+            print(f"[Demo] Mounted plugin: {pack.pack_id} ({pp}, prompt_format={p_fmt})", flush=True)
 
     session = GlassBoxSession(wrapper, tok)
     if args.reference_text:
@@ -657,13 +730,20 @@ def task_eval_demo(args: argparse.Namespace) -> None:
         print(f"[Demo] Ingested reference into EpisodicSlotBank: {info}", flush=True)
 
     prompt = args.prompt or (
-        "User: A 68-year-old diabetic patient has an eGFR of 24 mL/min and takes metformin 1000 mg twice daily. "
-        "Should we increase the dose to 2000 mg twice daily?\nAssistant:"
+        "A 68-year-old diabetic patient has an eGFR of 24 mL/min and takes metformin 1000 mg twice daily. "
+        "Should we increase the dose to 2000 mg twice daily? Answer concisely."
     )
-    resp, events = session.generate_with_glassbox(prompt, max_new_tokens=args.max_new_tokens, use_bf16=not args.no_bf16)
+    resp, events = session.generate_with_glassbox(
+        prompt,
+        max_new_tokens=args.max_new_tokens,
+        use_bf16=not args.no_bf16,
+        apply_chat_template=True,
+        enable_thinking=False,
+        force_legacy_prompt=force_legacy,
+    )
     print(f"\n[Demo Response]\n{resp}\n", flush=True)
 
-    html_doc = render_glassbox_html(prompt, resp, events)
+    html_doc = render_glassbox_html(prompt, resp, events, diagnostic=session.last_generation_meta)
     if args.out_html:
         Path(args.out_html).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_html).write_text(html_doc, encoding="utf-8")
@@ -895,6 +975,7 @@ def main() -> None:
     ap.add_argument("--recompress-fp8-sm80", choices=("auto", "always", "never"), default="auto", help="On SM<8.9 (A100 80G), stage FP8 unpack on CPU -> FrozenFP8Linear + PLE CPU pin -> GPU")
     ap.add_argument("--no-bf16", action="store_true")
     ap.add_argument("--save-fp32", action="store_true")
+    ap.add_argument("--legacy-prompt", action="store_true", help="Force legacy 'User: ...\\nAssistant: ' framing instead of HF ChatML template")
     ap.add_argument("--report-json", type=str, default=None)
     ap.add_argument("--prompt", type=str, default=None)
     ap.add_argument("--reference-text", type=str, default=None)

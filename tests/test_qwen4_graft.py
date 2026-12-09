@@ -29,8 +29,10 @@ from dcpa.qwen4_graft import (
     Qwen4EpisodicSlotBank,
     Qwen4PluginPack,
     TrainableQwen4Plugin,
+    collect_stop_token_ids,
     compute_true_sparse_plugin_residual,
     dequantize_fp8_blockwise,
+    format_qwen4_chat_prompt,
     load_qwen4_plugin_safetensors,
     parse_layer_indices,
     patch_fp8_modules_for_frozen_training,
@@ -411,6 +413,118 @@ def test_offline_data_forge_and_notebook_integrity(tmp_path: Path) -> None:
         "honest_abstention",
         "general_replay",
     }
+
+
+def test_chatml_template_stop_handling_diagnostics_and_v5_cache() -> None:
+    """Verify ChatML non-thinking formatting, multi-EOS/stop-string trimming, empty-output diagnostics, and HF v5 Cache."""
+
+    class _ChatMLStubTokenizer(_ByteStubTokenizer):
+        chat_template = "qwen3_5_chatml"
+        eos_token_id = 4
+        unk_token_id = 3
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+            u = messages[-1]["content"]
+            think = "" if enable_thinking else "<think>\n\n</think>\n"
+            return f"<|im_start|>user\n{u}<|im_end|>\n<|im_start|>assistant\n{think}"
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return {"<|im_end|>": 4, "<|endoftext|>": 5}.get(tok, 3)
+
+    ctok = _ChatMLStubTokenizer()
+    btok = _ByteStubTokenizer()
+
+    p_chat, fmt_chat = format_qwen4_chat_prompt(ctok, "Hello", enable_thinking=False)
+    assert fmt_chat == "chatml_no_think"
+    assert "<|im_start|>assistant\n<think>\n\n</think>\n" in p_chat
+
+    p_leg, fmt_leg = format_qwen4_chat_prompt(ctok, "Hello", enable_thinking=False, force_legacy=True)
+    assert fmt_leg == "legacy_user_assistant"
+    assert p_leg == "User: Hello\nAssistant: "
+
+    p_stub, fmt_stub = format_qwen4_chat_prompt(btok, "Hello")
+    assert fmt_stub == "legacy_user_assistant"
+    assert p_stub == "User: Hello\nAssistant: "
+
+    # tokenize_qa_batches uses native ChatML when available, and falls back cleanly on force_legacy_prompt=True
+    b_chat = tokenize_qa_batches([{"prompt": "Q?", "response": "A!"}], ctok, batch_size=1, max_seq_len=128)
+    b_leg = tokenize_qa_batches([{"prompt": "Q?", "response": "A!"}], ctok, batch_size=1, max_seq_len=128, force_legacy_prompt=True)
+    assert "<think>" in ctok.decode(b_chat[0]["input_ids"][0].tolist(), skip_special_tokens=False)
+    assert "User: Q?\nAssistant: " in ctok.decode(b_leg[0]["input_ids"][0].tolist(), skip_special_tokens=False)
+
+    # collect_stop_token_ids collects both <|im_end|> (4) and <|endoftext|> (5)
+    stops = collect_stop_token_ids(ctok)
+    assert 4 in stops and 5 in stops
+
+    # Verify transformers >= 5.x Cache (`cache` kwarg + `cache.layers[i].keys/values`) O(1) capping
+    class _V5CacheLayer:
+        def __init__(self, seq_len: int) -> None:
+            self.keys = torch.randn(1, 4, seq_len, 16)
+            self.values = torch.randn(1, 4, seq_len, 16)
+
+    class _V5Cache:
+        def __init__(self, seq_len: int) -> None:
+            self.layers = [_V5CacheLayer(seq_len) for _ in range(4)]
+
+    class _V5MockModel(_MockQwen4Model):
+        def __init__(self) -> None:
+            super().__init__(vocab_size=256, hidden_size=64, n_layers=8)
+            self.saw_cache_kwarg = False
+
+        def forward(self, input_ids: torch.Tensor, attention_mask=None, cache=None, use_cache: bool = False, **kw):
+            if cache is not None:
+                self.saw_cache_kwarg = True
+            out = super().forward(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache)
+            return type("Out", (), {"logits": out.logits, "cache": _V5Cache(128)})()
+
+    v5_base = _V5MockModel().eval()
+    w_v5 = DCPA_Qwen4_GraftWrapper(v5_base, plugin_layers="back_half", swa_window_cap=32)
+    assert w_v5._cache_kwarg_name == "cache"
+    capped_v5 = w_v5.enforce_o1_kv_cache_cap(_V5Cache(128))
+    assert all(l.keys.shape[-2] == 32 and l.values.shape[-2] == 32 for l in capped_v5.layers)
+
+    # Step-0 immediate EOS diagnostic + HTML rendering
+    with torch.no_grad():
+        v5_base.lm_head.weight.zero_()
+        # Force token 4 (EOS) to win argmax on step 0
+        v5_base.lm_head.weight[4].fill_(10.0)
+        # Ensure norm output has positive projection
+        v5_base.embed.weight.fill_(1.0)
+
+    sess = GlassBoxSession(w_v5, ctok)
+    resp_empty, ev_empty = sess.generate_with_glassbox("hi", max_new_tokens=8, apply_chat_template=True, use_bf16=False)
+    assert resp_empty == "" and ev_empty == []
+    assert sess.last_generation_meta["stop_reason"] == "eos_token:4"
+    assert sess.last_generation_meta["prompt_format"] == "chatml_no_think"
+    assert len(sess.last_generation_meta["step0_top5"]) == 5
+    html_diag = render_glassbox_html("hi", resp_empty, ev_empty, diagnostic=sess.last_generation_meta)
+    assert "eos_token:4" in html_diag and "chatml_no_think" in html_diag
+
+    # Stop-string trimming test (`\nUser:` stripped cleanly from both text and events!)
+    with torch.no_grad():
+        v5_base.lm_head.weight.zero_()
+    # Emit deterministic sequence: "O", "K", "\n", "U", "s", "e", "r", ":", "x"
+    seq_bytes = list(b"OK\nUser:x")
+    step_ctr = {"i": 0}
+    orig_fwd = v5_base.forward
+
+    def _scripted_fwd(input_ids, attention_mask=None, cache=None, use_cache=False, **kw):
+        out = orig_fwd(input_ids, attention_mask=attention_mask, cache=cache, use_cache=use_cache, **kw)
+        idx = min(step_ctr["i"], len(seq_bytes) - 1)
+        step_ctr["i"] += 1
+        logits = torch.full_like(out.logits, -20.0)
+        logits[0, -1, seq_bytes[idx]] = 20.0
+        return type("Out", (), {"logits": logits, "cache": out.cache})()
+
+    v5_base.forward = _scripted_fwd  # type: ignore[method-assign]
+    resp_trim, ev_trim = sess.generate_with_glassbox(
+        "test", max_new_tokens=16, apply_chat_template=True, force_legacy_prompt=True, use_bf16=False
+    )
+    assert v5_base.saw_cache_kwarg is True
+    assert resp_trim == "OK"
+    assert "".join(e.token_text for e in ev_trim) == "OK"
+    assert "stop_string" in sess.last_generation_meta["stop_reason"]
+
 
     # Validate Colab notebook JSON schema and AST-parse EVERY code cell!
     nb_path = _REPO_ROOT / "notebooks" / "Colab_DCPA_Qwen4_T0.ipynb"
@@ -839,6 +953,118 @@ def test_tier2_qsa_blindfold_grad_checkpoint_write_threshold_and_6family_data(tm
         "honest_abstention",
         "general_replay",
     }
+
+
+def test_chatml_template_stop_handling_diagnostics_and_v5_cache() -> None:
+    """Verify ChatML non-thinking formatting, multi-EOS/stop-string trimming, empty-output diagnostics, and HF v5 Cache."""
+
+    class _ChatMLStubTokenizer(_ByteStubTokenizer):
+        chat_template = "qwen3_5_chatml"
+        eos_token_id = 4
+        unk_token_id = 3
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+            u = messages[-1]["content"]
+            think = "" if enable_thinking else "<think>\n\n</think>\n"
+            return f"<|im_start|>user\n{u}<|im_end|>\n<|im_start|>assistant\n{think}"
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return {"<|im_end|>": 4, "<|endoftext|>": 5}.get(tok, 3)
+
+    ctok = _ChatMLStubTokenizer()
+    btok = _ByteStubTokenizer()
+
+    p_chat, fmt_chat = format_qwen4_chat_prompt(ctok, "Hello", enable_thinking=False)
+    assert fmt_chat == "chatml_no_think"
+    assert "<|im_start|>assistant\n<think>\n\n</think>\n" in p_chat
+
+    p_leg, fmt_leg = format_qwen4_chat_prompt(ctok, "Hello", enable_thinking=False, force_legacy=True)
+    assert fmt_leg == "legacy_user_assistant"
+    assert p_leg == "User: Hello\nAssistant: "
+
+    p_stub, fmt_stub = format_qwen4_chat_prompt(btok, "Hello")
+    assert fmt_stub == "legacy_user_assistant"
+    assert p_stub == "User: Hello\nAssistant: "
+
+    # tokenize_qa_batches uses native ChatML when available, and falls back cleanly on force_legacy_prompt=True
+    b_chat = tokenize_qa_batches([{"prompt": "Q?", "response": "A!"}], ctok, batch_size=1, max_seq_len=128)
+    b_leg = tokenize_qa_batches([{"prompt": "Q?", "response": "A!"}], ctok, batch_size=1, max_seq_len=128, force_legacy_prompt=True)
+    assert "<think>" in ctok.decode(b_chat[0]["input_ids"][0].tolist(), skip_special_tokens=False)
+    assert "User: Q?\nAssistant: " in ctok.decode(b_leg[0]["input_ids"][0].tolist(), skip_special_tokens=False)
+
+    # collect_stop_token_ids collects both <|im_end|> (4) and <|endoftext|> (5)
+    stops = collect_stop_token_ids(ctok)
+    assert 4 in stops and 5 in stops
+
+    # Verify transformers >= 5.x Cache (`cache` kwarg + `cache.layers[i].keys/values`) O(1) capping
+    class _V5CacheLayer:
+        def __init__(self, seq_len: int) -> None:
+            self.keys = torch.randn(1, 4, seq_len, 16)
+            self.values = torch.randn(1, 4, seq_len, 16)
+
+    class _V5Cache:
+        def __init__(self, seq_len: int) -> None:
+            self.layers = [_V5CacheLayer(seq_len) for _ in range(4)]
+
+    class _V5MockModel(_MockQwen4Model):
+        def __init__(self) -> None:
+            super().__init__(vocab_size=256, hidden_size=64, n_layers=8)
+            self.saw_cache_kwarg = False
+
+        def forward(self, input_ids: torch.Tensor, attention_mask=None, cache=None, use_cache: bool = False, **kw):
+            if cache is not None:
+                self.saw_cache_kwarg = True
+            out = super().forward(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache)
+            return type("Out", (), {"logits": out.logits, "cache": _V5Cache(128)})()
+
+    v5_base = _V5MockModel().eval()
+    w_v5 = DCPA_Qwen4_GraftWrapper(v5_base, plugin_layers="back_half", swa_window_cap=32)
+    assert w_v5._cache_kwarg_name == "cache"
+    capped_v5 = w_v5.enforce_o1_kv_cache_cap(_V5Cache(128))
+    assert all(l.keys.shape[-2] == 32 and l.values.shape[-2] == 32 for l in capped_v5.layers)
+
+    # Step-0 immediate EOS diagnostic + HTML rendering
+    with torch.no_grad():
+        v5_base.lm_head.weight.zero_()
+        # Force token 4 (EOS) to win argmax on step 0
+        v5_base.lm_head.weight[4].fill_(10.0)
+        # Ensure norm output has positive projection
+        v5_base.embed.weight.fill_(1.0)
+
+    sess = GlassBoxSession(w_v5, ctok)
+    resp_empty, ev_empty = sess.generate_with_glassbox("hi", max_new_tokens=8, apply_chat_template=True, use_bf16=False)
+    assert resp_empty == "" and ev_empty == []
+    assert sess.last_generation_meta["stop_reason"] == "eos_token:4"
+    assert sess.last_generation_meta["prompt_format"] == "chatml_no_think"
+    assert len(sess.last_generation_meta["step0_top5"]) == 5
+    html_diag = render_glassbox_html("hi", resp_empty, ev_empty, diagnostic=sess.last_generation_meta)
+    assert "eos_token:4" in html_diag and "chatml_no_think" in html_diag
+
+    # Stop-string trimming test (`\nUser:` stripped cleanly from both text and events!)
+    with torch.no_grad():
+        v5_base.lm_head.weight.zero_()
+    # Emit deterministic sequence: "O", "K", "\n", "U", "s", "e", "r", ":", "x"
+    seq_bytes = list(b"OK\nUser:x")
+    step_ctr = {"i": 0}
+    orig_fwd = v5_base.forward
+
+    def _scripted_fwd(input_ids, attention_mask=None, cache=None, use_cache=False, **kw):
+        out = orig_fwd(input_ids, attention_mask=attention_mask, cache=cache, use_cache=use_cache, **kw)
+        idx = min(step_ctr["i"], len(seq_bytes) - 1)
+        step_ctr["i"] += 1
+        logits = torch.full_like(out.logits, -20.0)
+        logits[0, -1, seq_bytes[idx]] = 20.0
+        return type("Out", (), {"logits": logits, "cache": out.cache})()
+
+    v5_base.forward = _scripted_fwd  # type: ignore[method-assign]
+    resp_trim, ev_trim = sess.generate_with_glassbox(
+        "test", max_new_tokens=16, apply_chat_template=True, force_legacy_prompt=True, use_bf16=False
+    )
+    assert v5_base.saw_cache_kwarg is True
+    assert resp_trim == "OK"
+    assert "".join(e.token_text for e in ev_trim) == "OK"
+    assert "stop_string" in sess.last_generation_meta["stop_reason"]
+
 
 
 

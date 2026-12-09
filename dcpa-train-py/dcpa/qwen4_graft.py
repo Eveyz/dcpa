@@ -1646,6 +1646,13 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self.last_plugin_attribution: dict[str, float] = {}
         self.last_episodic_stats: dict[str, Any] = {}
         self.last_ortho_loss: Optional[torch.Tensor] = None
+        self._cache_kwarg_name: str = "past_key_values"
+        try:
+            _fwd_params = inspect.signature(self.base_model.forward).parameters
+            if "cache" in _fwd_params:
+                self._cache_kwarg_name = "cache"
+        except (TypeError, ValueError):
+            pass
 
         self._install_hooks()
 
@@ -1861,6 +1868,21 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         if self.swa_window_cap is None or past_key_values is None:
             return past_key_values
         W = int(self.swa_window_cap)
+        # Support HF transformers >=4.56 / 5.x Cache objects (`layers[i].keys` / `layers[i].values`)
+        if hasattr(past_key_values, "layers") and isinstance(past_key_values.layers, (list, tuple)):
+            for layer in past_key_values.layers:
+                k = getattr(layer, "keys", None)
+                v = getattr(layer, "values", None)
+                if (
+                    isinstance(k, torch.Tensor)
+                    and isinstance(v, torch.Tensor)
+                    and k.ndim >= 3
+                    and v.ndim >= 3
+                    and k.shape[-2] > W
+                ):
+                    layer.keys = k[..., -W:, :].contiguous()
+                    layer.values = v[..., -W:, :].contiguous()
+            return past_key_values
         # Support HF DynamicCache / HybridCache (`key_cache` / `value_cache` lists)
         if hasattr(past_key_values, "key_cache") and hasattr(past_key_values, "value_cache"):
             for i in range(len(past_key_values.key_cache)):
@@ -2183,6 +2205,7 @@ def train_qwen4_plugin(
     save_every: int = 0,
     resume: bool = True,
     max_wall_hours: float = 0.0,
+    prompt_format: Optional[str] = None,
 ) -> tuple[Qwen4PluginPack, Qwen4PluginReport]:
     """Train a zero-drift Additive Dead-Zone plugin onto a 100% frozen Qwen4 / HF base.
 
@@ -2234,6 +2257,7 @@ def train_qwen4_plugin(
                 and tuple(cand.get("layer_indices", ())) == plug_layers
                 and int(cand.get("experts_per_layer", -1)) == int(experts_per_layer)
                 and int(cand.get("hidden_dim", -1)) == int(hidden_dim)
+                and (prompt_format is None or cand.get("prompt_format") == prompt_format)
             ):
                 loaded_ckpt = cand
             else:
@@ -2386,6 +2410,7 @@ def train_qwen4_plugin(
             "layer_indices": list(plug_layers),
             "experts_per_layer": int(experts_per_layer),
             "hidden_dim": int(hidden_dim),
+            "prompt_format": prompt_format,
             "phase": cur_phase,
             "main_step": int(cur_main),
             "polish_step": int(cur_polish),
@@ -2697,6 +2722,88 @@ class GlassBoxStepEvent:
     abstention_warning: bool = False
 
 
+def format_qwen4_chat_prompt(
+    tokenizer: Any,
+    prompt: str,
+    *,
+    enable_thinking: bool = False,
+    system_prompt: Optional[str] = None,
+    force_legacy: bool = False,
+) -> tuple[str, str]:
+    """Format a user prompt with the tokenizer's native chat template (non-thinking ChatML on Qwen3/3.5/4).
+
+    Returns `(formatted_prompt, prompt_format_tag)` so training (`tokenize_qa_batches`), plugin
+    safetensors metadata, and `GlassBoxSession` inference stay 100% token-for-token aligned:
+      - `"chatml_no_think"` / `"chatml_think"`: HF `apply_chat_template(..., enable_thinking=...)`
+      - `"chat_template"`: HF `apply_chat_template(...)` without `enable_thinking` parameter
+      - `"legacy_user_assistant"`: `"User: {prompt}\\nAssistant: "` fallback for base/stub tokenizers
+      - `"raw"`: empty prompt
+    """
+    p_clean = str(prompt).strip()
+    if not p_clean:
+        return "", "raw"
+    if not force_legacy and hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        messages: list[dict[str, str]] = []
+        if system_prompt and str(system_prompt).strip():
+            messages.append({"role": "system", "content": str(system_prompt).strip()})
+        messages.append({"role": "user", "content": p_clean})
+        try:
+            txt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=bool(enable_thinking),
+            )
+            return str(txt), ("chatml_think" if enable_thinking else "chatml_no_think")
+        except TypeError:
+            try:
+                txt = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                return str(txt), "chat_template"
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return f"User: {p_clean}\nAssistant: ", "legacy_user_assistant"
+
+
+def collect_stop_token_ids(tokenizer: Any, base_model: Optional[nn.Module] = None) -> set[int]:
+    """Collect all valid EOS / ChatML stop token IDs (`eos_token_id`, `<|im_end|>`, `<|endoftext|>`)."""
+    stop_ids: set[int] = set()
+
+    def _add(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, (list, tuple, set)):
+            for v in val:
+                _add(v)
+        elif isinstance(val, int) and val >= 0:
+            stop_ids.add(int(val))
+
+    _add(getattr(tokenizer, "eos_token_id", None))
+    if base_model is not None:
+        gen_cfg = getattr(base_model, "generation_config", None)
+        if gen_cfg is not None:
+            _add(getattr(gen_cfg, "eos_token_id", None))
+        cfg = getattr(base_model, "config", None)
+        if cfg is not None:
+            _add(getattr(cfg, "eos_token_id", None))
+
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        for special_tok in ("<|im_end|>", "<|endoftext|>"):
+            try:
+                tid = tokenizer.convert_tokens_to_ids(special_tok)
+                if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != unk_id):
+                    stop_ids.add(int(tid))
+            except Exception:
+                pass
+    return stop_ids
+
+
 class GlassBoxSession:
     """Interactive O(1) Glass-Box Session with Surprise Heartbeat, Episodic Provenance & Plugin Attribution."""
 
@@ -2719,6 +2826,7 @@ class GlassBoxSession:
             EpisodicMetadataSidecar(wrapper.episodic_bank.n_slots) if wrapper.episodic_bank is not None else None
         )
         self.total_tokens_seen: int = 0
+        self.last_generation_meta: dict[str, Any] = {}
 
     def reset_episodic_memory(self) -> None:
         if self.wrapper.episodic_bank is not None:
@@ -2781,42 +2889,103 @@ class GlassBoxSession:
         top_p: float = 0.9,
         verify_episodic_causality: bool = True,
         use_bf16: bool = True,
+        apply_chat_template: bool = False,
+        enable_thinking: bool = False,
+        system_prompt: Optional[str] = None,
+        force_legacy_prompt: bool = False,
+        stop_strings: Optional[Sequence[str]] = None,
+        min_new_tokens: int = 0,
     ) -> tuple[str, list[GlassBoxStepEvent]]:
         """Generate a response while recording mechanistically faithful Glass-Box Heartbeat telemetry."""
         ref_dev = self.wrapper._layer_device(self.wrapper.info.plugin_layer_indices[0])
-        enc = self.tokenizer(prompt, return_tensors="pt")
+        if apply_chat_template:
+            model_prompt, prompt_fmt = format_qwen4_chat_prompt(
+                self.tokenizer,
+                prompt,
+                enable_thinking=enable_thinking,
+                system_prompt=system_prompt,
+                force_legacy=force_legacy_prompt,
+            )
+            eff_stop_strings: tuple[str, ...] = (
+                tuple(stop_strings)
+                if stop_strings is not None
+                else (("\nUser:", "\nHuman:") if prompt_fmt == "legacy_user_assistant" else ())
+            )
+            try:
+                enc = self.tokenizer(model_prompt, return_tensors="pt", add_special_tokens=False)
+            except TypeError:
+                enc = self.tokenizer(model_prompt, return_tensors="pt")
+        else:
+            model_prompt = prompt
+            prompt_fmt = "raw"
+            eff_stop_strings = tuple(stop_strings) if stop_strings is not None else ()
+            try:
+                enc = self.tokenizer(model_prompt, return_tensors="pt", add_special_tokens=False)
+            except TypeError:
+                enc = self.tokenizer(model_prompt, return_tensors="pt")
+
         cur_ids = enc["input_ids"].to(ref_dev)
-        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        stop_ids = collect_stop_token_ids(self.tokenizer, self.wrapper.base_model)
+        cache_kw_name = getattr(self.wrapper, "_cache_kwarg_name", "past_key_values")
 
         events: list[GlassBoxStepEvent] = []
         gen_ids: list[int] = []
         past_kv: Any = None
         next_in = cur_ids
+        stop_reason = "max_new_tokens"
+        step0_top5: list[dict[str, Any]] = []
+        step0_plug: dict[str, float] = {}
+        final_text: Optional[str] = None
 
         for step_i in range(max(1, int(max_new_tokens))):
+            call_kw: dict[str, Any] = {
+                "episodic_stream_state": self.ep_state,
+                "record_telemetry": True,
+                "use_cache": True,
+            }
+            if past_kv is not None:
+                call_kw[cache_kw_name] = past_kv
             with amp_autocast(ref_dev, enabled=use_bf16):
-                out = self.wrapper(
-                    next_in,
-                    past_key_values=past_kv,
-                    episodic_stream_state=self.ep_state,
-                    record_telemetry=True,
-                    use_cache=True,
-                )
-            past_kv = self.wrapper.enforce_o1_kv_cache_cap(getattr(out, "past_key_values", None))
+                out = self.wrapper(next_in, **call_kw)
+            raw_kv = getattr(out, "cache", None)
+            if raw_kv is None:
+                raw_kv = getattr(out, "past_key_values", None)
+            past_kv = self.wrapper.enforce_o1_kv_cache_cap(raw_kv)
             logits_last = out.logits[0, -1, :].float()
             probs = F.softmax(logits_last, dim=-1)
 
+            if step_i == 0:
+                step0_plug = dict(self.wrapper.last_plugin_attribution)
+                k_top = min(5, int(probs.numel()))
+                tp_vals, tp_ids = torch.topk(probs, k=k_top)
+                for p_v, tid_v in zip(tp_vals.tolist(), tp_ids.tolist()):
+                    step0_top5.append(
+                        {
+                            "id": int(tid_v),
+                            "text": self.tokenizer.decode([int(tid_v)], skip_special_tokens=False),
+                            "prob": round(float(p_v), 4),
+                        }
+                    )
+
+            sample_logits = logits_last
+            if step_i < int(min_new_tokens) and stop_ids:
+                sample_logits = logits_last.clone()
+                for sid in stop_ids:
+                    if 0 <= sid < sample_logits.numel():
+                        sample_logits[sid] = -1e9
+
             if temperature <= 0.0:
-                nxt = int(logits_last.argmax().item())
+                nxt = int(sample_logits.argmax().item())
             else:
-                p_t = F.softmax(logits_last / float(temperature), dim=-1)
+                p_t = F.softmax(sample_logits / float(temperature), dim=-1)
                 sp, si = torch.sort(p_t, descending=True)
                 cdf = torch.cumsum(sp, dim=-1)
                 filt = torch.where(cdf - sp <= top_p, sp, torch.zeros_like(sp))
                 filt = filt / filt.sum().clamp_min(1e-8)
                 nxt = int(si[torch.multinomial(filt, 1)].item())
 
-            if eos_id is not None and nxt == int(eos_id):
+            if nxt in stop_ids:
+                stop_reason = f"eos_token:{nxt}"
                 break
 
             # Real Shannon surprise of the emitted token (nats -> relative z-score -> Heartbeat BPM)
@@ -2873,15 +3042,93 @@ class GlassBoxSession:
                 )
             )
             gen_ids.append(nxt)
+
+            if eff_stop_strings:
+                dec_now = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+                hit_ss = next((ss for ss in eff_stop_strings if ss in dec_now), None)
+                if hit_ss is not None:
+                    final_text = dec_now.split(hit_ss, 1)[0].rstrip()
+                    kept_events: list[GlassBoxStepEvent] = []
+                    acc_len = 0
+                    target_len = len(final_text)
+                    for ev in events:
+                        if acc_len >= target_len:
+                            break
+                        rem = target_len - acc_len
+                        if len(ev.token_text) <= rem:
+                            kept_events.append(ev)
+                            acc_len += len(ev.token_text)
+                        else:
+                            kept_events.append(
+                                GlassBoxStepEvent(
+                                    step=ev.step,
+                                    token_id=ev.token_id,
+                                    token_text=ev.token_text[:rem],
+                                    surprise_nats=ev.surprise_nats,
+                                    surprise_z=ev.surprise_z,
+                                    heartbeat_bpm=ev.heartbeat_bpm,
+                                    plugin_activations=ev.plugin_activations,
+                                    episodic_slot=ev.episodic_slot,
+                                    episodic_prob=ev.episodic_prob,
+                                    episodic_sink_prob=ev.episodic_sink_prob,
+                                    episodic_source=ev.episodic_source,
+                                    episodic_snippet=ev.episodic_snippet,
+                                    episodic_overwritten_prev=ev.episodic_overwritten_prev,
+                                    episodic_causal_kl=ev.episodic_causal_kl,
+                                    abstention_warning=ev.abstention_warning,
+                                )
+                            )
+                            break
+                    events = kept_events
+                    stop_reason = f"stop_string:{hit_ss!r}"
+                    break
+
             next_in = torch.tensor([[nxt]], device=ref_dev, dtype=torch.long)
 
-        return self.tokenizer.decode(gen_ids, skip_special_tokens=True), events
+        if final_text is None:
+            final_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+
+        self.last_generation_meta = {
+            "prompt_format": prompt_fmt,
+            "stop_reason": stop_reason,
+            "generated_tokens": len(events),
+            "step0_top5": step0_top5,
+            "step0_plugin_activations": step0_plug,
+        }
+        return final_text, events
 
 
-def render_glassbox_html(prompt: str, response: str, events: Sequence[GlassBoxStepEvent], title: str = "DCPA-Qwen4 Glass-Box Heartbeat") -> str:
+def render_glassbox_html(
+    prompt: str,
+    response: str,
+    events: Sequence[GlassBoxStepEvent],
+    title: str = "DCPA-Qwen4 Glass-Box Heartbeat",
+    diagnostic: Optional[dict[str, Any]] = None,
+) -> str:
     """Render a self-contained HTML visualization for Jupyter / Google Colab outputs."""
     if not events:
-        return f"<div><b>{_html.escape(title)}</b>: (empty output)</div>"
+        diag_html = ""
+        if diagnostic:
+            top3 = ", ".join(
+                f"{t.get('text')!r}({t.get('prob', 0.0)*100:.1f}%)"
+                for t in (diagnostic.get("step0_top5") or [])[:3]
+            )
+            plug_s = ", ".join(
+                f"{k}={v:.3f}" for k, v in (diagnostic.get("step0_plugin_activations") or {}).items()
+            ) or "none"
+            diag_html = (
+                f'<div style="margin-top:6px;font-size:12px;color:#92400e;background:#fef3c7;padding:6px 10px;border-radius:6px;">'
+                f'诊断: format={_html.escape(str(diagnostic.get("prompt_format", "unknown")))} · '
+                f'stop={_html.escape(str(diagnostic.get("stop_reason", "unknown")))} · '
+                f'step0_top3=[{_html.escape(top3)}] · plugins={_html.escape(plug_s)}</div>'
+            )
+        return (
+            f'<div style="font-family:ui-sans-serif,system-ui,sans-serif;border:1px solid #e5e7eb;border-radius:10px;'
+            f'padding:12px 14px;background:#ffffff;color:#111827;max-width:780px;margin:8px 0;">'
+            f'<b>♥ {_html.escape(title)}</b>: <span style="color:#6b7280;">(empty output)</span>'
+            f'<div style="margin-top:6px;font-size:12px;color:#6b7280;"><b>问：</b>{_html.escape(prompt[:220])}</div>'
+            f'{diag_html}</div>'
+        )
 
     max_bpm = max(e.heartbeat_bpm for e in events)
     avg_bpm = sum(e.heartbeat_bpm for e in events) / len(events)
@@ -2936,7 +3183,7 @@ def render_glassbox_html(prompt: str, response: str, events: Sequence[GlassBoxSt
         )
 
     return f"""
-    <div style="font-family:ui-sans-serif,system-ui,sans-serif;border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;background:#ffffff;color:#111827;max-width:780px;">
+    <div style="font-family:ui-sans-serif,system-ui,sans-serif;border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;background:#ffffff;color:#111827;max-width:780px;margin:8px 0;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:13px;">
         <b>♥ {_html.escape(title)}</b>
         <span style="font-family:monospace;color:#d97706;">峰值 {max_bpm:.0f} BPM (均 {avg_bpm:.0f}) · 峰值惊奇 +{peak_z:.1f}σ</span>
@@ -2945,7 +3192,7 @@ def render_glassbox_html(prompt: str, response: str, events: Sequence[GlassBoxSt
         <polyline fill="none" stroke="#f59e0b" stroke-width="2.2" points="{poly}" />
       </svg>
       <div style="margin-top:8px;font-size:12px;color:#6b7280;"><b>问：</b>{_html.escape(prompt[:220])}</div>
-      <div style="margin-top:4px;font-size:13.5px;line-height:1.6;"><b>答：</b>{"".join(tok_spans)}</div>
+      <div style="margin-top:4px;font-size:13.5px;line-height:1.6;white-space:pre-wrap;"><b>答：</b>{"".join(tok_spans)}</div>
       <div style="margin-top:8px;">{plug_badges}</div>
       {cite_html}
     </div>
@@ -2969,6 +3216,8 @@ __all__ = [
     "Qwen4EpisodicSlotBank",
     "build_sliding_window_causal_mask_4d",
     "DCPA_Qwen4_GraftWrapper",
+    "format_qwen4_chat_prompt",
+    "collect_stop_token_ids",
     "GlassBoxStepEvent",
     "GlassBoxSession",
     "find_decoder_layers",

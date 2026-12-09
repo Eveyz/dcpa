@@ -979,13 +979,14 @@ def train_v6_sleep_plugin(
     model.unmount_expert_pack(pack_id)
     model.eval()
 
-    # 1. Measure baseline anchor logits (all verified depths, CPU-offloaded) & baseline target BPB
+    # 1. Measure baseline anchor logits in deterministic FP32 (immune to cuBLASLt/Blackwell BF16 split-K jitter!)
+    #    & baseline target BPB
     base_anchor_logits: dict[int, list[torch.Tensor]] = {r: [] for r in v_depths}
     with torch.no_grad():
         for r_d in v_depths:
             r_arg = r_d if cfg.has_loop_core else None
             for ab in anchor_batches:
-                with amp_autocast(device, enabled=eff_bf16):
+                with amp_autocast(device, enabled=False):
                     ab_out = model(ab, loop_steps=r_arg)
                 base_anchor_logits[r_d].append(ab_out.byte_logits.detach().float().cpu().clone())
 
@@ -1145,17 +1146,29 @@ def train_v6_sleep_plugin(
         target_bpb_after = _eval_weighted_bpb(model, target_batches, loop_steps=eff_loop, use_bf16=eff_bf16)
 
         max_drift = 0.0
+        live_anchor_hits = 0
         for r_d in v_depths:
             r_arg = r_d if cfg.has_loop_core else None
             for ab, base_log in zip(anchor_batches, base_anchor_logits[r_d]):
-                with amp_autocast(device, enabled=eff_bf16):
+                # Deterministic FP32 exact logit-drift check (eliminates cuBLASLt/SM120 BF16 split-K false alarms)
+                for _l in model.all_unique_layers:
+                    _l.moe._last_plugin_hits = 0
+                with amp_autocast(device, enabled=False):
                     cur_log = model(ab, loop_steps=r_arg).byte_logits.detach().float().cpu()
+                live_anchor_hits += sum(int(getattr(_l.moe, "_last_plugin_hits", 0)) for _l in model.all_unique_layers)
                 drift = float((cur_log - base_log).abs().max().item())
                 if drift > max_drift:
                     max_drift = drift
+                # Also verify ZERO live plugin activations under live BF16 autocast!
+                if eff_bf16:
+                    for _l in model.all_unique_layers:
+                        _l.moe._last_plugin_hits = 0
+                    with amp_autocast(device, enabled=True):
+                        _ = model(ab, loop_steps=r_arg)
+                    live_anchor_hits += sum(int(getattr(_l.moe, "_last_plugin_hits", 0)) for _l in model.all_unique_layers)
 
         # Compute exact anchor & target gate activation rates across layers
-        anchor_hits = 0
+        anchor_hits = int(live_anchor_hits)
         anchor_total = 0
         target_hits = 0
         target_total = 0

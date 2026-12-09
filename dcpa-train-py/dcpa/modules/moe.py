@@ -252,7 +252,12 @@ class DecoupledMoE(nn.Module):
                 if float(self.tau_deep_top2.item()) < float(min_t2.item()):
                     self.tau_deep_top2.copy_(min_t2)
 
-    def _compute_plugin_residual(self, x_n: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    def _compute_plugin_residual(
+        self,
+        x_n: torch.Tensor,
+        out_dtype: torch.dtype,
+        sample_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         N, D = x_n.shape
         dev = x_n.device
         packs = list(self._plugin_packs.values())
@@ -263,10 +268,14 @@ class DecoupledMoE(nn.Module):
             all_alpha = torch.cat([p["alpha"].to(device=dev, dtype=torch.float32) for p in packs], dim=0)
             d = F.relu(F.linear(h_hat, all_keys) - all_tau.unsqueeze(0))
             g_all = torch.tanh(all_alpha.unsqueeze(0) * d)
+            if sample_mask is not None:
+                g_all = g_all * sample_mask.to(device=dev, dtype=torch.float32).unsqueeze(-1)
             k_plug = min(self.plugin_top_k, all_keys.shape[0])
             top_g, top_p = torch.topk(g_all, k=k_plug, dim=-1)
             if not self.training and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
-                if not bool((top_g > 0.0).any()):
+                n_hits = int((top_g > 0.0).sum().item())
+                self._last_plugin_hits = int(getattr(self, "_last_plugin_hits", 0)) + n_hits
+                if n_hits == 0:
                     return torch.zeros((N, D), device=dev, dtype=out_dtype)
             g_sel = torch.zeros_like(g_all).scatter(1, top_p, top_g)
 
@@ -504,7 +513,7 @@ class DecoupledMoE(nn.Module):
                 top_idx.reshape(-1),
                 torch.full_like(top_idx.reshape(-1), E),
             )
-            perm = torch.argsort(flat_e)
+            perm = torch.argsort(flat_e, stable=True)
             e_sorted = flat_e.index_select(0, perm)
             cnt_all = torch.zeros((E + 1,), device=dev, dtype=torch.int32).scatter_add(
                 0, flat_e, torch.ones_like(flat_e, dtype=torch.int32)
@@ -522,9 +531,16 @@ class DecoupledMoE(nn.Module):
             gr, ur = gu_out.chunk(2, dim=-1)
             y_sorted = _GROUPED_MM_OP(F.silu(gr) * ur, w_d_t, offs=offs)
             y_safe = torch.where(valid_s, y_sorted.float(), torch.zeros_like(y_sorted.float()))
-            y_routed = torch.zeros((N, D), device=dev, dtype=torch.float32).index_add(
-                0, tok_sorted, y_safe * p_sorted.unsqueeze(-1)
-            ).to(x_tm.dtype)
+            # Deterministic bijection inverse-scatter -> fixed-order sum over k_max (ZERO CUDA atomicAdd!)
+            inv_perm = torch.empty_like(perm)
+            inv_perm.scatter_(0, perm, torch.arange(perm.shape[0], device=dev, dtype=perm.dtype))
+            y_routed = (
+                (y_safe * p_sorted.unsqueeze(-1))
+                .index_select(0, inv_perm)
+                .view(N, k_max, D)
+                .sum(dim=1)
+                .to(x_tm.dtype)
+            )
         elif not self.training and not torch.is_grad_enabled() and N <= 32:
             # Tiny O(1) streaming fast path (skips ALL routed GEMMs on Top-0 patches!)
             if not bool(slot_active.any()):
@@ -552,7 +568,7 @@ class DecoupledMoE(nn.Module):
 
         y = x_tm + y_shared + y_routed
         if self._plugin_packs:
-            y = y + self._compute_plugin_residual(x_n, y.dtype)
+            y = y + self._compute_plugin_residual(x_n, y.dtype, sample_mask=m_tm)
 
         if is_3d:
             P, S, _ = orig_shape

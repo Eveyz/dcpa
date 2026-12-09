@@ -1059,6 +1059,14 @@ def test_zero_vram_sidecar_overwrite_recall_and_anchor_focused_tier2(tmp_path: P
     for row in gen_rows:
         assert "During quarterly infrastructure reviews, regional telemetry collectors" not in row["prompt"]
 
+    # Regression: load_jsonl must not split inside strings on Unicode \u2028/\u2029/\x85 (common in PubMedQA/MedMCQA!)
+    from train.train_qwen4_t0 import load_jsonl
+
+    uni_p = tmp_path / "unicode_med.jsonl"
+    uni_p.write_text('{"prompt":"Patient\u2028line\u2029sep\x85test","response":"OK"}\n', encoding="utf-8")
+    loaded_uni = load_jsonl(uni_p)
+    assert len(loaded_uni) == 1 and "line" in loaded_uni[0]["prompt"] and loaded_uni[0]["response"] == "OK"
+
 
 
 

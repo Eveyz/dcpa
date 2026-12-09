@@ -60,10 +60,21 @@ def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     if not p.is_file():
         raise FileNotFoundError(f"JSONL dataset not found: {p}")
     rows: list[dict[str, Any]] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if s:
-            rows.append(json.loads(s))
+    skipped = 0
+    # Iterate strictly on '\n' (NOT str.splitlines(), which splits inside JSON strings on Unicode \u2028/\u2029/\x85!)
+    with p.open("r", encoding="utf-8", newline="\n") as f:
+        for line_no, line in enumerate(f, start=1):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rows.append(json.loads(s))
+            except json.JSONDecodeError as e:
+                skipped += 1
+                if skipped <= 3:
+                    print(f"[load_jsonl] Warning: skipping malformed line {line_no} in {p.name}: {e}", flush=True)
+    if skipped > 3:
+        print(f"[load_jsonl] Warning: skipped {skipped} malformed lines total in {p.name}", flush=True)
     return rows
 
 

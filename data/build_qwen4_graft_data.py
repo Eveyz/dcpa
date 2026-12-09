@@ -36,9 +36,15 @@ def _atomic_write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     count = 0
-    with tmp.open("w", encoding="utf-8") as f:
+    with tmp.open("w", encoding="utf-8", newline="\n") as f:
         for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+            line = (
+                json.dumps(r, ensure_ascii=False, separators=(",", ":"))
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+                .replace("\x85", "\\u0085")
+            )
+            f.write(line + "\n")
             count += 1
     os.replace(tmp, path)
     return count
@@ -731,9 +737,10 @@ def main() -> None:
         anc_path = out / "anchors_general.jsonl"
         anchors_loaded: list[dict[str, Any]] = []
         if anc_path.is_file():
-            for ln in anc_path.read_text(encoding="utf-8").splitlines():
-                if ln.strip():
-                    anchors_loaded.append(json.loads(ln))
+            with anc_path.open("r", encoding="utf-8", newline="\n") as _af:
+                for ln in _af:
+                    if ln.strip():
+                        anchors_loaded.append(json.loads(ln))
         t2_train = build_tier2_episodic_examples(
             args.tier2_train, filler_chars=args.tier2_filler_chars, seed=args.seed + 10, general_anchors=anchors_loaded or None
         )

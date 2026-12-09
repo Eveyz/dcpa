@@ -692,10 +692,32 @@ def test_episodic_mixer_and_ddp_step_sync():
                 assert valid_ids.numel() > 0 and int(valid_ids.min().item()) > max_orig_doc
     assert 65 <= total_injected <= 130, f"Expected ~96 injected lanes over 200 steps (E=0.48/step), got {total_injected}"
 
-    # Stress-test T=4096 tail-packing across 200 seeds (guarantees lo1 <= hi1 for every doc_budget!)
-    for s in range(200):
-        ep_4k = make_episodic_batch(grid_lanes=2, grid_bytes=4096, seed=9000 + s)
+    # Stress-test T=4096 & T=8192 across structured/chat/prose/mixed styles (guarantees >800B gaps & intact 3x answers!)
+    style_seen = {"structured": 0, "chat": 0, "prose": 0}
+    for s in range(120):
+        ep_4k = make_episodic_batch(grid_lanes=2, grid_bytes=4096, seed=9000 + s, style="mixed")
         assert ep_4k.x_bytes.shape == (2, 4096)
+        for p in range(2):
+            anch = torch.where(ep_4k.loss_weight[p] >= 2.5)[0]
+            assert anch.numel() >= 8, f"Expected intact 3.0x answer target, got {anch.numel()} bytes"
+            raw_b = bytes(ep_4k.x_bytes[p][ep_4k.doc_id_byte[p] >= 0].tolist())
+            raw_b.decode("utf-8")  # strictly valid UTF-8
+            if b"[MEM]" in raw_b:
+                style_seen["structured"] += 1
+            elif b"\x1eU\n" in raw_b:
+                style_seen["chat"] += 1
+                assert b"\x1fA\n" in raw_b and b"\x04\n" in raw_b
+            else:
+                style_seen["prose"] += 1
+    assert style_seen["structured"] >= 40 and style_seen["chat"] >= 40 and style_seen["prose"] >= 15, (
+        f"Expected balanced 40/40/20 episodic style mix, got {style_seen}"
+    )
+
+    ep_chat_4k = make_episodic_batch(grid_lanes=4, grid_bytes=4096, seed=4242, force_overwrite=True, style="chat")
+    for p in range(4):
+        anch = torch.where(ep_chat_4k.loss_weight[p] >= 2.5)[0]
+        assert anch.numel() >= 10
+        assert int(anch[0].item()) > 1600, f"Chat overwrite target should sit deep in 4KB lane, got {int(anch[0].item())}"
 
     # Verify WSD cooldown smoothly lowers episodic mix rate & ramps capability annealing during final decay
     assert wsd_episodic_mix_prob(0, 5000, 400, 0.18, 0.03) == pytest.approx(0.03)

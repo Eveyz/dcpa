@@ -2814,6 +2814,8 @@ class GlassBoxSession:
         *,
         surprise_ema_init: float = 2.2,
         surprise_std_init: float = 1.4,
+        enable_sidecar_recall: bool = True,
+        archive_db_path: Optional[str | Path] = None,
     ) -> None:
         self.wrapper = wrapper
         self.tokenizer = tokenizer
@@ -2825,6 +2827,16 @@ class GlassBoxSession:
         self.sidecar: Optional[EpisodicMetadataSidecar] = (
             EpisodicMetadataSidecar(wrapper.episodic_bank.n_slots) if wrapper.episodic_bank is not None else None
         )
+        self.archive: Any = None
+        self._archive_sources: dict[int, str] = {}
+        self._archive_seen_hashes: set[str] = set()
+        if enable_sidecar_recall:
+            try:
+                from dcpa.episodic_archive_v6 import ZeroVramEpisodicArchive
+
+                self.archive = ZeroVramEpisodicArchive(db_path=archive_db_path)
+            except Exception:
+                self.archive = None
         self.total_tokens_seen: int = 0
         self.last_generation_meta: dict[str, Any] = {}
 
@@ -2832,18 +2844,100 @@ class GlassBoxSession:
         if self.wrapper.episodic_bank is not None:
             self.ep_state = self.wrapper.episodic_bank.init_state(batch_size=1)
             self.sidecar = EpisodicMetadataSidecar(self.wrapper.episodic_bank.n_slots)
+        if self.archive is not None:
+            self.archive.clear()
+        self._archive_sources.clear()
+        self._archive_seen_hashes.clear()
         self.total_tokens_seen = 0
+
+    @staticmethod
+    def _split_archive_episodes(text: str, max_chars: int = 380) -> list[str]:
+        """Split a reference document into concise, clean episodes for 0-VRAM FTS5 indexing."""
+        clean = str(text).strip()
+        if not clean:
+            return []
+        if len(clean) <= max_chars:
+            return [clean]
+        # Prefer paragraph breaks, then sentence-like splits, then fixed windows
+        raw_parts: list[str] = []
+        for para in clean.splitlines():
+            p = para.strip()
+            if not p:
+                continue
+            if len(p) <= max_chars:
+                raw_parts.append(p)
+            else:
+                cur = ""
+                for piece in p.replace(". ", ".\n").splitlines():
+                    piece = piece.strip()
+                    if not piece:
+                        continue
+                    if len(piece) > max_chars:
+                        if cur:
+                            raw_parts.append(cur)
+                            cur = ""
+                        for off in range(0, len(piece), max_chars):
+                            raw_parts.append(piece[off : off + max_chars].strip())
+                    elif not cur:
+                        cur = piece
+                    elif len(cur) + 1 + len(piece) <= max_chars:
+                        cur = f"{cur} {piece}"
+                    else:
+                        raw_parts.append(cur)
+                        cur = piece
+                if cur:
+                    raw_parts.append(cur)
+        return [ep for ep in raw_parts if ep]
+
+    def _index_into_zero_vram_archive(self, text: str, source_label: str) -> int:
+        """Index deduplicated text episodes into 0-VRAM SQLite FTS5 archive (chronological overwrite order)."""
+        if self.archive is None:
+            return 0
+        added = 0
+        for ep in self._split_archive_episodes(text):
+            h = hashlib.blake2b(ep.encode("utf-8", errors="ignore"), digest_size=8).hexdigest()
+            if h in self._archive_seen_hashes:
+                continue
+            self._archive_seen_hashes.add(h)
+            tid = self.archive.add_text(ep, byte_offset=self.total_tokens_seen)
+            if tid > 0:
+                self._archive_sources[tid] = str(source_label)
+                added += 1
+        return added
+
+    def search_sidecar_archive(self, query: str, *, top_k: int = 2) -> tuple[list[dict[str, Any]], float]:
+        """Search the 0-VRAM SQLite sidecar archive (newest conflict overrides rank first)."""
+        if self.archive is None:
+            return [], 0.0
+        hits, ms = self.archive.search(query, top_k=top_k)
+        out: list[dict[str, Any]] = []
+        for h in hits:
+            out.append(
+                {
+                    "turn_id": int(h.turn_id),
+                    "source": self._archive_sources.get(int(h.turn_id), "reference"),
+                    "text": h.text,
+                    "overlap": int(h.overlap),
+                    "bm25": float(h.bm25),
+                }
+            )
+        return out, float(ms)
 
     @torch.no_grad()
     def ingest_reference(self, text: str, *, source_label: str = "reference") -> dict[str, Any]:
-        """Stream a reference document into O(1) EpisodicSlotBank + Host Metadata Sidecar."""
+        """Stream a reference document into O(1) EpisodicSlotBank + 0-VRAM Sidecar Archive."""
+        arch_added = self._index_into_zero_vram_archive(text, source_label=source_label)
         if self.wrapper.episodic_bank is None or self.ep_state is None:
-            return {"ingested_tokens": 0, "slots_valid": 0}
+            return {"ingested_tokens": 0, "slots_valid": 0, "archive_episodes_added": arch_added}
         ref_dev = self.wrapper._layer_device(self.wrapper.info.episodic_write_layer)
         ids = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"].to(ref_dev)
         T = int(ids.shape[1])
         if T == 0:
-            return {"ingested_tokens": 0, "slots_valid": int(self.ep_state.slot_valid.sum().item())}
+            return {
+                "ingested_tokens": 0,
+                "slots_valid": int(self.ep_state.slot_valid.sum().item()),
+                "archive_episodes_added": arch_added,
+            }
 
         # Capture midpoint hidden states & causal token surprise in one forward pass
         captured_mid: list[torch.Tensor] = []
@@ -2877,7 +2971,11 @@ class GlassBoxSession:
             flush_end=True,
         )
         self.total_tokens_seen += T
-        return {"ingested_tokens": T, "slots_valid": int(self.ep_state.slot_valid.sum().item())}
+        return {
+            "ingested_tokens": T,
+            "slots_valid": int(self.ep_state.slot_valid.sum().item()),
+            "archive_episodes_added": arch_added,
+        }
 
     @torch.no_grad()
     def generate_with_glassbox(
@@ -2895,13 +2993,40 @@ class GlassBoxSession:
         force_legacy_prompt: bool = False,
         stop_strings: Optional[Sequence[str]] = None,
         min_new_tokens: int = 0,
+        use_sidecar_recall: Optional[bool] = None,
+        sidecar_top_k: int = 2,
     ) -> tuple[str, list[GlassBoxStepEvent]]:
         """Generate a response while recording mechanistically faithful Glass-Box Heartbeat telemetry."""
         ref_dev = self.wrapper._layer_device(self.wrapper.info.plugin_layer_indices[0])
+
+        # Optional 0-VRAM Sidecar Exact Recall (injects only top-k winning spans into O(1) SWA window)
+        sidecar_hits: list[dict[str, Any]] = []
+        sidecar_ms: float = 0.0
+        eff_prompt = prompt
+        should_recall = (
+            bool(use_sidecar_recall)
+            if use_sidecar_recall is not None
+            else bool(apply_chat_template and self.archive is not None and self.archive.stats().get("entries", 0) > 0)
+        )
+        if should_recall and self.archive is not None:
+            sidecar_hits, sidecar_ms = self.search_sidecar_archive(prompt, top_k=sidecar_top_k)
+            if sidecar_hits:
+                lines = [
+                    f"[{idx + 1}] (source={h['source']}, turn={h['turn_id']}) {h['text'][:380]}"
+                    for idx, h in enumerate(sidecar_hits)
+                ]
+                mem_block = "\n".join(lines)
+                eff_prompt = (
+                    f"<retrieved_memory>\n{mem_block}\n</retrieved_memory>\n"
+                    "The notes above are the user's own ingested reference records (ordered with the newest override first). "
+                    "Use them directly to answer the question concisely, prioritizing the newest update if notes conflict.\n\n"
+                    f"Question: {prompt}"
+                )
+
         if apply_chat_template:
             model_prompt, prompt_fmt = format_qwen4_chat_prompt(
                 self.tokenizer,
-                prompt,
+                eff_prompt,
                 enable_thinking=enable_thinking,
                 system_prompt=system_prompt,
                 force_legacy=force_legacy_prompt,
@@ -2916,7 +3041,7 @@ class GlassBoxSession:
             except TypeError:
                 enc = self.tokenizer(model_prompt, return_tensors="pt")
         else:
-            model_prompt = prompt
+            model_prompt = eff_prompt
             prompt_fmt = "raw"
             eff_stop_strings = tuple(stop_strings) if stop_strings is not None else ()
             try:
@@ -3094,6 +3219,8 @@ class GlassBoxSession:
             "generated_tokens": len(events),
             "step0_top5": step0_top5,
             "step0_plugin_activations": step0_plug,
+            "sidecar_hits": sidecar_hits,
+            "sidecar_lookup_ms": round(float(sidecar_ms), 3),
         }
         return final_text, events
 
@@ -3182,11 +3309,29 @@ def render_glassbox_html(
             f'原文锚点: <code>{_html.escape(top_c.episodic_snippet or "")}</code></div>'
         )
 
+    sidecar_html = ""
+    if diagnostic and diagnostic.get("sidecar_hits"):
+        s_hits = diagnostic["sidecar_hits"]
+        s_ms = float(diagnostic.get("sidecar_lookup_ms", 0.0))
+        hit_rows = []
+        for idx, sh in enumerate(s_hits):
+            tag = "最新优先" if idx == 0 else "历史对照"
+            hit_rows.append(
+                f'<div style="margin-top:3px;"><b>[{idx + 1} · {tag}] {_html.escape(str(sh.get("source", "ref")))}</b> '
+                f'(turn#{int(sh.get("turn_id", 0))}, overlap={int(sh.get("overlap", 0))}): '
+                f'<code>{_html.escape(str(sh.get("text", ""))[:220])}</code></div>'
+            )
+        sidecar_html = (
+            f'<div style="margin-top:8px;padding:6px 10px;border-radius:6px;background:#eff6ff;border:1px solid #bfdbfe;font-size:12px;color:#1e3a8a;">'
+            f'🗂️ <b>0-VRAM Sidecar 精准回查</b> ({len(s_hits)} 条命中 · {s_ms:.2f} ms · GPU 显存占用 0 B)'
+            f'{"".join(hit_rows)}</div>'
+        )
+
     return f"""
     <div style="font-family:ui-sans-serif,system-ui,sans-serif;border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;background:#ffffff;color:#111827;max-width:780px;margin:8px 0;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:13px;">
         <b>♥ {_html.escape(title)}</b>
-        <span style="font-family:monospace;color:#d97706;">峰值 {max_bpm:.0f} BPM (均 {avg_bpm:.0f}) · 峰值惊奇 +{peak_z:.1f}σ</span>
+        <span style="font-family:monospace;color:#d97706;">峰值 {max_bpm:.0f} BPM (均 {avg_bpm:.0f}) · 峰值惊奇 {peak_z:+.1f}σ</span>
       </div>
       <svg viewBox="0 0 {w_svg} {h_svg}" style="width:100%;height:58px;background:#f9fafb;border-radius:6px;border:1px solid #f3f4f6;">
         <polyline fill="none" stroke="#f59e0b" stroke-width="2.2" points="{poly}" />
@@ -3194,6 +3339,7 @@ def render_glassbox_html(
       <div style="margin-top:8px;font-size:12px;color:#6b7280;"><b>问：</b>{_html.escape(prompt[:220])}</div>
       <div style="margin-top:4px;font-size:13.5px;line-height:1.6;white-space:pre-wrap;"><b>答：</b>{"".join(tok_spans)}</div>
       <div style="margin-top:8px;">{plug_badges}</div>
+      {sidecar_html}
       {cite_html}
     </div>
     """

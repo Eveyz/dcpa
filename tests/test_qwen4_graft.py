@@ -414,118 +414,6 @@ def test_offline_data_forge_and_notebook_integrity(tmp_path: Path) -> None:
         "general_replay",
     }
 
-
-def test_chatml_template_stop_handling_diagnostics_and_v5_cache() -> None:
-    """Verify ChatML non-thinking formatting, multi-EOS/stop-string trimming, empty-output diagnostics, and HF v5 Cache."""
-
-    class _ChatMLStubTokenizer(_ByteStubTokenizer):
-        chat_template = "qwen3_5_chatml"
-        eos_token_id = 4
-        unk_token_id = 3
-
-        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
-            u = messages[-1]["content"]
-            think = "" if enable_thinking else "<think>\n\n</think>\n"
-            return f"<|im_start|>user\n{u}<|im_end|>\n<|im_start|>assistant\n{think}"
-
-        def convert_tokens_to_ids(self, tok: str) -> int:
-            return {"<|im_end|>": 4, "<|endoftext|>": 5}.get(tok, 3)
-
-    ctok = _ChatMLStubTokenizer()
-    btok = _ByteStubTokenizer()
-
-    p_chat, fmt_chat = format_qwen4_chat_prompt(ctok, "Hello", enable_thinking=False)
-    assert fmt_chat == "chatml_no_think"
-    assert "<|im_start|>assistant\n<think>\n\n</think>\n" in p_chat
-
-    p_leg, fmt_leg = format_qwen4_chat_prompt(ctok, "Hello", enable_thinking=False, force_legacy=True)
-    assert fmt_leg == "legacy_user_assistant"
-    assert p_leg == "User: Hello\nAssistant: "
-
-    p_stub, fmt_stub = format_qwen4_chat_prompt(btok, "Hello")
-    assert fmt_stub == "legacy_user_assistant"
-    assert p_stub == "User: Hello\nAssistant: "
-
-    # tokenize_qa_batches uses native ChatML when available, and falls back cleanly on force_legacy_prompt=True
-    b_chat = tokenize_qa_batches([{"prompt": "Q?", "response": "A!"}], ctok, batch_size=1, max_seq_len=128)
-    b_leg = tokenize_qa_batches([{"prompt": "Q?", "response": "A!"}], ctok, batch_size=1, max_seq_len=128, force_legacy_prompt=True)
-    assert "<think>" in ctok.decode(b_chat[0]["input_ids"][0].tolist(), skip_special_tokens=False)
-    assert "User: Q?\nAssistant: " in ctok.decode(b_leg[0]["input_ids"][0].tolist(), skip_special_tokens=False)
-
-    # collect_stop_token_ids collects both <|im_end|> (4) and <|endoftext|> (5)
-    stops = collect_stop_token_ids(ctok)
-    assert 4 in stops and 5 in stops
-
-    # Verify transformers >= 5.x Cache (`cache` kwarg + `cache.layers[i].keys/values`) O(1) capping
-    class _V5CacheLayer:
-        def __init__(self, seq_len: int) -> None:
-            self.keys = torch.randn(1, 4, seq_len, 16)
-            self.values = torch.randn(1, 4, seq_len, 16)
-
-    class _V5Cache:
-        def __init__(self, seq_len: int) -> None:
-            self.layers = [_V5CacheLayer(seq_len) for _ in range(4)]
-
-    class _V5MockModel(_MockQwen4Model):
-        def __init__(self) -> None:
-            super().__init__(vocab_size=256, hidden_size=64, n_layers=8)
-            self.saw_cache_kwarg = False
-
-        def forward(self, input_ids: torch.Tensor, attention_mask=None, cache=None, use_cache: bool = False, **kw):
-            if cache is not None:
-                self.saw_cache_kwarg = True
-            out = super().forward(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache)
-            return type("Out", (), {"logits": out.logits, "cache": _V5Cache(128)})()
-
-    v5_base = _V5MockModel().eval()
-    w_v5 = DCPA_Qwen4_GraftWrapper(v5_base, plugin_layers="back_half", swa_window_cap=32)
-    assert w_v5._cache_kwarg_name == "cache"
-    capped_v5 = w_v5.enforce_o1_kv_cache_cap(_V5Cache(128))
-    assert all(l.keys.shape[-2] == 32 and l.values.shape[-2] == 32 for l in capped_v5.layers)
-
-    # Step-0 immediate EOS diagnostic + HTML rendering
-    with torch.no_grad():
-        v5_base.lm_head.weight.zero_()
-        # Force token 4 (EOS) to win argmax on step 0
-        v5_base.lm_head.weight[4].fill_(10.0)
-        # Ensure norm output has positive projection
-        v5_base.embed.weight.fill_(1.0)
-
-    sess = GlassBoxSession(w_v5, ctok)
-    resp_empty, ev_empty = sess.generate_with_glassbox("hi", max_new_tokens=8, apply_chat_template=True, use_bf16=False)
-    assert resp_empty == "" and ev_empty == []
-    assert sess.last_generation_meta["stop_reason"] == "eos_token:4"
-    assert sess.last_generation_meta["prompt_format"] == "chatml_no_think"
-    assert len(sess.last_generation_meta["step0_top5"]) == 5
-    html_diag = render_glassbox_html("hi", resp_empty, ev_empty, diagnostic=sess.last_generation_meta)
-    assert "eos_token:4" in html_diag and "chatml_no_think" in html_diag
-
-    # Stop-string trimming test (`\nUser:` stripped cleanly from both text and events!)
-    with torch.no_grad():
-        v5_base.lm_head.weight.zero_()
-    # Emit deterministic sequence: "O", "K", "\n", "U", "s", "e", "r", ":", "x"
-    seq_bytes = list(b"OK\nUser:x")
-    step_ctr = {"i": 0}
-    orig_fwd = v5_base.forward
-
-    def _scripted_fwd(input_ids, attention_mask=None, cache=None, use_cache=False, **kw):
-        out = orig_fwd(input_ids, attention_mask=attention_mask, cache=cache, use_cache=use_cache, **kw)
-        idx = min(step_ctr["i"], len(seq_bytes) - 1)
-        step_ctr["i"] += 1
-        logits = torch.full_like(out.logits, -20.0)
-        logits[0, -1, seq_bytes[idx]] = 20.0
-        return type("Out", (), {"logits": logits, "cache": out.cache})()
-
-    v5_base.forward = _scripted_fwd  # type: ignore[method-assign]
-    resp_trim, ev_trim = sess.generate_with_glassbox(
-        "test", max_new_tokens=16, apply_chat_template=True, force_legacy_prompt=True, use_bf16=False
-    )
-    assert v5_base.saw_cache_kwarg is True
-    assert resp_trim == "OK"
-    assert "".join(e.token_text for e in ev_trim) == "OK"
-    assert "stop_string" in sess.last_generation_meta["stop_reason"]
-
-
     # Validate Colab notebook JSON schema and AST-parse EVERY code cell!
     nb_path = _REPO_ROOT / "notebooks" / "Colab_DCPA_Qwen4_T0.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -1064,6 +952,113 @@ def test_chatml_template_stop_handling_diagnostics_and_v5_cache() -> None:
     assert resp_trim == "OK"
     assert "".join(e.token_text for e in ev_trim) == "OK"
     assert "stop_string" in sess.last_generation_meta["stop_reason"]
+
+
+def test_zero_vram_sidecar_overwrite_recall_and_anchor_focused_tier2(tmp_path: Path) -> None:
+    """Verify Track A (0-VRAM Sidecar conflict overwrite recall + HTML) and Track B (anchor-weighted Tier-2 + diverse fillers)."""
+    torch.manual_seed(99)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8).eval()
+    tok = _ByteStubTokenizer()
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base, enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=8, swa_window_cap=64
+    )
+    sess = GlassBoxSession(wrapper, tok, enable_sidecar_recall=True)
+
+    # Track A: Ingest v1 -> 40x repeated noise (deduplicated!) -> v2 conflict override
+    i1 = sess.ingest_reference(
+        "Project Nimbus Runbook v1: The emergency vault_passkey for Project Nimbus is ZEL-KOR-4410.",
+        source_label="Runbook_v1.pdf",
+    )
+    i_noise = sess.ingest_reference(
+        "Quarterly telemetry collectors compress parquet logs across regional availability zones. " * 40,
+        source_label="Noise_Log",
+    )
+    i2 = sess.ingest_reference(
+        "URGENT Slack Override for Project Nimbus: Revoke ZEL-KOR-4410. The active vault_passkey for Project Nimbus is now DRA-VEN-8892.",
+        source_label="Slack_Override_v2",
+    )
+    assert i1["archive_episodes_added"] == 1
+    assert i_noise["archive_episodes_added"] <= 2  # Repeated identical chunks deduplicated!
+    assert i2["archive_episodes_added"] == 1
+
+    # Search must rank newest Slack_Override_v2 (DRA-VEN-8892) strictly ahead of stale Runbook_v1.pdf
+    hits, ms = sess.search_sidecar_archive("What is the current active vault_passkey for Project Nimbus?", top_k=2)
+    assert len(hits) == 2 and ms >= 0.0
+    assert hits[0]["source"] == "Slack_Override_v2"
+    assert "DRA-VEN-8892" in hits[0]["text"]
+    assert hits[1]["source"] == "Runbook_v1.pdf"
+
+    # Unrelated query gets 0 sidecar hits (zero prompt pollution!)
+    unrel_hits, _ = sess.search_sidecar_archive("Write a Python function merge_intervals", top_k=2)
+    assert unrel_hits == []
+
+    # generate_with_glassbox with apply_chat_template=True automatically records sidecar hits & renders blue box
+    resp_ep, ev_ep = sess.generate_with_glassbox(
+        "What is the current active vault_passkey for Project Nimbus?",
+        max_new_tokens=6,
+        apply_chat_template=True,
+        use_bf16=False,
+    )
+    assert len(sess.last_generation_meta["sidecar_hits"]) == 2
+    assert sess.last_generation_meta["sidecar_hits"][0]["source"] == "Slack_Override_v2"
+    html_ep = render_glassbox_html(
+        "What is the current active vault_passkey for Project Nimbus?",
+        resp_ep,
+        ev_ep,
+        diagnostic=sess.last_generation_meta,
+    )
+    assert "0-VRAM Sidecar" in html_ep and "Slack_Override_v2" in html_ep
+    assert "+-" not in html_ep  # Negative z-score formatting bug fixed!
+
+    # Track B: Anchor-focused loss weighting downweights boilerplate template tokens while keeping exact anchor at 1.0
+    t2_rows = [
+        {
+            "prompt": "Ops Log — Project Nimbus: vault_passkey is DRA-VEN-8892.\nQuestion: active vault_passkey?",
+            "response": "The current active vault_passkey for Project Nimbus is DRA-VEN-8892.",
+            "anchor_answer": "DRA-VEN-8892",
+        },
+        {
+            "prompt": "Spec Memo: Project Orion lead is Dr. Elena Vance.\nQuestion: lead?",
+            "response": "Dr. Elena Vance is the engineering lead for Project Orion.",
+            "anchor_answer": "Dr. Elena Vance",
+        },
+    ]
+    b_anc = tokenize_qa_batches(t2_rows, tok, batch_size=1, max_seq_len=256, non_anchor_weight=0.10)
+    lm0 = b_anc[0]["loss_mask"][0]
+    am0 = b_anc[0]["anchor_mask"][0]
+    assert int((am0 == 1.0).sum().item()) == len("DRA-VEN-8892")
+    assert torch.all(lm0[am0 == 1.0] == 1.0)
+    # Non-anchor response tokens strictly downweighted to 0.10
+    non_anc_resp = (lm0 > 0.0) & (am0 == 0.0)
+    assert int(non_anc_resp.sum().item()) > 10
+    assert torch.allclose(lm0[non_anc_resp], torch.full((int(non_anc_resp.sum().item()),), 0.10))
+
+    # run_episodic_graft_loop reports separate `val_anchor_nll_before/after/gain`
+    rep = run_episodic_graft_loop(
+        wrapper,
+        b_anc,
+        b_anc,
+        out_episodic=tmp_path / "ep_anc.safetensors",
+        ckpt_path=tmp_path / "ep_anc.ckpt.pt",
+        steps=2,
+        lr=1e-3,
+        save_every=2,
+        log_every=0,
+        use_bf16=False,
+        prompt_format="legacy_user_assistant",
+    )
+    assert rep["val_anchor_nll_before"] is not None
+    assert rep["val_anchor_nll_after"] is not None
+    assert rep["val_anchor_nll_gain"] is not None
+    assert rep["prompt_format"] == "legacy_user_assistant"
+
+    # Diverse non-repeating fillers in build_qwen4_graft_data.py (old boilerplate string eliminated!)
+    from data.build_qwen4_graft_data import build_tier2_episodic_examples
+
+    gen_rows = build_tier2_episodic_examples(12, filler_chars=400, seed=7)
+    for row in gen_rows:
+        assert "During quarterly infrastructure reviews, regional telemetry collectors" not in row["prompt"]
+
 
 
 

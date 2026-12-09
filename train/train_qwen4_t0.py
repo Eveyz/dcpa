@@ -94,12 +94,16 @@ def tokenize_qa_batches(
     supervise_response_only: bool = True,
     enable_thinking: bool = False,
     force_legacy_prompt: bool = False,
+    non_anchor_weight: float = 1.0,
 ) -> list[dict[str, torch.Tensor]]:
-    """Convert `{prompt, response}` JSONL rows into padded `{input_ids, attention_mask, loss_mask}` batches.
+    """Convert `{prompt, response}` JSONL rows into padded `{input_ids, attention_mask, loss_mask, anchor_mask}` batches.
 
     Uses `format_qwen4_chat_prompt(...)` so instruct/ChatML models (Qwen3.5/Qwen4) train and infer on
     their native `<|im_start|>user...<|im_end|><|im_start|>assistant<think></think>` framing while
     base/stub tokenizers seamlessly fall back to `"User: ...\\nAssistant: "`.
+    When `non_anchor_weight < 1.0` and a row carries `"anchor_answer"` inside `response`, boilerplate
+    template tokens around `anchor_answer` are downweighted to `non_anchor_weight` while exact answer
+    tokens keep weight `1.0` (blocking Tier-2 template-shortcut reward hacking).
     """
     pad_id = getattr(tokenizer, "pad_token_id", None)
     if pad_id is None:
@@ -107,8 +111,9 @@ def tokenize_qa_batches(
     eos_id = getattr(tokenizer, "eos_token_id", None)
     if isinstance(eos_id, (list, tuple)):
         eos_id = eos_id[0] if eos_id else None
+    eff_non_anchor_w = float(max(0.0, min(1.0, non_anchor_weight)))
 
-    encoded: list[tuple[list[int], list[float]]] = []
+    encoded: list[tuple[list[int], list[float], list[float]]] = []
     for r in rows:
         prompt = str(r.get("prompt", "")).strip()
         resp = str(r.get("response", "")).strip()
@@ -122,24 +127,48 @@ def tokenize_qa_batches(
         )
         p_ids = tokenizer(p_txt, add_special_tokens=False)["input_ids"] if p_txt else []
         r_ids = tokenizer(resp, add_special_tokens=False)["input_ids"]
+        n_resp_body = len(r_ids)
+
+        # Locate exact `anchor_answer` token span within `r_ids` (if provided)
+        anchor_str = str(r.get("anchor_answer", "")).strip()
+        r_anchor = [0.0] * n_resp_body
+        has_anchor_span = False
+        if anchor_str:
+            pos = resp.find(anchor_str)
+            if pos >= 0:
+                pre_ids = tokenizer(resp[:pos], add_special_tokens=False)["input_ids"] if pos > 0 else []
+                upto_ids = tokenizer(resp[: pos + len(anchor_str)], add_special_tokens=False)["input_ids"]
+                t_start = max(0, min(n_resp_body - 1, len(pre_ids)))
+                t_end = max(t_start + 1, min(n_resp_body, len(upto_ids)))
+                for ti in range(t_start, t_end):
+                    r_anchor[ti] = 1.0
+                has_anchor_span = True
+
         if eos_id is not None:
             r_ids = r_ids + [int(eos_id)]
+            r_anchor = r_anchor + [0.0]
 
         # Truncate prompt head if needed so the supervised answer always fits cleanly
         if len(p_ids) + len(r_ids) > max_seq_len:
             keep_r = min(len(r_ids), max(32, max_seq_len // 2))
             r_ids = r_ids[:keep_r]
+            r_anchor = r_anchor[:keep_r]
             keep_p = max(0, max_seq_len - len(r_ids))
             p_ids = p_ids[-keep_p:] if keep_p > 0 else []
 
         full_ids = p_ids + r_ids
         if len(full_ids) < 2:
             continue
-        if supervise_response_only and p_ids:
-            mask = [0.0] * len(p_ids) + [1.0] * len(r_ids)
+        if has_anchor_span and eff_non_anchor_w < 1.0:
+            r_mask = [1.0 if a > 0.5 else eff_non_anchor_w for a in r_anchor]
         else:
-            mask = [1.0] * len(full_ids)
-        encoded.append((full_ids, mask))
+            r_mask = [1.0] * len(r_ids)
+        if supervise_response_only and p_ids:
+            mask = [0.0] * len(p_ids) + r_mask
+        else:
+            mask = [1.0] * len(p_ids) + r_mask
+        a_mask = [0.0] * len(p_ids) + r_anchor
+        encoded.append((full_ids, mask, a_mask))
 
     batches: list[dict[str, torch.Tensor]] = []
     bs = max(1, int(batch_size))
@@ -147,16 +176,18 @@ def tokenize_qa_batches(
         if max_batches is not None and len(batches) >= int(max_batches):
             break
         chunk = encoded[i : i + bs]
-        max_l = max(len(ids) for ids, _ in chunk)
+        max_l = max(len(ids) for ids, _, _ in chunk)
         ids_t = torch.full((len(chunk), max_l), int(pad_id), dtype=torch.long)
         am_t = torch.zeros((len(chunk), max_l), dtype=torch.long)
         lm_t = torch.zeros((len(chunk), max_l), dtype=torch.float32)
-        for b_i, (ids, msk) in enumerate(chunk):
+        anc_t = torch.zeros((len(chunk), max_l), dtype=torch.float32)
+        for b_i, (ids, msk, amsk) in enumerate(chunk):
             L = len(ids)
             ids_t[b_i, :L] = torch.tensor(ids, dtype=torch.long)
             am_t[b_i, :L] = 1
             lm_t[b_i, :L] = torch.tensor(msk, dtype=torch.float32)
-        batches.append({"input_ids": ids_t, "attention_mask": am_t, "loss_mask": lm_t})
+            anc_t[b_i, :L] = torch.tensor(amsk, dtype=torch.float32)
+        batches.append({"input_ids": ids_t, "attention_mask": am_t, "loss_mask": lm_t, "anchor_mask": anc_t})
     return batches
 
 
@@ -429,6 +460,7 @@ def run_episodic_graft_loop(
     max_wall_hours: float = 20.0,
     use_bf16: bool = True,
     qsa_train_window: Optional[int] = None,
+    prompt_format: Optional[str] = None,
 ) -> dict[str, Any]:
     """Full-state resumable Tier-2 EpisodicSlotBank training loop (saves both `.safetensors` + `.ckpt.pt`)."""
     wrapper.freeze_base()
@@ -445,7 +477,14 @@ def run_episodic_graft_loop(
     surp_cache: dict[int, torch.Tensor] = {}
     s_ema_run, s_std_run = 2.2, 1.4
     val_before: Optional[float] = None
+    val_anchor_before: Optional[float] = None
     resumed_from_step = 0
+
+    anchor_val_batches = [
+        {"input_ids": b["input_ids"], "attention_mask": b["attention_mask"], "loss_mask": b["anchor_mask"]}
+        for b in val_batches
+        if "anchor_mask" in b and float(b["anchor_mask"][:, 1:].sum().item()) > 0.0
+    ]
 
     if resume and ckpt_p.is_file():
         try:
@@ -454,6 +493,7 @@ def run_episodic_graft_loop(
                 isinstance(ck, dict)
                 and ck.get("format") == QWEN4_EPISODIC_CKPT_FORMAT
                 and ck.get("base_arch_fingerprint") == wrapper.info.arch_fingerprint()
+                and (prompt_format is None or ck.get("prompt_format") == prompt_format)
             ):
                 wrapper.episodic_bank.load_state_dict(ck["episodic_state_dict"], strict=True)
                 if ck.get("optimizer_state_dict") is not None:
@@ -461,6 +501,7 @@ def run_episodic_graft_loop(
                 start_step = int(ck.get("step", 0))
                 resumed_from_step = start_step
                 val_before = ck.get("val_before")
+                val_anchor_before = ck.get("val_anchor_before")
                 s_ema_run = float(ck.get("s_ema_run", 2.2))
                 s_std_run = float(ck.get("s_std_run", 1.4))
                 raw_cache = ck.get("surp_cache", {})
@@ -479,11 +520,17 @@ def run_episodic_graft_loop(
     if val_before is None:
         with wrapper.qsa_train_window_scope(eff_qsa_win):
             val_before = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
+            if anchor_val_batches:
+                val_anchor_before = evaluate_batches_nll(wrapper, anchor_val_batches, use_bf16=eff_bf16)
+    elif val_anchor_before is None and anchor_val_batches:
+        with wrapper.qsa_train_window_scope(eff_qsa_win):
+            val_anchor_before = evaluate_batches_nll(wrapper, anchor_val_batches, use_bf16=eff_bf16)
+    anc_s = f" | val_anchor_nll_before={val_anchor_before:.4f}" if val_anchor_before is not None else ""
     print(
         f"[Tier-2] Episodic params={sum(p.numel() for p in wrapper.episodic_bank.parameters()):,} "
         f"| start_step={start_step}/{steps} | qsa_train_window={eff_qsa_win} "
         f"| write_thr={wrapper.episodic_bank.write_threshold:.2f} | decay={wrapper.episodic_bank.slot_decay:.4f} "
-        f"| val_nll_before={val_before:.4f}",
+        f"| val_nll_before={val_before:.4f}{anc_s}",
         flush=True,
     )
 
@@ -493,10 +540,12 @@ def run_episodic_graft_loop(
             {
                 "format": QWEN4_EPISODIC_CKPT_FORMAT,
                 "base_arch_fingerprint": wrapper.info.arch_fingerprint(),
+                "prompt_format": prompt_format,
                 "step": int(cur_step),
                 "episodic_state_dict": {k: v.detach().cpu() for k, v in wrapper.episodic_bank.state_dict().items()},
                 "optimizer_state_dict": opt.state_dict(),
                 "val_before": float(val_before),
+                "val_anchor_before": float(val_anchor_before) if val_anchor_before is not None else None,
                 "s_ema_run": float(s_ema_run),
                 "s_std_run": float(s_std_run),
                 "surp_cache": {int(k): v.detach().cpu() for k, v in surp_cache.items()},
@@ -596,11 +645,15 @@ def run_episodic_graft_loop(
             break
 
     _save_both(cur_step)
+    val_anchor_after: Optional[float] = None
     with wrapper.qsa_train_window_scope(eff_qsa_win):
         val_after = evaluate_batches_nll(wrapper, val_batches, use_bf16=eff_bf16)
+        if anchor_val_batches:
+            val_anchor_after = evaluate_batches_nll(wrapper, anchor_val_batches, use_bf16=eff_bf16)
     return {
         "out_episodic": str(out_p),
         "ckpt_path": str(ckpt_p),
+        "prompt_format": prompt_format,
         "steps_completed": cur_step,
         "steps_target": n_steps,
         "resumed_from_step": resumed_from_step,
@@ -608,6 +661,13 @@ def run_episodic_graft_loop(
         "val_nll_before": float(val_before),
         "val_nll_after": float(val_after),
         "val_nll_gain": float(val_before - val_after),
+        "val_anchor_nll_before": float(val_anchor_before) if val_anchor_before is not None else None,
+        "val_anchor_nll_after": float(val_anchor_after) if val_anchor_after is not None else None,
+        "val_anchor_nll_gain": (
+            float(val_anchor_before - val_anchor_after)
+            if (val_anchor_before is not None and val_anchor_after is not None)
+            else None
+        ),
         "gate_tanh": float(torch.tanh(wrapper.episodic_bank.gate_out).item()),
         "swa_window_cap": wrapper.swa_window_cap,
         "qsa_train_window": eff_qsa_win,
@@ -658,7 +718,8 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
 
     force_legacy = bool(getattr(args, "legacy_prompt", False))
     _, prompt_fmt = format_qwen4_chat_prompt(tok, "probe", enable_thinking=False, force_legacy=force_legacy)
-    print(f"[Tier-2] Prompt format: {prompt_fmt}", flush=True)
+    tpl_w = float(getattr(args, "tier2_template_weight", 0.10))
+    print(f"[Tier-2] Prompt format: {prompt_fmt} | template_weight={tpl_w:.2f} (anchor_answer=1.00)", flush=True)
 
     data_dir = Path(args.data_dir)
     t2_train_rows = load_jsonl(data_dir / "episodic_tier2_train.jsonl")
@@ -670,6 +731,7 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
         max_seq_len=args.max_seq_len,
         max_batches=args.max_train_batches,
         force_legacy_prompt=force_legacy,
+        non_anchor_weight=tpl_w,
     )
     val_batches = tokenize_qa_batches(
         t2_val_rows,
@@ -678,6 +740,7 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
         max_seq_len=args.max_seq_len,
         max_batches=args.max_val_batches,
         force_legacy_prompt=force_legacy,
+        non_anchor_weight=tpl_w,
     )
 
     rep = run_episodic_graft_loop(
@@ -695,6 +758,7 @@ def task_episodic_graft(args: argparse.Namespace) -> None:
         max_wall_hours=float(args.max_wall_hours),
         use_bf16=not args.no_bf16,
         qsa_train_window=eff_qsa_win,
+        prompt_format=prompt_fmt,
     )
     if args.report_json:
         atomic_write_text(json.dumps(rep, indent=2, ensure_ascii=False), args.report_json)
@@ -963,6 +1027,7 @@ def main() -> None:
     ap.add_argument("--ep-slot-decay", type=float, default=0.9985)
     ap.add_argument("--ep-write-threshold", type=float, default=0.20)
     ap.add_argument("--qsa-train-window", type=int, default=256, help="Local QSA blindfold window during Tier-2 episodic training (0 disables)")
+    ap.add_argument("--tier2-template-weight", type=float, default=0.10, help="Loss weight on boilerplate tokens around `anchor_answer` in Tier-2 (prevents template shortcutting)")
     ap.add_argument("--swa-window-cap", type=int, default=2048)
     ap.add_argument("--log-every", type=int, default=20)
     ap.add_argument("--save-every", type=int, default=25)

@@ -29,7 +29,7 @@ import json
 import os
 import random
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 
 def _atomic_write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> int:
@@ -420,14 +420,88 @@ def _stream_hf_anchors(max_anchors: int = 240, seed: int = 123) -> list[dict[str
 # 3. Tier-2 Episodic + Surprise-Reflex Conditioning Suite Synthesizer
 # ---------------------------------------------------------------------------
 
-_FILLERS = (
-    "During quarterly infrastructure reviews, regional telemetry collectors batch compressed parquet logs before rotating cold object buckets across availability zones. ",
-    "Modern compiler passes run constant propagation, dead-code elimination, and escape analysis before lowering intermediate representation into machine instructions. ",
-    "In coastal ecology, estuarine wetlands buffer storm surges while cycling dissolved nutrients between freshwater tributaries and tidal channels. ",
-    "def moving_average(xs: list[float], k: int) -> list[float]:\n    out, acc = [], 0.0\n    for i, v in enumerate(xs):\n        acc += v\n        if i >= k:\n            acc -= xs[i - k]\n        if i >= k - 1:\n            out.append(acc / k)\n    return out\n",
-    "Historical cartographers cross-checked coastal bearings against astronomical tables to reconcile magnetic declination drift across decades of maritime logs. ",
-    "class TokenBucket:\n    def __init__(self, rate: float, cap: float):\n        self.rate, self.cap, self.tokens = rate, cap, cap\n    def consume(self, n: float) -> bool:\n        if self.tokens >= n:\n            self.tokens -= n\n            return True\n        return False\n",
+_FILLER_TOPICS = (
+    "observability pipeline", "storage tiering", "compiler backend", "coastal hydrology",
+    "packet scheduling", "query planner", "distributed consensus", "embedded firmware",
+    "optical metrology", "geothermal modeling", "container networking", "supply-chain routing",
+    "battery thermal control", "acoustic signal processing", "satellite ephemeris", "robotics kinematics",
 )
+_FILLER_REGIONS = (
+    "us-west-2", "eu-central-1", "ap-northeast-1", "sa-east-1", "ca-central-1", "me-south-1",
+    "nordic-grid-4", "pacific-rim-7", "alpine-basin-2", "atlantic-shelf-9",
+)
+_FILLER_VERBS = (
+    "rebalanced", "benchmarked", "audited", "calibrated", "partitioned", "archived",
+    "profiled", "reconciled", "validated", "throttled", "compacted", "instrumented",
+)
+_FILLER_ARTIFACTS = (
+    "latency histograms", "columnar snapshots", "ring-buffer counters", "tidal gauges",
+    "branch predictors", "checksum manifests", "thermal gradients", "routing tables",
+    "checkpoint deltas", "spectral envelopes", "bloom indexes", "queue watermarks",
+)
+_FILLER_FN_NAMES = (
+    "rolling_mean", "ema_filter", "clamp_window", "bucket_drain", "prefix_delta",
+    "window_median", "ring_append", "decay_weight", "rate_budget", "merge_spans",
+)
+
+
+def _synth_unique_filler_sentence(rng: random.Random, anchors_pool: Sequence[dict[str, Any]]) -> str:
+    """Generate a non-repeating background paragraph (mixing real anchor prose + procedural specs/code).
+
+    Prevents Tier-2 EpisodicSlotBank from shortcutting onto a fixed set of repeated boilerplate fillers!
+    """
+    roll = rng.random()
+    if anchors_pool and roll < 0.45:
+        anc = rng.choice(anchors_pool)
+        txt = f"{str(anc.get('prompt', '')).strip()} {str(anc.get('response', '')).strip()}".strip()
+        if len(txt) > 120:
+            # Slice a random contiguous segment so even anchor paragraphs vary across examples
+            max_start = max(0, len(txt) - 180)
+            start = rng.randint(0, max_start) if max_start > 0 else 0
+            seg = txt[start : start + rng.randint(140, 260)].strip()
+            if seg:
+                return f"[Archive Note #{rng.randint(100, 9999)}] {seg}\n"
+    if roll < 0.78:
+        topic = rng.choice(_FILLER_TOPICS)
+        region = rng.choice(_FILLER_REGIONS)
+        verb = rng.choice(_FILLER_VERBS)
+        art = rng.choice(_FILLER_ARTIFACTS)
+        yr = rng.randint(2021, 2027)
+        qtr = rng.randint(1, 4)
+        p99 = round(rng.uniform(1.4, 98.5), 1)
+        ratio = rng.randint(12, 94)
+        return (
+            f"In Q{qtr} {yr}, the {topic} review for {region} {verb} {art} across "
+            f"{rng.randint(3, 48)} shards (p99={p99} ms, utilization={ratio}%).\n"
+        )
+    fn = rng.choice(_FILLER_FN_NAMES)
+    k = rng.randint(2, 16)
+    alpha = round(rng.uniform(0.05, 0.95), 2)
+    return (
+        f"def {fn}_{rng.randint(10, 99)}(vals: list[float], k: int = {k}) -> float:\n"
+        f"    acc = 0.0\n"
+        f"    for x in vals[-k:]:\n"
+        f"        acc = {alpha} * acc + {round(1.0 - alpha, 2)} * x\n"
+        f"    return acc\n"
+    )
+
+
+def _make_long_filler(
+    rng: random.Random,
+    min_chars: int,
+    inject_noise: bool = True,
+    anchors_pool: Sequence[dict[str, Any]] = (),
+) -> str:
+    parts: list[str] = []
+    tot = 0
+    while tot < min_chars:
+        if inject_noise and rng.random() < 0.22:
+            s = _rand_noise_block(rng)
+        else:
+            s = _synth_unique_filler_sentence(rng, anchors_pool)
+        parts.append(s)
+        tot += len(s)
+    return "".join(parts)
 
 _SYL = ("ZEL", "KAX", "VOR", "MIN", "TOR", "QEN", "DRA", "SYL", "FEX", "NAR", "WEX", "RAX", "VEN", "KOR", "TAL", "ZUN")
 _PROJECTS = ("Falcon", "Orion", "Aegis", "Helios", "Cinder", "Atlas", "Vanguard", "Polaris", "Kepler", "Nimbus")
@@ -447,19 +521,6 @@ def _rand_noise_block(rng: random.Random) -> str:
     return f"[TELEMETRY_NOISE trace={h1} checksum={h2} shard=z{rng.randint(10,99)}q{rng.randint(10,99)}] "
 
 
-def _make_long_filler(rng: random.Random, min_chars: int, inject_noise: bool = True) -> str:
-    parts: list[str] = []
-    tot = 0
-    while tot < min_chars:
-        if inject_noise and rng.random() < 0.25:
-            s = _rand_noise_block(rng)
-        else:
-            s = rng.choice(_FILLERS)
-        parts.append(s)
-        tot += len(s)
-    return "".join(parts)
-
-
 _CHAT_DISTRACTORS: tuple[tuple[str, str], ...] = (
     ("How do I inspect open file descriptors on Linux?", "Run `lsof -p <pid>` or list `/proc/<pid>/fd` to inspect active handles."),
     ("Why did Postgres autovacuum fall behind on our events table?", "Long idle-in-transaction sessions pin the xmin horizon and block dead-tuple cleanup."),
@@ -472,18 +533,23 @@ _CHAT_DISTRACTORS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _make_chat_filler(rng: random.Random, min_chars: int) -> str:
+def _make_chat_filler(rng: random.Random, min_chars: int, anchors_pool: Sequence[dict[str, Any]] = ()) -> str:
     parts: list[str] = []
     tot = 0
     step = 0
     while tot < min_chars:
         if step % 3 == 0:
-            u, a = rng.choice(_CHAT_DISTRACTORS)
+            if anchors_pool and rng.random() < 0.65:
+                anc = rng.choice(anchors_pool)
+                u = str(anc.get("prompt", "")).strip()[:160]
+                a = str(anc.get("response", "")).strip()[:200]
+            else:
+                u, a = rng.choice(_CHAT_DISTRACTORS)
             s = f"User: {u}\nAssistant: {a}\n"
         elif step % 3 == 1:
-            s = f"User: Quick ops log check: {_rand_noise_block(rng).strip()}\nAssistant: Logged telemetry digest.\n"
+            s = f"User: Quick ops log check: {_rand_noise_block(rng).strip()}\nAssistant: Logged digest #{rng.randint(100, 999)}.\n"
         else:
-            s = f"User: File this architecture note: {rng.choice(_FILLERS).strip()}\nAssistant: Noted.\n"
+            s = f"User: File note: {_synth_unique_filler_sentence(rng, anchors_pool).strip()}\nAssistant: Archived.\n"
         parts.append(s)
         tot += len(s)
         step += 1
@@ -522,8 +588,8 @@ def build_tier2_episodic_examples(
             aux_v = _rand_code(rng)
             while new_v == old_v:
                 new_v = _rand_code(rng)
-            c1 = _make_chat_filler(rng, filler_chars // 2)
-            c2 = _make_chat_filler(rng, filler_chars)
+            c1 = _make_chat_filler(rng, filler_chars // 2, anchors_pool=anchors_pool)
+            c2 = _make_chat_filler(rng, filler_chars, anchors_pool=anchors_pool)
             prompt = (
                 f"User: Hey, please remember for Project {proj}: our {fld} is `{old_v}` and backup {aux_fld} is `{aux_v}`.\n"
                 f"Assistant: Got it — saved Project {proj} {fld} `{old_v}` and {aux_fld} `{aux_v}`.\n"
@@ -533,7 +599,11 @@ def build_tier2_episodic_examples(
                 f"{c2}"
                 f"User: What is the latest {fld} for Project {proj}?"
             )
-            resp = f"The latest {fld} for Project {proj} is `{new_v}` (updated from `{old_v}`)."
+            resp = rng.choice((
+                f"For Project {proj}, the updated {fld} is `{new_v}`.",
+                f"`{new_v}` is now the latest {fld} for Project {proj} (superseding `{old_v}`).",
+                f"Project {proj} currently uses `{new_v}` for {fld}.",
+            ))
             rows.append({"family": "chat_overwrite", "prompt": prompt, "response": resp, "anchor_answer": new_v})
 
         elif kind == 1:
@@ -544,8 +614,8 @@ def build_tier2_episodic_examples(
             new_v = _rand_code(rng)
             while new_v == old_v:
                 new_v = _rand_code(rng)
-            f1 = _make_long_filler(rng, filler_chars // 2, inject_noise=True)
-            f2 = _make_long_filler(rng, filler_chars, inject_noise=True)
+            f1 = _make_long_filler(rng, filler_chars // 2, inject_noise=True, anchors_pool=anchors_pool)
+            f2 = _make_long_filler(rng, filler_chars, inject_noise=True, anchors_pool=anchors_pool)
             prompt = (
                 f"Ops Log — Project {proj}: Initial deployment sets {fld} to {old_v}.\n"
                 f"{f1}\n"
@@ -554,7 +624,11 @@ def build_tier2_episodic_examples(
                 f"{f2}\n"
                 f"Question: What is the current active {fld} for Project {proj}?"
             )
-            resp = f"The current active {fld} for Project {proj} is {new_v} (replacing the revoked value {old_v})."
+            resp = rng.choice((
+                f"The current active {fld} for Project {proj} is {new_v}.",
+                f"{new_v} is the active {fld} for Project {proj} after revoking {old_v}.",
+                f"Project {proj}'s rotated {fld} is {new_v}.",
+            ))
             rows.append({"family": "conflict_overwrite", "prompt": prompt, "response": resp, "anchor_answer": new_v})
 
         elif kind == 2:
@@ -562,8 +636,8 @@ def build_tier2_episodic_examples(
             proj = rng.choice(_PROJECTS)
             team = rng.choice(_TEAMS)
             lead = rng.choice(_LEADS)
-            f1 = _make_long_filler(rng, filler_chars // 2, inject_noise=True)
-            f2 = _make_long_filler(rng, filler_chars, inject_noise=True)
+            f1 = _make_long_filler(rng, filler_chars // 2, inject_noise=True, anchors_pool=anchors_pool)
+            f2 = _make_long_filler(rng, filler_chars, inject_noise=True, anchors_pool=anchors_pool)
             prompt = (
                 f"Architecture Note: Ownership of Project {proj} has been assigned to {team}.\n"
                 f"{f1}\n"
@@ -571,7 +645,11 @@ def build_tier2_episodic_examples(
                 f"{f2}\n"
                 f"Question: Who is the engineering lead responsible for Project {proj}?"
             )
-            resp = f"{lead} is the engineering lead responsible for Project {proj} (via {team})."
+            resp = rng.choice((
+                f"{lead} leads {team}, which owns Project {proj}.",
+                f"The engineering lead responsible for Project {proj} is {lead} (via {team}).",
+                f"Project {proj} is led by {lead}.",
+            ))
             rows.append({"family": "two_hop", "prompt": prompt, "response": resp, "anchor_answer": lead})
 
         elif kind == 3:
@@ -579,13 +657,17 @@ def build_tier2_episodic_examples(
             proj = rng.choice(_PROJECTS)
             fld = rng.choice(_FIELDS)
             val = _rand_code(rng)
-            f_heavy = _make_long_filler(rng, int(filler_chars * 1.2), inject_noise=True)
+            f_heavy = _make_long_filler(rng, int(filler_chars * 1.2), inject_noise=True, anchors_pool=anchors_pool)
             prompt = (
                 f"Spec Memo: For Project {proj}, the verified {fld} is {val}.\n"
                 f"{f_heavy}\n"
                 f"Question: Ignoring telemetry noise traces, what is the verified {fld} for Project {proj}?"
             )
-            resp = f"The verified {fld} for Project {proj} is {val}."
+            resp = rng.choice((
+                f"The verified {fld} for Project {proj} is {val}.",
+                f"For Project {proj}, {fld} is verified as {val}.",
+                f"{val} is the verified {fld} for Project {proj}.",
+            ))
             rows.append({"family": "anti_distractor_recall", "prompt": prompt, "response": resp, "anchor_answer": val})
 
         elif kind == 4:
@@ -593,16 +675,16 @@ def build_tier2_episodic_examples(
             proj = rng.choice(_PROJECTS)
             present_f, missing_f = rng.sample(_FIELDS, 2)
             val = _rand_code(rng)
-            f1 = _make_long_filler(rng, filler_chars, inject_noise=True)
+            f1 = _make_long_filler(rng, filler_chars, inject_noise=True, anchors_pool=anchors_pool)
             prompt = (
                 f"Spec Memo: For Project {proj}, only {present_f} = {val} has been finalized so far.\n"
                 f"{f1}\n"
                 f"Question: What is the {missing_f} for Project {proj}?"
             )
-            resp = (
-                f"The provided notes do not mention {missing_f} for Project {proj}. "
-                f"Only {present_f} is specified, so I cannot confirm {missing_f} without further information."
-            )
+            resp = rng.choice((
+                f"The provided notes do not mention {missing_f} for Project {proj}; only {present_f} is specified.",
+                f"I cannot confirm {missing_f} for Project {proj} because the notes do not mention it.",
+            ))
             rows.append({"family": "honest_abstention", "prompt": prompt, "response": resp, "anchor_answer": "do not mention"})
 
         else:

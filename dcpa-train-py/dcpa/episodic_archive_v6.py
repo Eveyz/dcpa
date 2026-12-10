@@ -31,6 +31,9 @@ _EN_STOPWORDS: frozenset[str] = frozenset(
         "and", "or", "was", "were", "are", "be", "have", "has", "had", "from", "with", "that", "this",
         "it", "its", "he", "she", "they", "them", "his", "her", "their", "our", "your", "you", "can",
         "could", "would", "should", "do", "not", "no", "yes", "answer", "question", "based", "only",
+        "know", "anything", "something", "everything", "details", "detail", "info", "information",
+        "say", "said", "mention", "mentioned", "note", "notes", "give", "list", "show", "summarize",
+        "summary", "explain", "describe", "all", "any", "some", "more", "most", "very", "just",
     }
 )
 
@@ -180,6 +183,8 @@ class ZeroVramEpisodicArchive:
         eff_min_ov = int(min_overlap) if min_overlap is not None else (2 if len(tok_set) >= 2 else 1)
 
         scored: list[EpisodicArchiveHit] = []
+        fallback_single: list[EpisodicArchiveHit] = []
+        long_toks = {t for t in tok_set if len(t) >= 4}
         for tid, boff, txt, bscore in cands:
             txt_l = txt.lower()
             ov = sum(1 for t in tok_set if t in txt_l)
@@ -193,6 +198,19 @@ class ZeroVramEpisodicArchive:
                         bm25=float(bscore),
                     )
                 )
+            elif min_overlap is None and eff_min_ov > 1 and ov == 1 and any(t in txt_l for t in long_toks):
+                fallback_single.append(
+                    EpisodicArchiveHit(
+                        turn_id=int(tid),
+                        byte_offset=int(boff),
+                        text=str(txt),
+                        overlap=1,
+                        bm25=float(bscore),
+                    )
+                )
+
+        if not scored and fallback_single:
+            scored = fallback_single
 
         # Prioritize declarative facts over bare questions, then overlap -> recency (overwrite wins!) -> BM25
         scored.sort(

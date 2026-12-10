@@ -994,6 +994,15 @@ def test_zero_vram_sidecar_overwrite_recall_and_anchor_focused_tier2(tmp_path: P
     unrel_hits, _ = sess.search_sidecar_archive("Write a Python function merge_intervals", top_k=2)
     assert unrel_hits == []
 
+    # Natural conversational paraphrase ("Tell me what you know about my daughter?") hits single rare entity cleanly!
+    sess.ingest_reference(
+        "I have a three years old daughter who is attending true light kindergarten in HongKong.",
+        source_label="UserDoc_#3",
+    )
+    nat_hits, _ = sess.search_sidecar_archive("Tell me what you know about my daughter?", top_k=2)
+    assert len(nat_hits) >= 1 and nat_hits[0]["source"] == "UserDoc_#3"
+    assert "HongKong" in nat_hits[0]["text"]
+
     # generate_with_glassbox with apply_chat_template=True automatically records sidecar hits & renders blue box
     resp_ep, ev_ep = sess.generate_with_glassbox(
         "What is the current active vault_passkey for Project Nimbus?",

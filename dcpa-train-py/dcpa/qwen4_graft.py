@@ -3296,6 +3296,7 @@ class GlassBoxSession:
         self.archive: Any = None
         self._archive_sources: dict[int, str] = {}
         self._archive_seen_hashes: set[str] = set()
+        self._source_full_texts: dict[str, list[str]] = {}
         if enable_sidecar_recall:
             try:
                 from dcpa.episodic_archive_v6 import ZeroVramEpisodicArchive
@@ -3331,6 +3332,7 @@ class GlassBoxSession:
             self.archive.clear()
         self._archive_sources.clear()
         self._archive_seen_hashes.clear()
+        self._source_full_texts.clear()
         self.total_tokens_seen = 0
 
     @staticmethod
@@ -3385,6 +3387,7 @@ class GlassBoxSession:
             tid = self.archive.add_text(ep, byte_offset=self.total_tokens_seen)
             if tid > 0:
                 self._archive_sources[tid] = str(source_label)
+                self._source_full_texts.setdefault(str(source_label), []).append(ep)
                 added += 1
         return added
 
@@ -3493,6 +3496,44 @@ class GlassBoxSession:
         )
         if should_recall and self.archive is not None:
             sidecar_hits, sidecar_ms = self.search_sidecar_archive(prompt, top_k=sidecar_top_k)
+            # Neural-to-Sidecar Page-Fault Bridge: if FTS5 keywords missed (e.g. pure synonym paraphrase),
+            # probe the neural EpisodicSlotBank semantically and dereference its winning slot in Host Sidecar!
+            if (
+                not sidecar_hits
+                and self.wrapper.episodic_bank is not None
+                and self.ep_state is not None
+                and self.sidecar is not None
+                and bool(self.ep_state.slot_valid.any().item())
+            ):
+                t_np = time.perf_counter()
+                probe_txt, _ = format_qwen4_chat_prompt(
+                    self.tokenizer, prompt, enable_thinking=False, force_legacy=force_legacy_prompt
+                )
+                try:
+                    p_enc = self.tokenizer(probe_txt, return_tensors="pt", add_special_tokens=False)
+                except TypeError:
+                    p_enc = self.tokenizer(probe_txt, return_tensors="pt")
+                p_ids = p_enc["input_ids"].to(ref_dev)
+                with amp_autocast(ref_dev, enabled=use_bf16):
+                    self.wrapper(p_ids, episodic_stream_state=self.ep_state, use_cache=False)
+                ep_st = dict(self.wrapper.last_episodic_stats)
+                top_p = float(ep_st.get("last_top_prob", 0.0))
+                if top_p >= 0.25 and "last_top_slot" in ep_st:
+                    s_id = int(ep_st["last_top_slot"])
+                    prov = self.sidecar.lookup(s_id)
+                    if prov is not None and prov.snippet.strip():
+                        full_eps = self._source_full_texts.get(prov.source)
+                        deref_txt = " ".join(full_eps[-2:]) if full_eps else prov.snippet
+                        sidecar_hits = [
+                            {
+                                "turn_id": s_id,
+                                "source": f"🧠 槽#{s_id}({top_p*100:.0f}%)→{prov.source}",
+                                "text": deref_txt[:380],
+                                "overlap": 0,
+                                "bm25": 0.0,
+                            }
+                        ]
+                        sidecar_ms = (time.perf_counter() - t_np) * 1000.0
             if sidecar_hits:
                 lines = [
                     f"[{idx + 1}] (source={h['source']}, turn={h['turn_id']}) {h['text'][:380]}"

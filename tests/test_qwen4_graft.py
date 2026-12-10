@@ -1402,6 +1402,15 @@ def test_multi_turn_o1_l1_window_and_auto_l3_spillover() -> None:
     assert sess.chat_history == [] and sess._turn_counter == 0
     assert sess.archive.stats()["entries"] == 0 and len(sess._cpu_vecs_fp16) == 0
 
+    # 5. Regression: spilled Chinese user turn uses pure `old_u` for `h_mid` & language alpha (no `User:/Assistant:` dilution!)
+    sess._index_into_zero_vram_archive(
+        "User: 我今年 32 岁，养了一只叫抹茶的三条腿机械仓鼠。 | Assistant: 你好呀！很高兴认识你！",
+        source_label="ChatTurn_#1",
+        semantic_text="我今年 32 岁，养了一只叫抹茶的三条腿机械仓鼠。",
+        use_bf16=False,
+    )
+    assert sess._cpu_vec_zh_alpha[-1] == 1.0
+
 
 
 

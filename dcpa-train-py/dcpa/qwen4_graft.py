@@ -3409,8 +3409,8 @@ class GlassBoxSession:
         surprise_std_init: float = 1.4,
         enable_sidecar_recall: bool = True,
         enable_semantic_index: bool = True,
-        semantic_min_sim: float = 0.28,
-        semantic_min_z: float = 2.0,
+        semantic_min_sim: float = 0.24,
+        semantic_min_z: float = 1.8,
         archive_db_path: Optional[str | Path] = None,
         sleep_ring: Optional[Qwen4SleepReplayRing] = None,
         auto_capture_sleep: bool = True,
@@ -3634,6 +3634,7 @@ class GlassBoxSession:
         source_label: str,
         *,
         precomputed_mid: Optional[torch.Tensor] = None,
+        semantic_text: Optional[str] = None,
         use_bf16: bool = True,
     ) -> int:
         """Index deduplicated text episodes into 0-VRAM SQLite FTS5 + CPU `h_mid` semantic table."""
@@ -3651,15 +3652,20 @@ class GlassBoxSession:
                 self._archive_sources[tid] = str(source_label)
                 self._source_full_texts.setdefault(str(source_label), []).append(ep)
                 if self.enable_semantic_index:
+                    vec_src = (
+                        str(semantic_text).strip()
+                        if (semantic_text is not None and len(episodes) == 1 and str(semantic_text).strip())
+                        else ep
+                    )
                     vec_cpu: Optional[torch.Tensor] = None
                     if precomputed_mid is not None and len(episodes) == 1:
                         vec_cpu = self._pool_midpoint_hidden(precomputed_mid)
                     else:
-                        vec_cpu = self._extract_midpoint_vector(ep, use_bf16=use_bf16)
+                        vec_cpu = self._extract_midpoint_vector(vec_src, use_bf16=use_bf16)
                     if vec_cpu is not None and bool(torch.isfinite(vec_cpu).all()):
                         self._cpu_vec_tids.append(int(tid))
                         self._cpu_vecs_fp16.append(vec_cpu.to(dtype=torch.float16).cpu())
-                        self._cpu_vec_zh_alpha.append(_cjk_language_alpha(ep))
+                        self._cpu_vec_zh_alpha.append(_cjk_language_alpha(vec_src))
                         self._cpu_vec_texts[int(tid)] = ep
                 added += 1
         return added
@@ -4193,7 +4199,13 @@ class GlassBoxSession:
                 spill_src = f"ChatTurn_#{old_num}"
                 spill_txt = self._format_spilled_turn(old_u, old_a)
                 if spill_txt and self.archive is not None:
-                    self._index_into_zero_vram_archive(spill_txt, source_label=spill_src, use_bf16=use_bf16)
+                    # Compute `h_mid` vector & language alpha on pure `old_u` (no `User:/Assistant:` greeting fluff dilution!)
+                    self._index_into_zero_vram_archive(
+                        spill_txt,
+                        source_label=spill_src,
+                        semantic_text=old_u[:340],
+                        use_bf16=use_bf16,
+                    )
                     l1_spilled_sources.append(spill_src)
 
         self.last_generation_meta = {

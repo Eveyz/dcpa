@@ -419,7 +419,7 @@ def test_offline_data_forge_and_notebook_integrity(tmp_path: Path) -> None:
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
-    assert len(code_cells) == 4
+    assert len(code_cells) == 5
     all_src = ""
     for idx, cell in enumerate(code_cells):
         src = "".join(cell["source"])

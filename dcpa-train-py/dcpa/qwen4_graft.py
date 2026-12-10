@@ -40,6 +40,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -3299,28 +3300,74 @@ def consolidate_qwen4_sleep_ring(
 
 
 _EN_CENTERING_PROBES: tuple[str, ...] = (
+    # Science & encyclopedia
     "The weather forecast predicts mild rain across coastal areas tomorrow afternoon.",
     "Water boils at 100 degrees Celsius under standard sea-level atmospheric pressure.",
-    "Photosynthesis converts sunlight, water, and carbon dioxide into glucose and oxygen.",
-    "The library closes at eight in the evening on weekdays and six on Sundays.",
-    "Fresh bread baked in a stone oven develops a crisp golden crust.",
+    # Programming & technical prompts (prevents code queries from drifting into a shared non-encyclopedia cone!)
+    "Write a SQL query to aggregate monthly sales totals by region.",
+    "Implement a hash table with linear probing and dynamic resizing in C++.",
+    "Use Python to parse a CSV file and filter rows with missing timestamps.",
+    # Everyday personal & conversational statements / questions
+    "My neighbor adopted a golden retriever puppy from the shelter last weekend.",
+    "Where did I leave my umbrella after the afternoon meeting yesterday?",
+    "I bought a box of matcha cookies and two bottles of milk at the supermarket.",
+    # General trivia & civic life
+    "Paris is the capital of France and is famous for its museums and architecture.",
     "High-speed trains connect the northern harbor with the southern valley in two hours.",
-    "Orchestra musicians tune their instruments to concert pitch before the opening movement.",
-    "Migratory birds navigate thousands of kilometers using seasonal wind currents.",
 )
 
-# Parallel translations of `_EN_CENTERING_PROBES` so `mu_en` and `mu_zh` share the exact same
-# concept average while isolating pure language-identity mean shift for unbiased EN<->ZH alignment.
+# Exact parallel translations of `_EN_CENTERING_PROBES` so `mu_en` and `mu_zh` span identical
+# registers (science + coding + daily chat + trivia) while isolating pure language shift.
 _ZH_CENTERING_PROBES: tuple[str, ...] = (
     "今天下午沿海地区预计有小雨，气温变化比较平稳。",
     "标准大气压下水的沸点是摄氏一百度。",
-    "植物通过光合作用把阳光、水和二氧化碳转化为葡萄糖和氧气。",
-    "市立图书馆工作日晚上八点闭馆，周日下午六点闭馆。",
-    "石炉里刚烤出来的面包外皮金黄酥脆。",
+    "写一条 SQL 查询语句，按地区汇总每个月的销售总额。",
+    "用 C++ 实现一个支持线性探测和动态扩容的哈希表。",
+    "用 Python 解析一个 CSV 文件并过滤掉缺少时间戳的行。",
+    "我邻居上周末从收容所领养了一只金毛幼犬。",
+    "昨天下午开完会后我把雨伞落在哪里了？",
+    "我昨天在超市买了一盒抹茶饼干和两瓶牛奶。",
+    "巴黎是法国的首都，以博物馆和建筑闻名。",
     "高速列车两个小时就能把北部港口和南部山谷连接起来。",
-    "交响乐团的乐手在开场前会先把乐器调到标准音高。",
-    "候鸟每年沿着季节性气流迁徙数千公里。",
 )
+
+
+_GROUNDING_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "have", "has", "had", "was", "were",
+        "are", "not", "but", "you", "your", "our", "their", "his", "her", "its", "can", "will",
+        "would", "could", "should", "about", "into", "over", "after", "before", "based", "note",
+        "notes", "user", "question", "answer", "here", "there", "where", "when", "what", "which",
+        "who", "how", "why", "also", "just", "only", "very", "more", "some", "any", "all",
+    }
+)
+
+
+def _answer_uses_sidecar(prompt: str, answer: str, sidecar_hits: Sequence[dict[str, Any]]) -> bool:
+    """Verify the model's answer genuinely draws from retrieved sidecar text (prevents false-positive sleep pollution)."""
+    if not sidecar_hits:
+        return False
+    # Strong multi-keyword lexical hits (overlap >= 2) are already tightly grounded to the query entity
+    if max(int(h.get("overlap", 0)) for h in sidecar_hits) >= 2:
+        return True
+    p_toks = {t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", str(prompt))}
+    a_toks = {t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", str(answer))}
+    h_toks: set[str] = set()
+    for h in sidecar_hits:
+        h_toks.update(t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", str(h.get("text", ""))))
+    novel_ascii = (h_toks - p_toks - _GROUNDING_STOPWORDS) & a_toks
+    if novel_ascii:
+        return True
+    # Also check CJK 2-grams present in both retrieved note and answer (but not already in the question)
+    p_zh = str(prompt)
+    a_zh = str(answer)
+    for h in sidecar_hits:
+        for seq in re.findall(r"[\u4e00-\u9fff]{2,}", str(h.get("text", ""))):
+            for i in range(len(seq) - 1):
+                bg = seq[i : i + 2]
+                if bg not in p_zh and bg in a_zh:
+                    return True
+    return False
 
 
 class _EarlyStopMidpoint(Exception):
@@ -3348,8 +3395,8 @@ class GlassBoxSession:
         surprise_std_init: float = 1.4,
         enable_sidecar_recall: bool = True,
         enable_semantic_index: bool = True,
-        semantic_min_sim: float = 0.24,
-        semantic_min_z: float = 1.8,
+        semantic_min_sim: float = 0.28,
+        semantic_min_z: float = 2.0,
         archive_db_path: Optional[str | Path] = None,
         sleep_ring: Optional[Qwen4SleepReplayRing] = None,
         auto_capture_sleep: bool = True,
@@ -4072,7 +4119,7 @@ class GlassBoxSession:
                 float(e.plugin_activations.get("personal_sleep", 0.0)) > 0.05 for e in events
             )
             if clean_ans and len(clean_ans) >= 4 and not is_refusal and not is_loop:
-                if sidecar_hits:
+                if sidecar_hits and _answer_uses_sidecar(prompt, clean_ans, sidecar_hits):
                     self.sleep_ring.add_episode(
                         prompt, clean_ans, peak_surprise_z=float(peak_z), reason="sidecar_grounded", pinned=False
                     )

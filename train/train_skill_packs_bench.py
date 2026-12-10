@@ -750,7 +750,7 @@ def evaluate_full_composability_matrix(
 
 def _run_smoke_test() -> None:
     """5-second CPU end-to-end verification of Skill Packs + LoRA baselines + 3-Pack Matrix."""
-    from tests.test_qwen4_graft import _ByteStubTokenizer, _MockQwen4Model
+    from train.train_qwen4_t0 import _ByteStubTokenizer, _MockQwen4Model
     import subprocess
 
     print("[Smoke] Running 3-Domain Zero-Drift Skill Packs vs LoRA smoke test...", flush=True)

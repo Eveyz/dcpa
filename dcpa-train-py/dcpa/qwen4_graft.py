@@ -846,12 +846,20 @@ def compute_true_sparse_plugin_residual(
     *,
     plugin_top_k: int = 2,
     eps: float = 1e-6,
+    valid_mask: Optional[torch.Tensor] = None,
+    eligible_pack_ids: Optional[set[str]] = None,
+    competition_ratio: float = 0.10,
+    competition_min_act_rate: float = 0.04,
     record_attribution: Optional[dict[str, float]] = None,
+    record_span_mean: Optional[dict[str, float]] = None,
+    record_evidence: Optional[dict[str, tuple[float, float, int]]] = None,
 ) -> torch.Tensor:
     """True-sparse Additive Dead-Zone plugin forward (0 FLOPs & exact 0.0 drift when dead-zone closed).
 
-    Unlike dense expand+bmm loops, gathers ONLY active tokens (`g_sel > 0`) per expert so mounting
-    dozens of plugins or large `E_p` packs never scales memory or latency linearly!
+    Supports Sequence-Anchored Competitive Multi-Pack Routing (zero retraining!): when >=2 packs
+    are mounted simultaneously at inference time, weak off-domain hijackers (e.g. <10% of dominant
+    pack's sequence-wide excess cosine margin AND <4% active token rate) are pruned per-sample
+    before SwiGLU execution, and unbiased excess cosine margin `d = ReLU(cos - tau)` ranks Top-K.
     """
     orig_shape = x_normed.shape
     D = orig_shape[-1]
@@ -865,6 +873,7 @@ def compute_true_sparse_plugin_residual(
 
     pack_ids = list(layer_packs.keys())
     packs = [layer_packs[pid] for pid in pack_ids]
+    pack_sizes = [int(p["proto_keys"].shape[0]) for p in packs]
 
     h_hat = _safe_l2_normalize(x_flat, eps=eps)
     all_keys = torch.cat([p["proto_keys"].to(device=dev, dtype=torch.float32) for p in packs], dim=0)
@@ -875,16 +884,73 @@ def compute_true_sparse_plugin_residual(
     d = F.relu(cos_sim - all_tau.unsqueeze(0))
     g_all = torch.tanh(all_alpha.unsqueeze(0) * d)  # [N, E_total]
 
+    # Build normalized valid token mask `vm_flat` ([N]) for sequence competition & pad-free mean telemetry
+    has_3d = x_normed.ndim == 3
+    vm_2d: Optional[torch.Tensor] = None
+    if has_3d:
+        B_sz, T_sz, _ = orig_shape
+        if valid_mask is not None and valid_mask.ndim == 2 and tuple(valid_mask.shape) == (B_sz, T_sz):
+            vm_2d = valid_mask.to(device=dev, dtype=torch.float32)
+        else:
+            vm_2d = torch.ones((B_sz, T_sz), device=dev, dtype=torch.float32)
+
+    # Sequence-Anchored Competitive Multi-Pack Routing (inference-only when >=2 packs mounted!)
+    if not torch.is_grad_enabled() and len(packs) >= 2:
+        if has_3d and orig_shape[1] >= 4 and float(competition_ratio) > 0.0:
+            B_sz, T_sz, _ = orig_shape
+            assert vm_2d is not None
+            d_3d = d.view(B_sz, T_sz, -1)
+            denom = vm_2d.sum(dim=1).clamp_min(1.0)  # [B]
+            s_list: list[torch.Tensor] = []
+            r_list: list[torch.Tensor] = []
+            off_e = 0
+            for pid, e_p in zip(pack_ids, pack_sizes):
+                d_p = d_3d[:, :, off_e : off_e + e_p].max(dim=-1).values * vm_2d  # [B, T]
+                s_p = d_p.sum(dim=1) / denom  # [B] mean excess cosine margin
+                r_p = (d_p > 0.0).float().sum(dim=1) / denom  # [B] active token fraction
+                s_list.append(s_p)
+                r_list.append(r_p)
+                if record_evidence is not None and B_sz == 1:
+                    ps, pr, pn = record_evidence.get(pid, (0.0, 0.0, 0))
+                    record_evidence[pid] = (ps + float(s_p[0].item()), pr + float(r_p[0].item()), pn + 1)
+                off_e += e_p
+            s_mat = torch.stack(s_list, dim=-1)  # [B, P]
+            r_mat = torch.stack(r_list, dim=-1)  # [B, P]
+            s_max = s_mat.max(dim=-1, keepdim=True).values  # [B, 1]
+            elig_bp = (
+                (s_max <= 0.0)
+                | (s_mat >= float(competition_ratio) * s_max)
+                | (r_mat >= float(competition_min_act_rate))
+            )  # [B, P]
+            # Expand per-pack eligibility to [B, T, E_total] -> [N, E_total]
+            elig_cols: list[torch.Tensor] = []
+            for p_i, e_p in enumerate(pack_sizes):
+                elig_cols.append(elig_bp[:, p_i : p_i + 1].expand(B_sz, e_p))
+            elig_be = torch.cat(elig_cols, dim=-1).to(dtype=d.dtype)  # [B, E_total]
+            elig_ne = elig_be.unsqueeze(1).expand(B_sz, T_sz, -1).reshape(N, -1)
+            d = d * elig_ne
+            g_all = g_all * elig_ne
+        elif eligible_pack_ids is not None:
+            # Cached streaming decode (`T < 4`): enforce prompt-winning pack eligibility so hijackers stay silent!
+            col_mask = torch.ones((1, all_keys.shape[0]), device=dev, dtype=d.dtype)
+            off_e = 0
+            for pid, e_p in zip(pack_ids, pack_sizes):
+                if pid not in eligible_pack_ids:
+                    col_mask[:, off_e : off_e + e_p] = 0.0
+                off_e += e_p
+            d = d * col_mask
+            g_all = g_all * col_mask
+
+    # Unbiased Top-K ranked by excess cosine margin `d` (immune to cross-pack `alpha` scale differences!)
     k_plug = min(int(plugin_top_k), all_keys.shape[0])
-    top_g, top_p = torch.topk(g_all, k=k_plug, dim=-1)
+    _, top_p = torch.topk(d, k=k_plug, dim=-1)
+    top_g = g_all.gather(1, top_p)
     g_sel = torch.zeros_like(g_all).scatter(1, top_p, top_g)
 
-    # Record per-pack max activation (for Glass-Box attribution & privacy non-leakage proofs)
+    # Record per-pack streaming last-token max activation (Glass-Box UI) AND valid-token mean activation (Matrix Table 2)
     if record_attribution is not None:
         off = 0
-        for pid, p in zip(pack_ids, packs):
-            e_p = int(p["proto_keys"].shape[0])
-            # Track activation on the final token (most relevant for streaming generation) and max over span
+        for pid, e_p in zip(pack_ids, pack_sizes):
             act_val = float(g_sel[-1, off : off + e_p].max().detach().item())
             prev = record_attribution.get(pid, 0.0)
             if act_val > prev:
@@ -892,6 +958,21 @@ def compute_true_sparse_plugin_residual(
             else:
                 record_attribution.setdefault(pid, 0.0)
             off += e_p
+
+    if record_span_mean is not None:
+        off = 0
+        if has_3d and vm_2d is not None:
+            vm_flat = vm_2d.reshape(-1)
+            vm_denom = float(vm_flat.sum().clamp_min(1.0).item())
+            for pid, e_p in zip(pack_ids, pack_sizes):
+                tok_g = g_sel[:, off : off + e_p].max(dim=-1).values.detach() * vm_flat
+                record_span_mean[pid] = record_span_mean.get(pid, 0.0) + float(tok_g.sum().item()) / vm_denom
+                off += e_p
+        else:
+            for pid, e_p in zip(pack_ids, pack_sizes):
+                tok_g = g_sel[:, off : off + e_p].max(dim=-1).values.detach()
+                record_span_mean[pid] = record_span_mean.get(pid, 0.0) + float(tok_g.mean().item())
+                off += e_p
 
     # Fast zero-FLOP exit when ALL tokens fall inside dead-zone (exact 0.0 drift!)
     if not bool((top_g > 0.0).any()):
@@ -1569,6 +1650,8 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         model_id: str = "Qwen/Qwen4-35B-A3B-FP8",
         plugin_layers: str = "back_half",
         plugin_top_k: int = 2,
+        multi_pack_competition_ratio: float = 0.10,
+        multi_pack_min_act_rate: float = 0.04,
         enable_episodic: bool = False,
         ep_num_slots: int = 1024,
         ep_dk: int = 128,
@@ -1612,6 +1695,8 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
             episodic_read_layers=ep_reads,
         )
         self.plugin_top_k = int(plugin_top_k)
+        self.multi_pack_competition_ratio = float(multi_pack_competition_ratio)
+        self.multi_pack_min_act_rate = float(multi_pack_min_act_rate)
         self.swa_window_cap = int(swa_window_cap) if swa_window_cap else None
 
         # Mounted plugins per absolute layer index: {layer_idx: {pack_id: tensor_dict}}
@@ -1645,6 +1730,9 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self._cur_forward_active: bool = False
         self._cur_qsa_train_window: Optional[int] = None
         self.last_plugin_attribution: dict[str, float] = {}
+        self.last_plugin_mean_activation: dict[str, float] = {}
+        self._sticky_eligible_packs: Optional[set[str]] = None
+        self._cur_prompt_evidence: Optional[dict[str, tuple[float, float, int]]] = None
         self.last_episodic_stats: dict[str, Any] = {}
         self.last_ortho_loss: Optional[torch.Tensor] = None
         self._cache_kwarg_name: str = "past_key_values"
@@ -1683,8 +1771,18 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
                     if x_in is None:
                         return out
                     rec = self.last_plugin_attribution if self._cur_telemetry_on else None
+                    rec_mean = self.last_plugin_mean_activation if self._cur_telemetry_on else None
                     delta = compute_true_sparse_plugin_residual(
-                        x_in, l_packs, plugin_top_k=self.plugin_top_k, record_attribution=rec
+                        x_in,
+                        l_packs,
+                        plugin_top_k=self.plugin_top_k,
+                        valid_mask=self._cur_valid_mask,
+                        eligible_pack_ids=self._sticky_eligible_packs,
+                        competition_ratio=self.multi_pack_competition_ratio,
+                        competition_min_act_rate=self.multi_pack_min_act_rate,
+                        record_attribution=rec,
+                        record_span_mean=rec_mean,
+                        record_evidence=self._cur_prompt_evidence,
                     )
                     if isinstance(out, tuple):
                         return (out[0] + delta.to(dtype=out[0].dtype),) + out[1:]
@@ -1844,6 +1942,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
     def mount_plugin(self, pack: Qwen4PluginPack) -> None:
         pack.validate(self.info.plugin_layer_indices, self.info.hidden_size)
         self._mounted_packs[pack.pack_id] = pack
+        self._sticky_eligible_packs = None
         for rel_i, abs_i in enumerate(pack.layer_indices):
             self._layer_plugin_maps[abs_i][pack.pack_id] = {
                 "proto_keys": pack.proto_keys[rel_i],
@@ -1855,6 +1954,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
 
     def unmount_plugin(self, pack_id: str) -> bool:
         removed = self._mounted_packs.pop(pack_id, None) is not None
+        self._sticky_eligible_packs = None
         for m in self._layer_plugin_maps.values():
             m.pop(pack_id, None)
         return removed
@@ -1929,6 +2029,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         if qsa_train_window is not None:
             self._cur_qsa_train_window = int(qsa_train_window) if int(qsa_train_window) > 0 else None
         self.last_plugin_attribution = {pid: 0.0 for pid in self._mounted_packs}
+        self.last_plugin_mean_activation = {pid: 0.0 for pid in self._mounted_packs}
         self.last_episodic_stats = {}
         self.last_ortho_loss = None
 
@@ -1938,9 +2039,36 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         if labels is not None:
             call_kw["labels"] = labels
 
+        has_kv = (call_kw.get("past_key_values") is not None) or (call_kw.get("cache") is not None)
+        is_cached_decode = bool(has_kv and input_ids.ndim == 2 and int(input_ids.shape[1]) < 4)
+        if not is_cached_decode:
+            self._sticky_eligible_packs = None
+            self._cur_prompt_evidence = (
+                {} if (not self._cur_grad_active and len(self._mounted_packs) >= 2 and input_ids.ndim == 2 and int(input_ids.shape[0]) == 1 and int(input_ids.shape[1]) >= 4) else None
+            )
+        else:
+            self._cur_prompt_evidence = None
+
         try:
             out = self.base_model(input_ids=input_ids, **call_kw)
         finally:
+            n_plug_l = max(1, len(self.info.plugin_layer_indices))
+            if self._cur_telemetry_on and self.last_plugin_mean_activation:
+                self.last_plugin_mean_activation = {
+                    pid: val / float(n_plug_l) for pid, val in self.last_plugin_mean_activation.items()
+                }
+            if self._cur_prompt_evidence:
+                s_avg = {pid: (sv / max(cnt, 1)) for pid, (sv, _, cnt) in self._cur_prompt_evidence.items()}
+                r_avg = {pid: (rv / max(cnt, 1)) for pid, (_, rv, cnt) in self._cur_prompt_evidence.items()}
+                max_s = max(s_avg.values(), default=0.0)
+                if max_s > 0.0:
+                    self._sticky_eligible_packs = {
+                        pid
+                        for pid in s_avg
+                        if (s_avg[pid] >= self.multi_pack_competition_ratio * max_s)
+                        or (r_avg[pid] >= self.multi_pack_min_act_rate)
+                    }
+            self._cur_prompt_evidence = None
             if qsa_train_window is not None and not self._cur_grad_active:
                 self._cur_qsa_train_window = prev_qsa_win
             if not self._cur_grad_active:

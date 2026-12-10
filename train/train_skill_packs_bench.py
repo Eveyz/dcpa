@@ -487,7 +487,8 @@ def measure_anchor_drift_and_activations(
         tl = F.cross_entropy(sl.reshape(-1, sl.shape[-1]), tg.reshape(-1), reduction="none").reshape(tg.shape)
         tot_loss += float((tl * w).sum().item())
         tot_tok += float(w.sum().item())
-        for pid, val in wrapper.last_plugin_attribution.items():
+        act_map = getattr(wrapper, "last_plugin_mean_activation", None) or wrapper.last_plugin_attribution
+        for pid, val in act_map.items():
             plug_sums[pid] = plug_sums.get(pid, 0.0) + float(val)
         n_seen += 1
 

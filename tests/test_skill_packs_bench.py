@@ -212,3 +212,84 @@ def test_skill_packs_colab_notebook_integrity() -> None:
         all_src += "\n" + src
     for token in ("train_skill_packs_bench.py", "build_skill_packs_data.py", "train_finance_pack", "train_legal_pack", "train_lora_baselines", "eval_full_matrix", "run_all_end_to_end"):
         assert token in all_src
+
+
+def test_sequence_anchored_multi_pack_competition_prevents_hijacking_and_pad_free_telemetry() -> None:
+    """Verify Sequence-Anchored Competitive Multi-Pack Routing prunes weak high-alpha hijackers & reports pad-free mean activation."""
+    from dcpa.qwen4_graft import compute_true_sparse_plugin_residual
+
+    torch.manual_seed(11)
+    D, H = 32, 16
+    basis = torch.linalg.qr(torch.randn(D, D))[0]
+    k_legal = basis[0:1]   # Dominant legal prototype
+    k_med = basis[1:2]     # Off-domain medical hijacker prototype
+
+    # Construct a 40-token sequence: 35 legal tokens + 1 accidental medical leak at pos 35 (2.8% < 4%) + 4 <pad> tokens!
+    x = torch.zeros(1, 40, D)
+    x[0, :35] = k_legal.expand(35, D)
+    x[0, 35] = k_med[0]  # 1 leaked token out of 36 valid tokens (2.8% < 4% AND low mean_d << 10% of legal!)
+    valid_mask = torch.zeros(1, 40, dtype=torch.bool)
+    valid_mask[0, :36] = True  # Last 4 tokens are <pad>!
+
+    # Give hijacker `medical_expert` a HUGE alpha=30.0 (cheating scale!) vs legal alpha=5.0
+    layer_packs = {
+        "legal_expert": {
+            "proto_keys": k_legal,
+            "tau": torch.tensor([0.5]),
+            "alpha": torch.tensor([5.0]),
+            "w_gu": torch.ones(1, 2 * H, D) * 0.1,
+            "w_d": torch.ones(1, D, H) * 0.1,
+        },
+        "medical_expert": {
+            "proto_keys": k_med,
+            "tau": torch.tensor([0.5]),
+            "alpha": torch.tensor([30.0]),
+            "w_gu": torch.ones(1, 2 * H, D) * 0.1,
+            "w_d": torch.ones(1, D, H) * 0.1,
+        },
+    }
+
+    rec_last: dict[str, float] = {}
+    rec_mean: dict[str, float] = {}
+    rec_ev: dict[str, tuple[float, float, int]] = {}
+    with torch.no_grad():
+        out_comp = compute_true_sparse_plugin_residual(
+            x,
+            layer_packs,
+            plugin_top_k=2,
+            valid_mask=valid_mask,
+            competition_ratio=0.10,
+            competition_min_act_rate=0.04,
+            record_attribution=rec_last,
+            record_span_mean=rec_mean,
+            record_evidence=rec_ev,
+        )
+        # Single-pack legal reference (must be bit-for-bit identical when medical hijacker is pruned!)
+        out_legal_only = compute_true_sparse_plugin_residual(
+            x,
+            {"legal_expert": layer_packs["legal_expert"]},
+            plugin_top_k=2,
+            valid_mask=valid_mask,
+        )
+
+    # 1. Weak off-domain hijacker `medical_expert` is pruned to EXACT 0.0 -> output matches single legal_expert bit-for-bit!
+    assert torch.equal(out_comp, out_legal_only)
+    assert rec_mean["medical_expert"] == 0.0
+    # 2. Pad-free span mean detects legal_expert activation (> 0.5) even though last 4 tokens were <pad> (rec_last == 0.0)!
+    assert rec_last["legal_expert"] == 0.0
+    assert rec_mean["legal_expert"] > 0.5
+
+    # 3. Sticky decode step (`T == 1`) with `eligible_pack_ids={"legal_expert"}` keeps hijacker silent even on leaked token!
+    x_dec = k_med.view(1, 1, D)
+    rec_dec: dict[str, float] = {}
+    with torch.no_grad():
+        out_dec = compute_true_sparse_plugin_residual(
+            x_dec,
+            layer_packs,
+            plugin_top_k=2,
+            eligible_pack_ids={"legal_expert"},
+            record_attribution=rec_dec,
+        )
+    assert float(out_dec.abs().max().item()) == 0.0
+    assert rec_dec["medical_expert"] == 0.0
+

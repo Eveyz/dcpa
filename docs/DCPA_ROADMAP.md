@@ -11,7 +11,7 @@
 | **v1 / v2** *(✅ 已归档)* | `SGSC + BCG-PC (K=8 概念图) + PMD` | 验证了 `V=256` 原生字节流、`0` 堆分配 Rust 引擎、Watchdog 自愈及 `<QIBBBB` `.bin/.idx/.loss_mask.bin` 数据契约（被 v6 100% 沿用） |
 | **v3.3 Flat** *(✅ 已归档)* | 静态网格 `S+1` 垃圾槽 + 双收缩载体 + 局部 `W=128` + 加性死区插件契约 | 确立了 `S+1` 零溢出静态编译、加性死区插件 `0.0` 漂移原理与 Python ↔ `dcpa-core-rs` 双栈 `< 1e-5` 对齐范式 |
 | **v5 Minimal / Surprise** *(✅ 已结项)* | 砍掉 90% 串行复杂度 → `LocalByteCodec + 3:1 GatedDeltaNet/SWA + DecoupledMoE + Unified Surprise` | 4 路同参消融证实**统一因果反射惊奇度**相对固定 6B 与 H-Net 全面 Pareto 占优（`-0.0469 / -0.0558 bpb` 且压缩率更高）；并行验证了开源强基座嫁接（MOHAWK 蒸馏 + MoE Upcycling）可行性 |
-| **v6 Brain** *(🔄 **当前主线**)* | **True Ouro Full-BPTT 循环深度 × 中点 `EpisodicSlotBank` × 统一惊奇度 × 零同步 MoE × Milestone 2 离线睡眠** | **M1**（53M 消融双杀 `8L Flat` 与 `4L+Ep+4L`）与 **M2**（白化 LDA + 双精度硬死区睡眠插件）已落地；当前主力推进 **`v6_200m`（45 GB 语料）** 全量训练 |
+| **v6 Brain** *(🔄 **当前主线**)* | **True Ouro Full-BPTT 循环深度 × 中点 `EpisodicSlotBank` × 统一惊奇度 × 零同步 MoE × Milestone 2 离线睡眠 × 开源强基座 T0 嫁接** | **M1/M2** 结项；**`v6_200m`** 320k 步预训练完训（`val_bpb=0.9474`）；**`DCPA × Qwen3.5-4B` T0 全家桶**单卡 L4 全链路实证通过（详见 [QWEN35_4B_T0_EXPERIMENT_REPORT.md](QWEN35_4B_T0_EXPERIMENT_REPORT.md)） |
 
 ### DCPA v6 三条第一性原理铁律
 1. **三轴动态变频（*Surprise Is All You Need*）**：用一条严格因果且 `detach` 的香农反射惊奇度信号 $s_t$（叠加深层循环变化率 `churn_z`）作为总触发器，在**时间轴**（~6× 字节跳步）、**宽度轴**（MoE 软斜坡升档 + 死区插件按需唤醒）和**深度轴**（Ouro `R=1..4` + `--auto-ponder` 睿频）同步动态分配算力。
@@ -26,11 +26,17 @@
 * **M1（核心架构与零同步工程 ✅）**：`0` 定制 Triton Kernel（SM80+ `(E+1)` 垃圾组 `F.grouped_mm` 根治尾 NaN；非 SM80 走 Time-Major 因果静态桶 `bmm`，实测 `drop = 0.000`）；全链路批训练 ↔ $O(1)$ 流式推理 `< 1e-4` 等价、多文档零泄漏。53.1M / 5k 步 2×T4 同台消融：`v6_48m` 达到 **`val_bpb = 1.5389`**（双杀 `8L Flat 1.5431` 与 `4L+Ep+4L 1.5496`），思考深度严格单调（`R1=1.5532 → R2=1.5426 → R3=1.5394 → R4=1.5389`），超窗（`> W=128`）冲突覆写探针 **`val_ep_ow_bpb = 0.7367`**（Flat 为 `6.0597`）。
 * **M2（离线睡眠巩固与零漂移插件 ✅）**：[sleep_v6.py](../dcpa-train-py/dcpa/sleep_v6.py) + [train_sleep_plugin_v6.py](../train/train_sleep_plugin_v6.py) 打通「清醒 4 MB 高惊奇 `SleepReplayRing` 捕获 → 100% 冻结基座 → 跨全层/多深度白化 LDA 原型校准 → AMP+FP32 双精度硬锁 $\tau$ → Locked-$\tau$ 精修 → 单文件原子热替换」，Gate 5 验收严格 `0.0` 锚点漂移（`< 1e-6`）且清空 `EpisodicSlotBank` 后保留 Night-1 + Night-2 记忆。
 
-### 当前主线与 4 项先行硬验证大考（M3：在全面扩张生态前先拿铁证）
-当前主力运行 **`v6_200m`**（`210.2M` 总参 / `64.2M` 单步激活，`80k` 步 ≈ `21 GB` 纯英文 + 形式逻辑 + Python 语料流，`45 GB` 语料库）。完训后按顺序打通 4 项硬验收：
+### 1.2 开源强基座嫁接实证（`DCPA × Qwen3.5-4B` T0 全家桶 ✅，详见 [QWEN35_4B_T0_EXPERIMENT_REPORT.md](QWEN35_4B_T0_EXPERIMENT_REPORT.md)）
+在单卡 Colab **L4 (24 GB)** 上，对 **100% 冻结**的 `Qwen/Qwen3.5-4B`（3:1 Gated DeltaNet + QSA，32L，`D=2560`）完整跑通 DCPA T0 全部 4 项支柱并同步成品至 `zniverse/dcpa`：
+* **垂类零漂移插件（`medical_expert`, 125.9M, 400+80 步 `lr=1e-3` 余弦退火）**：留出验证集 `val_nll` **`2.4247 → 2.0159`（`+0.4088` nats）**，客观临床 MCQA（60 题）**`33.3% → 41.7%`（+8.3 pp / +25% 相对提分）**；通用锚点 `anchor_max_logit_drift = 0.0`；边界探针「医学味 Python 编程题」`0.7899519883039343 → 0.7899519883039343`（**16 位小数 bit-exact 零干扰**）。
+* **个人离线睡眠与双插件正交热插拔（`personal_sleep` + `medical_expert` 并发挂载）**：私人暗号从盲测 `89 BPM (+1.2σ)` 思考卡死变为热挂后 `66 BPM (-0.1σ)` 直出 `PROJECT-FALCON-5183 / 9443`（**Kahneman System-2 → System-1 睡眠直觉编译实证**）；双插件同台严格正交（医学题 `0.272` / 私人暗号 `0.000 vs 0.386` / Python 编程 `0.000 vs 0.000`）。
+* **严格 $O(1)$ 显存 50K 压测 + 0-VRAM Sidecar 冲突覆写**：流式吞入 **`2,078 → 50,046 tokens`**（28.3 s），GPU 显存全程死锁 **`8.478 GB`（漂移 `+0.0000 GB`）**；0-VRAM SQLite-FTS5 Sidecar **`0.32–0.48 ms` / `0 B` 显存** 精准完成远距召回、最新指令覆写（`QEN-TOR-7741` / `DRA-VEN-8892`）与未提及字段诚实拒答；同时经由 Glass-Box 反事实因果敲除（`因果KL`）确立了「Sidecar 精准命中时屏蔽合成训练神经槽残差、防数字偏置」的冻结嫁接铁律。
+
+### 原生纯血基线进展与先行硬验证大考（M3）
+原生 **`v6_200m`**（`210.2M` 总参 / `64.2M` 单步激活）已完成 `320k` 步全量预训练（**`val_bpb = 0.9474`**，思考深度单调 `R1=0.9946 → R2=0.9618 → R3=0.9508 → R4=0.9474`）及 `sft_200m_en` + 0-VRAM `ZeroVramEpisodicArchive` 集成验证；同时已将 7 项 500M 预备升级（`W=256`、`R=[4,6]`、`ep_write_threshold=0.25`、`val_ep_chat_bpb` 等）合入主干。后续大考清单：
 * [ ] **M3.1 Iso-Wallclock 同墙钟算力对照**：在相同训练墙钟时间下（将 `v6_48m_flat_ep` 多跑约 `1.7×` 步数，并拉入同算力标准 BPE Transformer 基线），与 `v6_48m`（`R=4` Full-BPTT）对比 `val_bpb` 与推理准确率，量化循环深度的净算力回报。
-* [ ] **M3.2 `v6_200m` 医学垂直 MoE 插件 PoC 盲测**：给 `--mode domain` 放开当前 8-batch 上限并接入独立验证集，以 `50–200 MB` 临床医学/药理语料（如 MedQA Textbooks + PubMedQA）训出 `E_p=4, H_p=512`（`~85 MB` BF16）的 `medical.dcpa_expert.safetensors`；严格对比未见 `med_val_bpb`、医学选择题准确率、原有 Python/逻辑 `0.0` 漂移（对照常规 LoRA 微调遗忘）以及「含医学词汇的 Python 编程题」跨界防误伤表现。
-* [ ] **M3.3 非模板自然语言长程回忆与覆写评测**：脱离 `[MEM] / [UPDATE] / [QUERY]` 合成模板，在真实多轮对话的同义改写、隐式指代、密集实体更新场景下验证 `EpisodicSlotBank`（`sim ≥ 0.82`、`C_ep=64 Top-2`）的真实召回与覆写鲁棒性。
+* [x] **M3.2 医学垂直 MoE 插件 PoC 盲测** *(已在 `Qwen3.5-4B` T0 嫁接线上完整验收：`val_nll +0.4088`、MCQA `33.3% → 41.7%`、`0.0` 锚点漂移、16 位边界 Python 零干扰；待 `v6_500m+` 原生基座同步复测)*。
+* [x] **M3.3 非模板自然语言长程回忆与覆写评测** *(已完成 6 族自然多轮/Slack 覆写 + 50K tokens `+0.0000 GB` O(1) 压测与 0-VRAM Sidecar 精确覆写闭环)*。
 * [ ] **M3.4 多夜睡眠容量压测**：向 `SleepReplayRing` 连续注入 `50–100` 条异质事实（`10+ Nights` 连续压实）并用跨措辞问法评测，定位单级白化 LDA + 硬锁 $\tau$ 在「严格 `0.0` 漂移 vs 开放域泛化召回」间的容量拐点。
 
 ---
@@ -175,8 +181,8 @@
 | **M0** | **v1–v5 架构演化与统一惊奇度验证** | 跑通字节流、静态网格、`0.0` 漂移插件原理，并经 4 路消融证实统一反射惊奇度 Pareto 占优 | ✅ 已结项归档 |
 | **M1** | **v6 Brain 核心架构落地** | True Ouro Full-BPTT + 中点 `EpisodicSlotBank` + 零同步 MoE（`0` Triton Kernel）；53M 消融双杀 `8L Flat` 与 `4L+Ep+4L` | ✅ 已完成 |
 | **M2** | **v6 Milestone 2 离线睡眠巩固闭环** | `dcpa/sleep_v6.py` + `chat_v6.py` 清醒捕获→离线睡眠→单文件多夜压实，Gate 5 严格 `0.0` 漂移 + 清空情景库召回 | ✅ 已完成 |
-| **M3** | **`v6_200m` 完训与 4 项硬验证大考** | 完成 `v6_200m`（45 GB 语料）训练；打通 **Iso-Wallclock 对照**、**医学 MoE 插件 PoC 盲测**、非模板长程覆写与多夜睡眠压测 | 🔄 **当前主线** |
-| **M4** | **真稀疏插件 + SDK v0.1 + 玻璃箱 Heartbeat 原型** | `moe.py` 插件分支改为真稀疏 `F.grouped_mm`；发布 `dcpa-plugin-sdk v0.1` CLI/API；落地 `GlassBoxTraceEvent` + Heartbeat & 翻书溯源 UI 原型（可选在开源强基座验证生态产品力） | ⏳ 下一阶段 |
+| **M3** | **`v6_200m` 完训 + `Qwen3.5-4B` T0 全家桶实证** | 完成 `v6_200m` 320k 步预训练（`val_bpb=0.9474`）；在 `Qwen3.5-4B` 冻结基座打通 **医学插件（MCQA `+8.3%` / `0.0` 漂移）**、双插件正交热插拔、**50K `+0.0000 GB` O(1) 压测** 与 0-VRAM Sidecar 覆写；剩余 M3.1 Iso-Wallclock 与 M3.4 多夜容量拐点 | 🔄 **核心大考已突破** |
+| **M4** | **真稀疏插件 + SDK v0.1 + 玻璃箱 Heartbeat 原型** | 真稀疏死区插件、0-VRAM Sidecar 与 Glass-Box Heartbeat HTML/CLI 原型已在 `qwen4_graft.py` + `scripts/chat_qwen4_graft.py` 跑通；下一步补齐原生 `moe.py` `F.grouped_mm` 与 `dcpa-plugin-sdk v0.1` CLI/API | 🔄 **原型已落地** |
 | **M5** | **v6 原生定制训练法 + `500M / 1.5B` 本地基座 + 视觉前端** | 落地渐进 `R=1→2→4→(4,6)` 训练法与五大 Surprise/多跳靶向数据工坊；训出桌面级 LTS 基座 `v6_1.5b`（GQA SWA）；接入冻结 `SigLIP-2` + 视觉插件 | ⏳ 规划完成 |
 | **M6** | **云端高并发 Serving + GB 级插件 + SDK v1.0 + Rust v6** | 落地边界稀疏合批 + CUDA Graph + 请求级多租户插件路由；升级「两级门控」支持 `500 MB–4 GB` 行业超级插件与 Q4/FP8 导出；迁通 `dcpa-core-rs` v6 与类 Codex 端云一体 App | ⏳ 中期目标 |
 | **M7** | **平台旗舰基座（`7B → 32B`）与 Pluggable MoE 生态发布** | 推出分档 Reasoning OS 旗舰基座（`Edge / Pro / Ultra`）、跨档位自动插件重编译（Cross-Tier Compiler）、开源插件市场与完整玻璃箱 AI Safety 审计体系 | ⏳ 远期愿景 |

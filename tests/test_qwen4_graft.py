@@ -1338,6 +1338,72 @@ def test_centered_h_mid_early_stop_cpu_semantic_index_and_hybrid_ranking() -> No
     assert _answer_uses_sidecar("Which shelf?", "Shelf B4.", [{"text": "It sleeps inside an empty Matcha tin on shelf B4.", "overlap": 0}]) is True
 
 
+def test_multi_turn_o1_l1_window_and_auto_l3_spillover() -> None:
+    """Verify multi-turn O(1) hierarchy: L1 sliding window -> automatic L3 0-VRAM spill-over -> L3 recall + single-turn isolation."""
+    torch.manual_seed(55)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8).eval()
+    tok = _ByteStubTokenizer()
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base, enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=8, swa_window_cap=128
+    )
+
+    # 1. `format_qwen4_chat_prompt` includes multi-turn history cleanly
+    fmt_p, fmt_tag = format_qwen4_chat_prompt(
+        tok,
+        "How old am I?",
+        history=[("I am 32 years old and live in Hong Kong.", "Got it, you are 32.")],
+    )
+    assert fmt_tag == "legacy_user_assistant"
+    assert "I am 32 years old" in fmt_p and "How old am I?" in fmt_p
+
+    # 2. Multi-turn O(1) session with `l1_window_turns=2`
+    sess = GlassBoxSession(
+        wrapper,
+        tok,
+        enable_sidecar_recall=True,
+        enable_semantic_index=True,
+        multi_turn=True,
+        l1_window_turns=2,
+    )
+    # Turn 1: stays inside L1 (L3 archive = 0)
+    sess.generate_with_glassbox("My birthday is October 14 and my lucky badge is RUBY-73.", max_new_tokens=6, apply_chat_template=True, use_bf16=False)
+    assert len(sess.chat_history) == 1
+    assert sess.archive.stats()["entries"] == 0
+    assert sess.last_generation_meta["l1_spilled_sources"] == []
+
+    # Turn 2: fills L1 to 2/2 (still no L3 spill!)
+    sess.generate_with_glassbox("Today is sunny and mild.", max_new_tokens=6, apply_chat_template=True, use_bf16=False)
+    assert len(sess.chat_history) == 2
+    assert sess.archive.stats()["entries"] == 0
+
+    # Turn 3: L1 overflows -> Turn 1 AUTOMATICALLY spills into L3 0-VRAM CPU Archive (`ChatTurn_#1`)!
+    r3, ev3 = sess.generate_with_glassbox("Tell me a joke about trains.", max_new_tokens=6, apply_chat_template=True, use_bf16=False)
+    assert len(sess.chat_history) == 2  # L1 strictly capped at 2 turns!
+    assert sess.last_generation_meta["l1_spilled_sources"] == ["ChatTurn_#1"]
+    assert sess.archive.stats()["entries"] == 1
+    assert len(sess._cpu_vecs_fp16) == 1
+    html_spill = render_glassbox_html("Tell me a joke about trains.", r3, ev3, diagnostic=sess.last_generation_meta)
+    assert "L1 滑动窗口自动溢流归档" in html_spill and "ChatTurn_#1" in html_spill
+
+    # Turn 4: ask about Turn 1 (`RUBY-73` / `lucky badge`) -> L3 automatically pages `ChatTurn_#1` back into L1!
+    sess.generate_with_glassbox("What is my lucky badge?", max_new_tokens=6, apply_chat_template=True, use_bf16=False)
+    hits_l3 = sess.last_generation_meta["sidecar_hits"]
+    assert len(hits_l3) >= 1 and hits_l3[0]["source"] == "ChatTurn_#1" and "RUBY-73" in hits_l3[0]["text"]
+
+    # 3. Switching to Single-Turn Mode (`multi_turn=False`) isolates turn and does NOT mutate `chat_history`
+    hist_before = list(sess.chat_history)
+    sess.generate_with_glassbox("Standalone single-turn probe.", max_new_tokens=6, apply_chat_template=True, use_bf16=False, multi_turn=False)
+    assert sess.chat_history == hist_before
+    assert sess.last_generation_meta["multi_turn"] is False
+    assert sess.last_generation_meta["l1_active_turns"] == 0
+
+    # 4. `reset_episodic_memory()` wipes L1 chat_history + L2 ep_state + L3 archive + CPU vectors cleanly
+    sess.reset_episodic_memory()
+    assert sess.chat_history == [] and sess._turn_counter == 0
+    assert sess.archive.stats()["entries"] == 0 and len(sess._cpu_vecs_fp16) == 0
+
+
+
 
 
 

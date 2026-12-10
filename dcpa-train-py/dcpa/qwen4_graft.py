@@ -2771,8 +2771,9 @@ def format_qwen4_chat_prompt(
     enable_thinking: bool = False,
     system_prompt: Optional[str] = None,
     force_legacy: bool = False,
+    history: Optional[Sequence[tuple[str, str]]] = None,
 ) -> tuple[str, str]:
-    """Format a user prompt with the tokenizer's native chat template (non-thinking ChatML on Qwen3/3.5/4).
+    """Format a user prompt (plus optional L1 multi-turn history) with the tokenizer's native chat template.
 
     Returns `(formatted_prompt, prompt_format_tag)` so training (`tokenize_qa_batches`), plugin
     safetensors metadata, and `GlassBoxSession` inference stay 100% token-for-token aligned:
@@ -2784,10 +2785,15 @@ def format_qwen4_chat_prompt(
     p_clean = str(prompt).strip()
     if not p_clean:
         return "", "raw"
+    hist_pairs = [(str(u).strip(), str(a).strip()) for u, a in (history or ()) if str(u).strip()]
     if not force_legacy and hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
         messages: list[dict[str, str]] = []
         if system_prompt and str(system_prompt).strip():
             messages.append({"role": "system", "content": str(system_prompt).strip()})
+        for u_h, a_h in hist_pairs:
+            messages.append({"role": "user", "content": u_h})
+            if a_h:
+                messages.append({"role": "assistant", "content": a_h})
         messages.append({"role": "user", "content": p_clean})
         try:
             txt = tokenizer.apply_chat_template(
@@ -2809,6 +2815,9 @@ def format_qwen4_chat_prompt(
                 pass
         except Exception:
             pass
+    if hist_pairs:
+        hist_txt = "\n".join(f"User: {u_h}\nAssistant: {a_h}" for u_h, a_h in hist_pairs)
+        return f"{hist_txt}\nUser: {p_clean}\nAssistant: ", "legacy_user_assistant"
     return f"User: {p_clean}\nAssistant: ", "legacy_user_assistant"
 
 
@@ -3406,6 +3415,8 @@ class GlassBoxSession:
         sleep_ring: Optional[Qwen4SleepReplayRing] = None,
         auto_capture_sleep: bool = True,
         sleep_capture_z_threshold: float = 1.6,
+        multi_turn: bool = False,
+        l1_window_turns: int = 4,
     ) -> None:
         self.wrapper = wrapper
         self.tokenizer = tokenizer
@@ -3441,6 +3452,10 @@ class GlassBoxSession:
         self.sleep_ring: Optional[Qwen4SleepReplayRing] = sleep_ring
         self.auto_capture_sleep: bool = bool(auto_capture_sleep)
         self.sleep_capture_z_threshold: float = float(sleep_capture_z_threshold)
+        self.multi_turn: bool = bool(multi_turn)
+        self.l1_window_turns: int = max(1, int(l1_window_turns))
+        self.chat_history: list[tuple[int, str, str]] = []  # Active L1 sliding window: [(turn_num, user, assistant)]
+        self._turn_counter: int = 0
         self.last_turn: Optional[tuple[str, str, float]] = None
         self.total_tokens_seen: int = 0
         self.last_generation_meta: dict[str, Any] = {}
@@ -3471,7 +3486,27 @@ class GlassBoxSession:
         self._cpu_vecs_fp16.clear()
         self._cpu_vec_zh_alpha.clear()
         self._cpu_vec_texts.clear()
+        self.chat_history.clear()
+        self._turn_counter = 0
         self.total_tokens_seen = 0
+
+    @staticmethod
+    def _format_spilled_turn(user_text: str, assistant_text: str) -> str:
+        """Format an evicted L1 dialogue turn into a concise <=380-char episode for L3 0-VRAM CPU archiving."""
+        u = str(user_text).strip()
+        a = _strip_think_tags(str(assistant_text)).strip()
+        if not u:
+            return ""
+        a_low = a.lower()
+        skip_a = (
+            not a
+            or "```" in a
+            or _is_repetitive_garbage(a)
+            or any(m in a_low for m in _REFUSAL_MARKERS)
+        )
+        if skip_a:
+            return f"User: {u[:340]}"
+        return f"User: {u[:210]} | Assistant: {a[:140]}"
 
     @staticmethod
     def _pool_midpoint_hidden(h_mid: torch.Tensor) -> torch.Tensor:
@@ -3849,9 +3884,15 @@ class GlassBoxSession:
         min_new_tokens: int = 0,
         use_sidecar_recall: Optional[bool] = None,
         sidecar_top_k: int = 2,
+        multi_turn: Optional[bool] = None,
     ) -> tuple[str, list[GlassBoxStepEvent]]:
         """Generate a response while recording mechanistically faithful Glass-Box Heartbeat telemetry."""
         ref_dev = self.wrapper._layer_device(self.wrapper.info.plugin_layer_indices[0])
+        eff_multi_turn = self.multi_turn if multi_turn is None else bool(multi_turn)
+        eff_l1_turns = max(1, int(self.l1_window_turns))
+        active_history: list[tuple[str, str]] = (
+            [(u, a) for _, u, a in self.chat_history[-eff_l1_turns:]] if eff_multi_turn else []
+        )
 
         # Optional 0-VRAM Sidecar Exact Recall (injects only top-k winning spans into O(1) SWA window)
         sidecar_hits: list[dict[str, Any]] = []
@@ -3925,6 +3966,7 @@ class GlassBoxSession:
                 enable_thinking=enable_thinking,
                 system_prompt=system_prompt,
                 force_legacy=force_legacy_prompt,
+                history=active_history,
             )
             eff_stop_strings: tuple[str, ...] = (
                 tuple(stop_strings)
@@ -3945,6 +3987,8 @@ class GlassBoxSession:
                 enc = self.tokenizer(model_prompt, return_tensors="pt")
 
         cur_ids = enc["input_ids"].to(ref_dev)
+        if self.wrapper.swa_window_cap is not None and int(cur_ids.shape[1]) > int(self.wrapper.swa_window_cap):
+            cur_ids = cur_ids[:, -int(self.wrapper.swa_window_cap) :].contiguous()
         stop_ids = collect_stop_token_ids(self.tokenizer, self.wrapper.base_model)
         cache_kw_name = getattr(self.wrapper, "_cache_kwarg_name", "past_key_values")
 
@@ -4137,6 +4181,21 @@ class GlassBoxSession:
                     )
                     sleep_captured_reason = f"high_surprise (+{peak_z:.1f}σ)"
 
+        # Multi-turn O(1) L1 sliding window + automatic L3 0-VRAM CPU spill-over archiving!
+        l1_spilled_sources: list[str] = []
+        if eff_multi_turn:
+            self._turn_counter += 1
+            clean_hist_ans = _strip_think_tags(final_text).strip()
+            self.chat_history.append((self._turn_counter, prompt.strip(), clean_hist_ans[:600]))
+            self.total_tokens_seen += int(cur_ids.shape[1]) + len(gen_ids)
+            while len(self.chat_history) > eff_l1_turns:
+                old_num, old_u, old_a = self.chat_history.pop(0)
+                spill_src = f"ChatTurn_#{old_num}"
+                spill_txt = self._format_spilled_turn(old_u, old_a)
+                if spill_txt and self.archive is not None:
+                    self._index_into_zero_vram_archive(spill_txt, source_label=spill_src, use_bf16=use_bf16)
+                    l1_spilled_sources.append(spill_src)
+
         self.last_generation_meta = {
             "prompt_format": prompt_fmt,
             "stop_reason": stop_reason,
@@ -4146,6 +4205,10 @@ class GlassBoxSession:
             "sidecar_hits": sidecar_hits,
             "sidecar_lookup_ms": round(float(sidecar_ms), 3),
             "sleep_captured": sleep_captured_reason,
+            "multi_turn": eff_multi_turn,
+            "l1_active_turns": len(self.chat_history) if eff_multi_turn else 0,
+            "l1_window_turns": eff_l1_turns,
+            "l1_spilled_sources": l1_spilled_sources,
         }
         return final_text, events
 
@@ -4263,6 +4326,14 @@ def render_glassbox_html(
             f'— 待夜间点击「立即离线睡眠」沉淀进零漂移插件</div>'
         )
 
+    spill_html = ""
+    if diagnostic and diagnostic.get("l1_spilled_sources"):
+        sp_s = ", ".join(str(x) for x in diagnostic["l1_spilled_sources"])
+        spill_html = (
+            f'<div style="margin-top:6px;padding:4px 10px;border-radius:6px;background:#f0fdfa;border:1px solid #99f6e4;'
+            f'font-size:12px;color:#115e59;">📤 <b>L1 滑动窗口自动溢流归档</b>：<code>{_html.escape(sp_s)}</code> 已移入 L3 0-VRAM CPU 语义档案（GPU 显存恒定 O(1)）</div>'
+        )
+
     return f"""
     <div style="font-family:ui-sans-serif,system-ui,sans-serif;border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;background:#ffffff;color:#111827;max-width:780px;margin:8px 0;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:13px;">
@@ -4276,6 +4347,7 @@ def render_glassbox_html(
       <div style="margin-top:4px;font-size:13.5px;line-height:1.6;white-space:pre-wrap;"><b>答：</b>{"".join(tok_spans)}</div>
       <div style="margin-top:8px;">{plug_badges}</div>
       {sleep_cap_html}
+      {spill_html}
       {sidecar_html}
       {cite_html}
     </div>

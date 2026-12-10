@@ -2835,6 +2835,438 @@ def collect_stop_token_ids(tokenizer: Any, base_model: Optional[nn.Module] = Non
     return stop_ids
 
 
+@dataclass
+class Qwen4SleepEpisode:
+    """Single daytime episode queued in `Qwen4SleepReplayRing` for offline sleep consolidation."""
+
+    episode_id: str
+    prompt: str
+    response: str
+    peak_surprise_z: float = 0.0
+    reason: str = "pinned"  # "sidecar_grounded" | "high_surprise" | "pinned" | "teaching_qa"
+    pinned: bool = False
+    consolidated: bool = False
+    night_id: int = 0
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Qwen4SleepEpisode":
+        return cls(
+            episode_id=str(d["episode_id"]),
+            prompt=str(d["prompt"]),
+            response=str(d["response"]),
+            peak_surprise_z=float(d.get("peak_surprise_z", 0.0)),
+            reason=str(d.get("reason", "pinned")),
+            pinned=bool(d.get("pinned", False)),
+            consolidated=bool(d.get("consolidated", False)),
+            night_id=int(d.get("night_id", 0)),
+            created_at=float(d.get("created_at", 0.0)),
+        )
+
+
+def _strip_think_tags(text: str) -> str:
+    """Remove `<think>...</think>` blocks so sleep compiles clean System-1 answers, not chain-of-thought."""
+    s = str(text or "").strip()
+    while "<think>" in s and "</think>" in s:
+        a = s.find("<think>")
+        b = s.find("</think>", a)
+        if b < 0:
+            break
+        s = (s[:a] + s[b + len("</think>") :]).strip()
+    if s.startswith("<think>"):
+        return ""
+    return s.strip()
+
+
+_REFUSAL_MARKERS: tuple[str, ...] = (
+    "i cannot provide",
+    "i do not have access",
+    "i don't have access",
+    "do not mention",
+    "no information regarding",
+    "cannot confirm",
+    "i am an ai assistant",
+    "as an ai",
+)
+
+
+class Qwen4SleepReplayRing:
+    """Persistent Daytime Capture -> Nighttime Multi-Night Compaction Ring for Qwen3.5/Qwen4 Grafting."""
+
+    def __init__(self, ring_path: Optional[str | Path] = None, *, max_episodes: int = 128) -> None:
+        self.ring_path: Optional[Path] = Path(ring_path) if ring_path is not None else None
+        self.max_episodes = max(4, int(max_episodes))
+        self.episodes: list[Qwen4SleepEpisode] = []
+        self.nights_completed: int = 0
+        if self.ring_path is not None and self.ring_path.is_file():
+            self._load()
+
+    def _load(self) -> None:
+        assert self.ring_path is not None
+        loaded: list[Qwen4SleepEpisode] = []
+        max_night = 0
+        with self.ring_path.open("r", encoding="utf-8", newline="\n") as f:
+            for ln in f:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    ep = Qwen4SleepEpisode.from_dict(json.loads(s))
+                    loaded.append(ep)
+                    if ep.night_id > max_night:
+                        max_night = ep.night_id
+                except Exception:
+                    continue
+        self.episodes = loaded[-self.max_episodes :]
+        self.nights_completed = max_night
+
+    def _save(self) -> None:
+        if self.ring_path is None:
+            return
+        lines = [
+            json.dumps(ep.to_dict(), ensure_ascii=False, separators=(",", ":"))
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+            for ep in self.episodes
+        ]
+        atomic_write_text("\n".join(lines) + ("\n" if lines else ""), self.ring_path)
+
+    @staticmethod
+    def make_episode_id(prompt: str) -> str:
+        norm = " ".join(str(prompt).strip().lower().split())
+        return hashlib.blake2b(norm.encode("utf-8", errors="ignore"), digest_size=6).hexdigest()
+
+    def add_episode(
+        self,
+        prompt: str,
+        response: str,
+        *,
+        peak_surprise_z: float = 0.0,
+        reason: str = "pinned",
+        pinned: bool = False,
+    ) -> Optional[Qwen4SleepEpisode]:
+        p_c = str(prompt).strip()
+        r_c = _strip_think_tags(response)
+        if not p_c or not r_c:
+            return None
+        eid = self.make_episode_id(p_c)
+        ep = Qwen4SleepEpisode(
+            episode_id=eid,
+            prompt=p_c,
+            response=r_c,
+            peak_surprise_z=float(peak_surprise_z),
+            reason=str(reason),
+            pinned=bool(pinned),
+            consolidated=False,
+            night_id=self.nights_completed,
+            created_at=time.time(),
+        )
+        # Overwrite any existing episode for the exact same prompt so updated facts cleanly supersede stale ones
+        for i, prev in enumerate(self.episodes):
+            if prev.episode_id == eid:
+                ep.pinned = bool(ep.pinned or prev.pinned)
+                self.episodes[i] = ep
+                self._save()
+                return ep
+        self.episodes.append(ep)
+        while len(self.episodes) > self.max_episodes:
+            evict_i = next((i for i, x in enumerate(self.episodes) if not x.pinned and x.consolidated), None)
+            if evict_i is None:
+                evict_i = next((i for i, x in enumerate(self.episodes) if not x.pinned), 0)
+            self.episodes.pop(evict_i)
+        self._save()
+        return ep
+
+    def select_for_compaction(self, max_episodes: int = 48) -> list[Qwen4SleepEpisode]:
+        """Return ALL unconsolidated episodes + prior consolidated episodes for anti-forgetting multi-night compaction."""
+        pending = [e for e in self.episodes if not e.consolidated]
+        prior = [e for e in self.episodes if e.consolidated]
+        # Keep all pinned + newest episodes within cap
+        prior.sort(key=lambda e: (1 if e.pinned else 0, e.night_id, e.created_at), reverse=True)
+        chosen = pending + prior[: max(0, int(max_episodes) - len(pending))]
+        return chosen
+
+    def mark_consolidated(self, episode_ids: Sequence[str]) -> int:
+        id_set = set(episode_ids)
+        self.nights_completed += 1
+        n_marked = 0
+        for ep in self.episodes:
+            if ep.episode_id in id_set:
+                ep.consolidated = True
+                ep.night_id = self.nights_completed
+                n_marked += 1
+        self._save()
+        return n_marked
+
+    def clear(self) -> None:
+        self.episodes.clear()
+        self.nights_completed = 0
+        self._save()
+
+    def stats(self) -> dict[str, Any]:
+        n_pend = sum(1 for e in self.episodes if not e.consolidated)
+        n_cons = sum(1 for e in self.episodes if e.consolidated)
+        n_pin = sum(1 for e in self.episodes if e.pinned)
+        return {
+            "total": len(self.episodes),
+            "pending": n_pend,
+            "consolidated": n_cons,
+            "pinned": n_pin,
+            "nights_completed": self.nights_completed,
+            "ring_path": str(self.ring_path) if self.ring_path is not None else None,
+        }
+
+
+_BUILTIN_SLEEP_ANCHORS: tuple[dict[str, str], ...] = (
+    {
+        "prompt": "Write a clean Python function to merge overlapping intervals.",
+        "response": (
+            "def merge_intervals(intervals):\n"
+            "    if not intervals:\n"
+            "        return []\n"
+            "    intervals.sort(key=lambda x: x[0])\n"
+            "    merged = [intervals[0]]\n"
+            "    for s, e in intervals[1:]:\n"
+            "        if s <= merged[-1][1]:\n"
+            "            merged[-1][1] = max(merged[-1][1], e)\n"
+            "        else:\n"
+            "            merged.append([s, e])\n"
+            "    return merged"
+        ),
+    },
+    {
+        "prompt": "Write a SQL query to find the top 3 customers by total spend.",
+        "response": "SELECT customer_id, SUM(amount) AS total_spend FROM orders GROUP BY customer_id ORDER BY total_spend DESC LIMIT 3;",
+    },
+    {
+        "prompt": "Explain binary search time complexity on a sorted array of N elements.",
+        "response": "Binary search halves the remaining interval on each step, running in O(log N) worst-case time and O(1) extra space.",
+    },
+    {
+        "prompt": "What is the quorum size for a 5-node Raft consensus cluster?",
+        "response": "For N = 5 nodes, the majority quorum is floor(5/2) + 1 = 3 healthy nodes.",
+    },
+    {
+        "prompt": "How do you avoid mutable default argument bugs in Python?",
+        "response": "Use None as the default value and allocate a fresh list or dict inside the function body when the parameter is None.",
+    },
+    {
+        "prompt": "Why does TCP slow start double the congestion window per RTT?",
+        "response": "Exponential growth rapidly probes available link bandwidth until hitting ssthresh or observing packet loss.",
+    },
+)
+
+
+def _tokenize_qwen4_qa_rows(
+    rows: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    *,
+    batch_size: int = 2,
+    max_seq_len: int = 384,
+    max_batches: Optional[int] = None,
+    force_legacy_prompt: bool = False,
+) -> tuple[list[dict[str, torch.Tensor]], str]:
+    """Self-contained QA batch builder for in-session sleep consolidation (matches `train_qwen4_t0.py`)."""
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "eos_token_id", 0) or 0
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos_id, (list, tuple)):
+        eos_id = eos_id[0] if eos_id else None
+    _, fmt_tag = format_qwen4_chat_prompt(tokenizer, "probe", enable_thinking=False, force_legacy=force_legacy_prompt)
+
+    encoded: list[tuple[list[int], list[float]]] = []
+    for r in rows:
+        p = str(r.get("prompt", "")).strip()
+        resp = str(r.get("response", "")).strip()
+        if not resp:
+            continue
+        p_txt, _ = format_qwen4_chat_prompt(tokenizer, p, enable_thinking=False, force_legacy=force_legacy_prompt)
+        p_ids = tokenizer(p_txt, add_special_tokens=False)["input_ids"] if p_txt else []
+        r_ids = tokenizer(resp, add_special_tokens=False)["input_ids"]
+        if eos_id is not None:
+            r_ids = r_ids + [int(eos_id)]
+        if len(p_ids) + len(r_ids) > max_seq_len:
+            keep_r = min(len(r_ids), max(32, max_seq_len // 2))
+            r_ids = r_ids[:keep_r]
+            keep_p = max(0, max_seq_len - len(r_ids))
+            p_ids = p_ids[-keep_p:] if keep_p > 0 else []
+        full_ids = p_ids + r_ids
+        if len(full_ids) < 2:
+            continue
+        mask = ([0.0] * len(p_ids) + [1.0] * len(r_ids)) if p_ids else ([1.0] * len(full_ids))
+        encoded.append((full_ids, mask))
+
+    batches: list[dict[str, torch.Tensor]] = []
+    bs = max(1, int(batch_size))
+    for i in range(0, len(encoded), bs):
+        if max_batches is not None and len(batches) >= int(max_batches):
+            break
+        chunk = encoded[i : i + bs]
+        max_l = max(len(ids) for ids, _ in chunk)
+        ids_t = torch.full((len(chunk), max_l), int(pad_id), dtype=torch.long)
+        am_t = torch.zeros((len(chunk), max_l), dtype=torch.long)
+        lm_t = torch.zeros((len(chunk), max_l), dtype=torch.float32)
+        for b_i, (ids, msk) in enumerate(chunk):
+            L = len(ids)
+            ids_t[b_i, :L] = torch.tensor(ids, dtype=torch.long)
+            am_t[b_i, :L] = 1
+            lm_t[b_i, :L] = torch.tensor(msk, dtype=torch.float32)
+        batches.append({"input_ids": ids_t, "attention_mask": am_t, "loss_mask": lm_t})
+    return batches, fmt_tag
+
+
+def consolidate_qwen4_sleep_ring(
+    session: "GlassBoxSession",
+    *,
+    pack_id: str = "personal_sleep",
+    out_plugin: Optional[str | Path] = None,
+    anchors_jsonl: Optional[str | Path] = None,
+    anchor_batches_limit: int = 8,
+    steps: int = 60,
+    polish_steps: int = 20,
+    experts_per_layer: int = 2,
+    hidden_dim: int = 256,
+    lr: float = 3e-3,
+    batch_size: int = 2,
+    max_seq_len: int = 384,
+    safety_margin: float = 0.025,
+    clear_short_term_memory: bool = True,
+    use_bf16: Optional[bool] = None,
+    log_every: int = 20,
+) -> tuple[Optional[Qwen4PluginPack], dict[str, Any]]:
+    """Run in-session Milestone 2 offline sleep consolidation on `session.sleep_ring`!
+
+    Reuses the already-loaded frozen `session.wrapper` (zero duplicate GPU model load!), isolates
+    sibling plugins during training, enforces Gate 5 exact `0.0` drift, hot-mounts the refreshed
+    `personal_sleep` pack, restores fast KV-cached inference (`gradient_checkpointing_disable`), and
+    optionally wipes short-term episodic/Sidecar working memory to verify consolidated recall.
+    """
+    ring = session.sleep_ring
+    if ring is None:
+        raise RuntimeError("GlassBoxSession has no `sleep_ring` attached.")
+    episodes = ring.select_for_compaction(max_episodes=48)
+    if not episodes:
+        raise ValueError("SleepReplayRing is empty — capture or pin at least 1 daytime episode before sleeping.")
+
+    train_rows = [{"prompt": ep.prompt, "response": ep.response} for ep in episodes]
+    anchor_rows: list[dict[str, Any]] = []
+    if anchors_jsonl is not None and Path(anchors_jsonl).is_file():
+        with Path(anchors_jsonl).open("r", encoding="utf-8", newline="\n") as f:
+            for ln in f:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    anchor_rows.append(json.loads(s))
+                except Exception:
+                    continue
+    if not anchor_rows:
+        anchor_rows = list(_BUILTIN_SLEEP_ANCHORS)
+
+    train_batches, prompt_fmt = _tokenize_qwen4_qa_rows(
+        train_rows, session.tokenizer, batch_size=batch_size, max_seq_len=max_seq_len
+    )
+    anchor_batches, _ = _tokenize_qwen4_qa_rows(
+        anchor_rows,
+        session.tokenizer,
+        batch_size=batch_size,
+        max_seq_len=min(384, max_seq_len),
+        max_batches=anchor_batches_limit,
+    )
+
+    wrapper = session.wrapper
+    # Snapshot & temporarily isolate sibling plugins and episodic bank so calibration runs strictly on clean frozen base!
+    sibling_packs = {pid: pk for pid, pk in wrapper._mounted_packs.items() if pid != pack_id}
+    prev_self_pack = wrapper._mounted_packs.get(pack_id)
+    ep_bak = wrapper.episodic_bank
+    wrapper.episodic_bank = None
+    for pid in list(wrapper._mounted_packs.keys()):
+        wrapper.unmount_plugin(pid)
+
+    pack: Optional[Qwen4PluginPack] = None
+    summary: dict[str, Any] = {}
+    try:
+        cand_pack, report = train_qwen4_plugin(
+            wrapper,
+            pack_id=pack_id,
+            train_batches=train_batches,
+            anchor_batches=anchor_batches,
+            mode="sleep",
+            steps=int(steps),
+            polish_steps=int(polish_steps),
+            experts_per_layer=int(experts_per_layer),
+            hidden_dim=int(hidden_dim),
+            lr=float(lr),
+            safety_margin=float(safety_margin),
+            use_bf16=use_bf16,
+            log_every=log_every,
+            prompt_format=prompt_fmt,
+        )
+        summary = {
+            **report.to_dict(),
+            "prompt_format": prompt_fmt,
+            "episodes_compacted": len(episodes),
+            "pending_before": sum(1 for e in episodes if not e.consolidated),
+            "saved": False,
+            "out_plugin": str(out_plugin) if out_plugin is not None else None,
+        }
+        if report.passed_zero_drift:
+            pack = cand_pack
+            wrapper.mount_plugin(pack)
+            if out_plugin is not None:
+                save_qwen4_plugin_safetensors(
+                    pack,
+                    out_plugin,
+                    backbone_info=wrapper.info,
+                    save_dtype=torch.bfloat16,
+                    metadata={
+                        "mode": "sleep",
+                        "prompt_format": prompt_fmt,
+                        "episodes_compacted": str(len(episodes)),
+                        "nights_completed": str(ring.nights_completed + 1),
+                        "train_nll_before": f"{report.train_nll_before:.5f}",
+                        "train_nll_after": f"{report.train_nll_after:.5f}",
+                        "anchor_max_logit_drift": f"{report.anchor_max_logit_drift:.3e}",
+                    },
+                )
+                summary["saved"] = True
+            ring.mark_consolidated([ep.episode_id for ep in episodes])
+            summary["nights_completed"] = ring.nights_completed
+            if clear_short_term_memory:
+                session.reset_episodic_memory()
+                summary["short_term_memory_cleared"] = True
+        else:
+            # Keep previous valid sleep pack untouched on Gate 5 rejection
+            wrapper.unmount_plugin(pack_id)
+            if prev_self_pack is not None:
+                wrapper.mount_plugin(prev_self_pack)
+    finally:
+        # Restore episodic bank, sibling plugins, eval mode, and DISABLE gradient checkpointing for fast KV-cached chat!
+        wrapper.episodic_bank = ep_bak
+        for sid, spk in sibling_packs.items():
+            wrapper.mount_plugin(spk)
+        for ck_tgt in (
+            wrapper.base_model,
+            getattr(getattr(wrapper.base_model, "model", None), "language_model", None),
+        ):
+            if ck_tgt is not None and hasattr(ck_tgt, "gradient_checkpointing_disable"):
+                try:
+                    ck_tgt.gradient_checkpointing_disable()
+                except Exception:
+                    pass
+        wrapper.base_model.eval()
+        wrapper.clear_forward_cache()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return pack, summary
+
+
 class GlassBoxSession:
     """Interactive O(1) Glass-Box Session with Surprise Heartbeat, Episodic Provenance & Plugin Attribution."""
 
@@ -2847,6 +3279,9 @@ class GlassBoxSession:
         surprise_std_init: float = 1.4,
         enable_sidecar_recall: bool = True,
         archive_db_path: Optional[str | Path] = None,
+        sleep_ring: Optional[Qwen4SleepReplayRing] = None,
+        auto_capture_sleep: bool = True,
+        sleep_capture_z_threshold: float = 1.6,
     ) -> None:
         self.wrapper = wrapper
         self.tokenizer = tokenizer
@@ -2868,8 +3303,25 @@ class GlassBoxSession:
                 self.archive = ZeroVramEpisodicArchive(db_path=archive_db_path)
             except Exception:
                 self.archive = None
+        self.sleep_ring: Optional[Qwen4SleepReplayRing] = sleep_ring
+        self.auto_capture_sleep: bool = bool(auto_capture_sleep)
+        self.sleep_capture_z_threshold: float = float(sleep_capture_z_threshold)
+        self.last_turn: Optional[tuple[str, str, float]] = None
         self.total_tokens_seen: int = 0
         self.last_generation_meta: dict[str, Any] = {}
+
+    def pin_last_turn_to_sleep(self) -> Optional[Qwen4SleepEpisode]:
+        """Explicitly pin the previous `(prompt, response)` turn into `self.sleep_ring`."""
+        if self.sleep_ring is None or self.last_turn is None:
+            return None
+        p, r, pz = self.last_turn
+        return self.sleep_ring.add_episode(p, r, peak_surprise_z=pz, reason="pinned", pinned=True)
+
+    def add_sleep_fact(self, prompt: str, response: str, *, pinned: bool = True) -> Optional[Qwen4SleepEpisode]:
+        """Directly add a `Q => A` teaching pair into `self.sleep_ring`."""
+        if self.sleep_ring is None:
+            return None
+        return self.sleep_ring.add_episode(prompt, response, peak_surprise_z=2.5, reason="teaching_qa", pinned=pinned)
 
     def reset_episodic_memory(self) -> None:
         if self.wrapper.episodic_bank is not None:
@@ -3248,6 +3700,30 @@ class GlassBoxSession:
         if final_text is None:
             final_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
 
+        peak_z = max((e.surprise_z for e in events), default=0.0)
+        self.last_turn = (prompt, final_text, float(peak_z))
+
+        # Awake daytime auto-capture into `Qwen4SleepReplayRing` (Hippocampus -> Neocortex sleep queue!)
+        sleep_captured_reason: Optional[str] = None
+        if self.sleep_ring is not None and self.auto_capture_sleep and events:
+            clean_ans = _strip_think_tags(final_text)
+            ans_low = clean_ans.lower()
+            is_refusal = any(m in ans_low for m in _REFUSAL_MARKERS)
+            sleep_plug_fired = any(
+                float(e.plugin_activations.get("personal_sleep", 0.0)) > 0.05 for e in events
+            )
+            if clean_ans and len(clean_ans) >= 4 and not is_refusal:
+                if sidecar_hits:
+                    self.sleep_ring.add_episode(
+                        prompt, clean_ans, peak_surprise_z=float(peak_z), reason="sidecar_grounded", pinned=False
+                    )
+                    sleep_captured_reason = "sidecar_grounded"
+                elif peak_z >= self.sleep_capture_z_threshold and not sleep_plug_fired:
+                    self.sleep_ring.add_episode(
+                        prompt, clean_ans, peak_surprise_z=float(peak_z), reason="high_surprise", pinned=False
+                    )
+                    sleep_captured_reason = f"high_surprise (+{peak_z:.1f}σ)"
+
         self.last_generation_meta = {
             "prompt_format": prompt_fmt,
             "stop_reason": stop_reason,
@@ -3256,6 +3732,7 @@ class GlassBoxSession:
             "step0_plugin_activations": step0_plug,
             "sidecar_hits": sidecar_hits,
             "sidecar_lookup_ms": round(float(sidecar_ms), 3),
+            "sleep_captured": sleep_captured_reason,
         }
         return final_text, events
 
@@ -3362,6 +3839,14 @@ def render_glassbox_html(
             f'{"".join(hit_rows)}</div>'
         )
 
+    sleep_cap_html = ""
+    if diagnostic and diagnostic.get("sleep_captured"):
+        sleep_cap_html = (
+            f'<div style="margin-top:6px;padding:4px 10px;border-radius:6px;background:#faf5ff;border:1px solid #d8b4fe;'
+            f'font-size:12px;color:#6b21a8;">🌙 <b>清醒自动捕获进睡眠环</b> ({_html.escape(str(diagnostic["sleep_captured"]))}) '
+            f'— 待夜间点击「立即离线睡眠」沉淀进零漂移插件</div>'
+        )
+
     return f"""
     <div style="font-family:ui-sans-serif,system-ui,sans-serif;border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;background:#ffffff;color:#111827;max-width:780px;margin:8px 0;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:13px;">
@@ -3374,6 +3859,7 @@ def render_glassbox_html(
       <div style="margin-top:8px;font-size:12px;color:#6b7280;"><b>问：</b>{_html.escape(prompt[:220])}</div>
       <div style="margin-top:4px;font-size:13.5px;line-height:1.6;white-space:pre-wrap;"><b>答：</b>{"".join(tok_spans)}</div>
       <div style="margin-top:8px;">{plug_badges}</div>
+      {sleep_cap_html}
       {sidecar_html}
       {cite_html}
     </div>
@@ -3399,6 +3885,9 @@ __all__ = [
     "DCPA_Qwen4_GraftWrapper",
     "format_qwen4_chat_prompt",
     "collect_stop_token_ids",
+    "Qwen4SleepEpisode",
+    "Qwen4SleepReplayRing",
+    "consolidate_qwen4_sleep_ring",
     "GlassBoxStepEvent",
     "GlassBoxSession",
     "find_decoder_layers",

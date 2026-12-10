@@ -37,6 +37,8 @@ from dcpa.qwen4_graft import (
     DCPA_Qwen4_GraftWrapper,
     GlassBoxSession,
     Qwen4PluginPack,
+    Qwen4SleepReplayRing,
+    consolidate_qwen4_sleep_ring,
     format_qwen4_chat_prompt,
     load_hf_qwen4_model,
     load_qwen4_plugin_safetensors,
@@ -215,9 +217,11 @@ def main() -> None:
         pfmt = meta.get("prompt_format", "legacy_user_assistant")
         print(f"[Plugin] Hot-mounted '{pack.pack_id}' ({pp.name}, prompt_format={pfmt})", flush=True)
 
-    session = GlassBoxSession(wrapper, tok, enable_sidecar_recall=True)
+    ring_path = Path(args.artifacts_dir) / f"sleep_replay_ring_{model_slug}.jsonl"
+    sleep_ring = Qwen4SleepReplayRing(ring_path)
+    session = GlassBoxSession(wrapper, tok, enable_sidecar_recall=True, sleep_ring=sleep_ring, auto_capture_sleep=True)
     _, native_fmt = format_qwen4_chat_prompt(tok, "probe", enable_thinking=args.enable_thinking)
-    print(f"[Ready] Prompt template: {native_fmt} | 0-VRAM Sidecar: ON | {_current_mem_summary(dev)}", flush=True)
+    print(f"[Ready] Prompt template: {native_fmt} | 0-VRAM Sidecar: ON | SleepRing: {sleep_ring.stats()} | {_current_mem_summary(dev)}", flush=True)
 
     enable_thinking = bool(args.enable_thinking)
     force_legacy = bool(args.legacy_prompt)
@@ -264,6 +268,8 @@ def main() -> None:
                 + " | ".join(f"[{i+1}] {h['source']}(t#{h['turn_id']})" for i, h in enumerate(hits)),
                 flush=True,
             )
+        if meta.get("sleep_captured"):
+            print(f"  [Awake Capture] 🌙 Auto-queued into SleepReplayRing ({meta['sleep_captured']})", flush=True)
 
         if args.html_out:
             html_doc = render_glassbox_html(
@@ -281,7 +287,8 @@ def main() -> None:
 
     print(
         "\nCommands: /plugins | /mount <id> | /unmount <id> | /ingest <text or @file> | "
-        "/reset | /mem | /think | /legacy | /quit\n",
+        "/pin | /ring | /sleep | /reset | /mem | /think | /legacy | /quit\n"
+        "Tip: Type 'Question => Answer' directly to teach a fact into SleepReplayRing.\n",
         flush=True,
     )
     while True:
@@ -350,6 +357,51 @@ def main() -> None:
         if raw == "/legacy":
             force_legacy = not force_legacy
             print(f"  [Mode] force_legacy_prompt={force_legacy}", flush=True)
+            continue
+        if raw == "/pin":
+            ep = session.pin_last_turn_to_sleep()
+            print(f"  [SleepRing] Pinned: {ep.prompt[:80]} => {ep.response[:100]}" if ep else "  [SleepRing] Nothing to pin yet.", flush=True)
+            continue
+        if raw == "/ring":
+            print(f"  [SleepRing] {sleep_ring.stats()}", flush=True)
+            for idx, ep in enumerate(sleep_ring.episodes, start=1):
+                st = f"night#{ep.night_id}" if ep.consolidated else "pending"
+                print(f"    {idx}. [{st} | {ep.reason}] Q: {ep.prompt[:80]} => A: {ep.response[:100]}", flush=True)
+            continue
+        if raw == "/sleep":
+            if not sleep_ring.episodes:
+                print("  [Sleep] SleepReplayRing is empty. Chat/ingest or type 'Q => A' first.", flush=True)
+                continue
+            out_sleep = Path(args.artifacts_dir) / "plugins" / model_slug / "personal_sleep.dcpa_expert.safetensors"
+            print(f"  [Sleep] Consolidating {len(sleep_ring.episodes)} episodes into {out_sleep}...", flush=True)
+            new_pack, rep = consolidate_qwen4_sleep_ring(
+                session,
+                pack_id="personal_sleep",
+                out_plugin=out_sleep,
+                steps=60,
+                polish_steps=20,
+                hidden_dim=256,
+                lr=3e-3,
+                clear_short_term_memory=True,
+                use_bf16=use_bf16,
+            )
+            if new_pack is not None and rep.get("passed_zero_drift"):
+                available_packs["personal_sleep"] = (new_pack, {"prompt_format": rep.get("prompt_format", "chatml_no_think")})
+                force_legacy = False
+                print(
+                    f"  [Sleep] ☀️ Done! Night {rep.get('nights_completed')} | "
+                    f"nll={rep['train_nll_before']:.3f}->{rep['train_nll_after']:.3f} | "
+                    f"drift={rep['anchor_max_logit_drift']:.1e} | short-term memory cleared!",
+                    flush=True,
+                )
+            else:
+                print(f"  [Sleep] Gate 5 rejected: {rep}", flush=True)
+            continue
+        if "=>" in raw:
+            p_t, a_t = raw.split("=>", 1)
+            ep = session.add_sleep_fact(p_t.strip(), a_t.strip(), pinned=True)
+            if ep is not None:
+                print(f"  [SleepRing] Taught: {ep.prompt} => {ep.response} (run /sleep to consolidate)", flush=True)
             continue
 
         _run_turn(raw)

@@ -28,9 +28,11 @@ from dcpa.qwen4_graft import (
     GlassBoxSession,
     Qwen4EpisodicSlotBank,
     Qwen4PluginPack,
+    Qwen4SleepReplayRing,
     TrainableQwen4Plugin,
     collect_stop_token_ids,
     compute_true_sparse_plugin_residual,
+    consolidate_qwen4_sleep_ring,
     dequantize_fp8_blockwise,
     format_qwen4_chat_prompt,
     load_qwen4_plugin_safetensors,
@@ -1066,6 +1068,123 @@ def test_zero_vram_sidecar_overwrite_recall_and_anchor_focused_tier2(tmp_path: P
     uni_p.write_text('{"prompt":"Patient\u2028line\u2029sep\x85test","response":"OK"}\n', encoding="utf-8")
     loaded_uni = load_jsonl(uni_p)
     assert len(loaded_uni) == 1 and "line" in loaded_uni[0]["prompt"] and loaded_uni[0]["response"] == "OK"
+
+
+def test_awake_capture_and_multi_night_sleep_consolidation_loop(tmp_path: Path) -> None:
+    """End-to-end closed loop: daytime Sidecar auto-capture -> Night 1 sleep + wipe -> Night 2 multi-night compaction."""
+    torch.manual_seed(123)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8).eval()
+    base_snapshot = {k: v.detach().clone() for k, v in base.state_dict().items()}
+    tok = _ByteStubTokenizer()
+
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base, model_id="Qwen/Qwen3.5-4B-SLEEP-TEST", plugin_layers="back_half", enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=8
+    )
+    # Mount a sibling plugin (`medical_sibling`) to prove sleep consolidation isolates & restores sibling plugins cleanly!
+    sib_plug = TrainableQwen4Plugin(
+        pack_id="medical_sibling",
+        layer_indices=wrapper.info.plugin_layer_indices,
+        d_model=64,
+        experts_per_layer=1,
+        hidden_dim=16,
+    ).to_pack()
+    wrapper.mount_plugin(sib_plug)
+
+    ring_path = tmp_path / "sleep_replay_ring.jsonl"
+    ring = Qwen4SleepReplayRing(ring_path)
+    sess = GlassBoxSession(wrapper, tok, enable_sidecar_recall=True, sleep_ring=ring, auto_capture_sleep=True)
+
+    # 1. Daytime: ingest weird private fact -> Sidecar-grounded turn auto-captures into SleepReplayRing!
+    sess.ingest_reference(
+        "My robotic hamster is named Sir Voltage and sleeps inside a Matcha tin on shelf B4.",
+        source_label="HamsterNote",
+    )
+    assert sess.archive.stats()["entries"] == 1
+    resp1, ev1 = sess.generate_with_glassbox(
+        "Where does my robotic hamster Sir Voltage sleep?",
+        max_new_tokens=10,
+        apply_chat_template=True,
+        use_bf16=False,
+    )
+    assert sess.last_generation_meta["sleep_captured"] == "sidecar_grounded"
+    html1 = render_glassbox_html(
+        "Where does my robotic hamster Sir Voltage sleep?",
+        resp1,
+        ev1,
+        diagnostic=sess.last_generation_meta,
+    )
+    assert "清醒自动捕获进睡眠环" in html1
+
+    # Also teach a clean explicit Q => A fact directly (pinned)
+    sess.add_sleep_fact(
+        "What is my midnight snack code?",
+        "Your midnight snack code is PURPLE-OCTOPUS-907.",
+        pinned=True,
+    )
+    assert ring.stats()["pending"] == 2
+    assert ring_path.is_file()
+
+    # 2. Night 1 Offline Sleep Consolidation
+    out_plug = tmp_path / "personal_sleep.dcpa_expert.safetensors"
+    pack1, rep1 = consolidate_qwen4_sleep_ring(
+        sess,
+        pack_id="personal_sleep",
+        out_plugin=out_plug,
+        steps=18,
+        polish_steps=8,
+        experts_per_layer=2,
+        hidden_dim=24,
+        lr=6e-3,
+        clear_short_term_memory=True,
+        use_bf16=False,
+        log_every=0,
+    )
+    assert pack1 is not None
+    assert rep1["passed_zero_drift"] is True
+    assert rep1["anchor_max_logit_drift"] == 0.0
+    assert rep1["episodes_compacted"] == 2
+    assert rep1["nights_completed"] == 1
+    assert rep1["short_term_memory_cleared"] is True
+    assert out_plug.is_file()
+    # Short-term Sidecar was wiped clean, while BOTH `medical_sibling` and newly consolidated `personal_sleep` are mounted!
+    assert sess.archive.stats()["entries"] == 0
+    assert set(wrapper.list_mounted_plugins()) == {"medical_sibling", "personal_sleep"}
+    assert ring.stats()["pending"] == 0 and ring.stats()["consolidated"] == 2
+
+    # Base model weights 100% untouched bit-for-bit!
+    for k, orig in base_snapshot.items():
+        assert torch.equal(base.state_dict()[k], orig), f"Base weight {k} mutated during sleep!"
+
+    # 3. Night 2: Reload ring from disk, add a new fact, compact Night 1 + Night 2 together!
+    ring2 = Qwen4SleepReplayRing(ring_path)
+    assert ring2.stats()["consolidated"] == 2 and ring2.nights_completed == 1
+    sess.sleep_ring = ring2
+    sess.add_sleep_fact(
+        "What is our cabin WiFi SSID?",
+        "The cabin WiFi SSID is NO-GRAVITY-NOODLES-5G.",
+        pinned=True,
+    )
+    assert ring2.stats()["pending"] == 1
+    pack2, rep2 = consolidate_qwen4_sleep_ring(
+        sess,
+        pack_id="personal_sleep",
+        out_plugin=out_plug,
+        steps=18,
+        polish_steps=8,
+        experts_per_layer=2,
+        hidden_dim=24,
+        lr=6e-3,
+        clear_short_term_memory=True,
+        use_bf16=False,
+        log_every=0,
+    )
+    assert pack2 is not None
+    assert rep2["passed_zero_drift"] is True
+    assert rep2["anchor_max_logit_drift"] == 0.0
+    assert rep2["episodes_compacted"] == 3  # Night 1 (2) + Night 2 (1) compacted together!
+    assert rep2["nights_completed"] == 2
+    assert set(wrapper.list_mounted_plugins()) == {"medical_sibling", "personal_sleep"}
+
 
 
 

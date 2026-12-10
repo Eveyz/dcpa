@@ -1204,6 +1204,128 @@ def test_awake_capture_and_multi_night_sleep_consolidation_loop(tmp_path: Path) 
     assert set(wrapper.list_mounted_plugins()) == {"medical_sibling", "personal_sleep"}
 
 
+def test_centered_h_mid_early_stop_cpu_semantic_index_and_hybrid_ranking() -> None:
+    """Verify early-stop h_mid extraction, 0-VRAM CPU storage, EN<->ZH per-language centering, and recency-first hybrid ranking."""
+    torch.manual_seed(77)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=64, n_layers=8).eval()
+    tok = _ByteStubTokenizer()
+    wrapper = DCPA_Qwen4_GraftWrapper(
+        base, enable_episodic=True, ep_num_slots=16, ep_dk=16, ep_dv=32, ep_chunk_size=8, swa_window_cap=64
+    )
+    sess = GlassBoxSession(wrapper, tok, enable_sidecar_recall=True, enable_semantic_index=True)
+
+    # 1. Prove `_extract_midpoint_vector` early-stops right after `episodic_write_layer` (back half & lm_head = 0 calls!)
+    mid_idx = wrapper.info.episodic_write_layer
+    back_calls = {"next_layer": 0, "lm_head": 0}
+    h_next = wrapper.decoder_layers[mid_idx + 1].register_forward_hook(lambda *a, **kw: back_calls.__setitem__("next_layer", back_calls["next_layer"] + 1))
+    h_lm = base.lm_head.register_forward_hook(lambda *a, **kw: back_calls.__setitem__("lm_head", back_calls["lm_head"] + 1))
+    try:
+        v_mid = sess._extract_midpoint_vector("Hello midpoint early stop!", use_bf16=False)
+    finally:
+        h_next.remove()
+        h_lm.remove()
+    assert v_mid is not None and v_mid.shape == (64,) and v_mid.device.type == "cpu"
+    assert back_calls["next_layer"] == 0, "Early-stop failed: back-half decoder layer was executed!"
+    assert back_calls["lm_head"] == 0, "Early-stop failed: lm_head was executed!"
+
+    # 2. Prove per-language centering (`mu_en`, `mu_zh`) cancels huge language shift & solves EN<->ZH N=1 recall with 0 keyword overlap!
+    # Construct a controlled multilingual `h_mid` manifold: h(x) = mu_lang + concept_vec + tiny noise
+    D = 64
+    basis = torch.linalg.qr(torch.randn(D, D))[0]  # [64, 64] orthonormal basis
+    mu_en_true = 6.0 * basis[0]  # Strong English anisotropy cone
+    mu_zh_true = 6.0 * basis[1]  # Strong orthogonal Chinese anisotropy cone
+    v_robot = 1.5 * basis[2]     # Shared cross-lingual concept for robot/dancing pet
+    v_code = 1.5 * basis[3]      # Unrelated Python coding concept
+
+    from dcpa.qwen4_graft import _EN_CENTERING_PROBES, _ZH_CENTERING_PROBES, _cjk_language_alpha
+
+    probe_map = {}
+    for i, (ep, zp) in enumerate(zip(_EN_CENTERING_PROBES, _ZH_CENTERING_PROBES)):
+        c_i = 1.2 * basis[10 + i]
+        probe_map[ep] = mu_en_true + c_i
+        probe_map[zp] = mu_zh_true + c_i
+
+    def _controlled_mid(text: str, *, use_bf16: bool = True) -> torch.Tensor:
+        s = str(text).strip()
+        if s in probe_map:
+            return probe_map[s].clone()
+        a = _cjk_language_alpha(s)
+        lang_mu = a * mu_zh_true + (1.0 - a) * mu_en_true
+        low = s.lower()
+        if any(k in low for k in ("robot", "zniverse147", "atlas-9", "dancing")) or any(k in s for k in ("机械", "跳舞", "宠物")):
+            return lang_mu + v_robot
+        if "python" in low or "merge" in low:
+            return lang_mu + v_code
+        return lang_mu + 1.0 * basis[30]
+
+    sess2 = GlassBoxSession(wrapper, tok, enable_sidecar_recall=True, enable_semantic_index=True)
+    sess2._extract_midpoint_vector = _controlled_mid  # type: ignore[method-assign]
+
+    # Ingest ONLY 1 English doc (N=1) without passing precomputed_mid so controlled manifold is indexed
+    added1 = sess2._index_into_zero_vram_archive(
+        "I have a three legs robot called Zniverse147 and it can dance.",
+        source_label="UserDoc_#1",
+        use_bf16=False,
+    )
+    assert added1 == 1
+    assert len(sess2._cpu_vecs_fp16) == 1
+    assert sess2._cpu_vecs_fp16[0].device.type == "cpu" and sess2._cpu_vecs_fp16[0].dtype == torch.float16
+
+    # Pure cross-lingual Chinese query (0 keyword overlap with English doc!) MUST hit via `h_mid语义`!
+    zh_q = "我那个会跳舞的机械宠物叫什么？"
+    fts_only, _ = sess2.archive.search(zh_q, top_k=2)
+    assert fts_only == []  # Confirm FTS5 alone had 0 keyword matches!
+    hits_zh, _ = sess2.search_sidecar_archive(zh_q, top_k=2, use_bf16=False)
+    assert len(hits_zh) == 1
+    assert hits_zh[0]["source"] == "UserDoc_#1"
+    assert hits_zh[0]["match_via"] == "h_mid语义"
+    assert float(hits_zh[0]["semantic_cos"]) > 0.7
+
+    # Unrelated English query sharing the huge `6.0 * mu_en_true` anisotropy shift MUST return 0 hits!
+    hits_unrel, _ = sess2.search_sidecar_archive("Write a Python merge sort function", top_k=2, use_bf16=False)
+    assert hits_unrel == []
+
+    # Render HTML shows `h_mid语义 cos=` badge cleanly
+    from dcpa.qwen4_graft import GlassBoxStepEvent
+
+    ev_stub = [
+        GlassBoxStepEvent(
+            step=0,
+            token_id=65,
+            token_text="Zniverse147",
+            surprise_nats=0.5,
+            surprise_z=0.1,
+            heartbeat_bpm=68.0,
+            plugin_activations={},
+        )
+    ]
+    html_sem = render_glassbox_html(
+        zh_q,
+        "它叫 Zniverse147。",
+        ev_stub,
+        diagnostic={"sidecar_hits": hits_zh, "sidecar_lookup_ms": 1.23},
+    )
+    assert "h_mid语义 cos=" in html_sem
+
+    # 3. Conflict overwrite on pure semantic (0 keyword overlap) updates ranks newer `turn_id` #1!
+    added2 = sess2._index_into_zero_vram_archive(
+        "Now my dancing bot has been renamed to Atlas-9.",
+        source_label="UserDoc_#2",
+        use_bf16=False,
+    )
+    assert added2 == 1
+    hits_ow, _ = sess2.search_sidecar_archive(zh_q, top_k=2, use_bf16=False)
+    assert len(hits_ow) == 2
+    assert hits_ow[0]["source"] == "UserDoc_#2" and "Atlas-9" in hits_ow[0]["text"]
+    assert hits_ow[1]["source"] == "UserDoc_#1"
+
+    # 4. `reset_episodic_memory()` clears CPU vectors while preserving calibrated background means!
+    sess2.reset_episodic_memory()
+    assert len(sess2._cpu_vecs_fp16) == 0 and len(sess2._cpu_vec_tids) == 0
+    assert sess2._bg_mu_en_cpu is not None and sess2._bg_mu_zh_cpu is not None
+
+
+
 
 
 

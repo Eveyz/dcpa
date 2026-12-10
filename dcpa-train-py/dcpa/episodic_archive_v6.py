@@ -34,6 +34,18 @@ _EN_STOPWORDS: frozenset[str] = frozenset(
         "know", "anything", "something", "everything", "details", "detail", "info", "information",
         "say", "said", "mention", "mentioned", "note", "notes", "give", "list", "show", "summarize",
         "summary", "explain", "describe", "all", "any", "some", "more", "most", "very", "just",
+        "name", "named", "call", "called", "like", "want", "need", "help", "make", "get", "see",
+        "look", "think", "much", "many", "also", "still", "already", "really", "actually",
+    }
+)
+
+# Generic container/meta nouns that should NOT trigger a solitary 1-token fallback match
+# (e.g., querying "launch_key for project ZEPPELIN" must NOT falsely match "project ORION"!).
+_GENERIC_SINGLE_FALLBACK_EXCLUDE: frozenset[str] = frozenset(
+    {
+        "project", "service", "system", "server", "client", "user", "data", "file", "code",
+        "record", "version", "item", "value", "field", "status", "type", "kind", "part",
+        "time", "date", "year", "years", "month", "week", "today", "tomorrow", "yesterday",
     }
 )
 
@@ -184,7 +196,7 @@ class ZeroVramEpisodicArchive:
 
         scored: list[EpisodicArchiveHit] = []
         fallback_single: list[EpisodicArchiveHit] = []
-        long_toks = {t for t in tok_set if len(t) >= 4}
+        rare_single_toks = {t for t in tok_set if len(t) >= 4 and t not in _GENERIC_SINGLE_FALLBACK_EXCLUDE}
         for tid, boff, txt, bscore in cands:
             txt_l = txt.lower()
             ov = sum(1 for t in tok_set if t in txt_l)
@@ -198,7 +210,13 @@ class ZeroVramEpisodicArchive:
                         bm25=float(bscore),
                     )
                 )
-            elif min_overlap is None and eff_min_ov > 1 and ov == 1 and any(t in txt_l for t in long_toks):
+            elif (
+                min_overlap is None
+                and eff_min_ov > 1
+                and len(tok_set) <= 2
+                and ov == 1
+                and any(t in txt_l for t in rare_single_toks)
+            ):
                 fallback_single.append(
                     EpisodicArchiveHit(
                         turn_id=int(tid),

@@ -3298,6 +3298,44 @@ def consolidate_qwen4_sleep_ring(
     return pack, summary
 
 
+_EN_CENTERING_PROBES: tuple[str, ...] = (
+    "The weather forecast predicts mild rain across coastal areas tomorrow afternoon.",
+    "Water boils at 100 degrees Celsius under standard sea-level atmospheric pressure.",
+    "Photosynthesis converts sunlight, water, and carbon dioxide into glucose and oxygen.",
+    "The library closes at eight in the evening on weekdays and six on Sundays.",
+    "Fresh bread baked in a stone oven develops a crisp golden crust.",
+    "High-speed trains connect the northern harbor with the southern valley in two hours.",
+    "Orchestra musicians tune their instruments to concert pitch before the opening movement.",
+    "Migratory birds navigate thousands of kilometers using seasonal wind currents.",
+)
+
+# Parallel translations of `_EN_CENTERING_PROBES` so `mu_en` and `mu_zh` share the exact same
+# concept average while isolating pure language-identity mean shift for unbiased EN<->ZH alignment.
+_ZH_CENTERING_PROBES: tuple[str, ...] = (
+    "今天下午沿海地区预计有小雨，气温变化比较平稳。",
+    "标准大气压下水的沸点是摄氏一百度。",
+    "植物通过光合作用把阳光、水和二氧化碳转化为葡萄糖和氧气。",
+    "市立图书馆工作日晚上八点闭馆，周日下午六点闭馆。",
+    "石炉里刚烤出来的面包外皮金黄酥脆。",
+    "高速列车两个小时就能把北部港口和南部山谷连接起来。",
+    "交响乐团的乐手在开场前会先把乐器调到标准音高。",
+    "候鸟每年沿着季节性气流迁徙数千公里。",
+)
+
+
+class _EarlyStopMidpoint(Exception):
+    """Internal control-flow sentinel to short-circuit forward pass right after midpoint layer `h_mid`."""
+
+
+def _cjk_language_alpha(text: str) -> float:
+    """Return smooth blend weight in `[0.0, 1.0]` indicating Chinese/CJK share for per-language centering."""
+    s = str(text)
+    if not s:
+        return 0.0
+    n_cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    return float(min(1.0, (n_cjk * 2.5) / max(len(s), 1)))
+
+
 class GlassBoxSession:
     """Interactive O(1) Glass-Box Session with Surprise Heartbeat, Episodic Provenance & Plugin Attribution."""
 
@@ -3309,6 +3347,9 @@ class GlassBoxSession:
         surprise_ema_init: float = 2.2,
         surprise_std_init: float = 1.4,
         enable_sidecar_recall: bool = True,
+        enable_semantic_index: bool = True,
+        semantic_min_sim: float = 0.24,
+        semantic_min_z: float = 1.8,
         archive_db_path: Optional[str | Path] = None,
         sleep_ring: Optional[Qwen4SleepReplayRing] = None,
         auto_capture_sleep: bool = True,
@@ -3328,6 +3369,16 @@ class GlassBoxSession:
         self._archive_sources: dict[int, str] = {}
         self._archive_seen_hashes: set[str] = set()
         self._source_full_texts: dict[str, list[str]] = {}
+        self.enable_semantic_index: bool = bool(enable_semantic_index)
+        self.semantic_min_sim: float = float(semantic_min_sim)
+        self.semantic_min_z: float = float(semantic_min_z)
+        self._cpu_vec_tids: list[int] = []
+        self._cpu_vecs_fp16: list[torch.Tensor] = []  # Strictly Host CPU RAM (0 B GPU VRAM!)
+        self._cpu_vec_zh_alpha: list[float] = []
+        self._cpu_vec_texts: dict[int, str] = {}
+        self._bg_mu_en_cpu: Optional[torch.Tensor] = None
+        self._bg_mu_zh_cpu: Optional[torch.Tensor] = None
+        self._bg_probe_units_cpu: Optional[torch.Tensor] = None  # [M, D] centered unit probes for z-score noise floor
         if enable_sidecar_recall:
             try:
                 from dcpa.episodic_archive_v6 import ZeroVramEpisodicArchive
@@ -3364,7 +3415,92 @@ class GlassBoxSession:
         self._archive_sources.clear()
         self._archive_seen_hashes.clear()
         self._source_full_texts.clear()
+        self._cpu_vec_tids.clear()
+        self._cpu_vecs_fp16.clear()
+        self._cpu_vec_zh_alpha.clear()
+        self._cpu_vec_texts.clear()
         self.total_tokens_seen = 0
+
+    @staticmethod
+    def _pool_midpoint_hidden(h_mid: torch.Tensor) -> torch.Tensor:
+        """Position-weighted causal mean pooling of `h_mid` (`[1, T, D]` or `[T, D]`) -> `[D]` FP32 CPU."""
+        h2 = h_mid[0] if h_mid.ndim == 3 else h_mid
+        h_f = h2.detach().float()
+        T = int(h_f.shape[0])
+        if T <= 1:
+            return h_f.mean(dim=0).cpu()
+        w = torch.linspace(0.4, 1.6, steps=T, device=h_f.device, dtype=torch.float32)
+        w = w / w.sum().clamp_min(1e-6)
+        return (h_f * w.unsqueeze(-1)).sum(dim=0).cpu()
+
+    @torch.no_grad()
+    def _extract_midpoint_vector(self, text: str, *, use_bf16: bool = True) -> Optional[torch.Tensor]:
+        """Extract frozen backbone midpoint vector `h_mid` with early-stop (skips back half + lm_head, 0 B GPU cache!)."""
+        s = str(text).strip()
+        if not s:
+            return None
+        mid_idx = self.wrapper.info.episodic_write_layer
+        in_dev = self.wrapper._layer_device(0)
+        try:
+            enc = self.tokenizer(s, return_tensors="pt", add_special_tokens=False)
+        except TypeError:
+            enc = self.tokenizer(s, return_tensors="pt")
+        ids = enc["input_ids"]
+        if ids.ndim == 1:
+            ids = ids.unsqueeze(0)
+        if int(ids.shape[1]) == 0:
+            return None
+        ids = ids[:, :512].to(in_dev)
+
+        captured: list[torch.Tensor] = []
+
+        def _cap_early(mod: nn.Module, inp: tuple[Any, ...], out: Any) -> None:
+            h = out[0] if isinstance(out, tuple) else out
+            if isinstance(h, torch.Tensor) and h.ndim >= 2:
+                captured.append(self._pool_midpoint_hidden(h))
+            raise _EarlyStopMidpoint()
+
+        hk = self.wrapper.decoder_layers[mid_idx].register_forward_hook(_cap_early)
+        prev_active = self.wrapper._cur_forward_active
+        self.wrapper._cur_forward_active = False
+        try:
+            with amp_autocast(in_dev, enabled=use_bf16):
+                self.wrapper.base_model(input_ids=ids, use_cache=False)
+        except _EarlyStopMidpoint:
+            pass
+        finally:
+            hk.remove()
+            self.wrapper._cur_forward_active = prev_active
+        return captured[0] if captured else None
+
+    @torch.no_grad()
+    def _ensure_bg_stats(self, *, use_bf16: bool = True) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Lazily calibrate parallel EN/ZH background means `(mu_en, mu_zh)` & unit probes once (~0.15s)."""
+        if self._bg_mu_en_cpu is not None and self._bg_mu_zh_cpu is not None:
+            return self._bg_mu_en_cpu, self._bg_mu_zh_cpu, self._bg_probe_units_cpu
+        en_vecs: list[torch.Tensor] = []
+        zh_vecs: list[torch.Tensor] = []
+        for p in _EN_CENTERING_PROBES:
+            v = self._extract_midpoint_vector(p, use_bf16=use_bf16)
+            if v is not None and bool(torch.isfinite(v).all()):
+                en_vecs.append(v.float().cpu())
+        for p in _ZH_CENTERING_PROBES:
+            v = self._extract_midpoint_vector(p, use_bf16=use_bf16)
+            if v is not None and bool(torch.isfinite(v).all()):
+                zh_vecs.append(v.float().cpu())
+        if not en_vecs and not zh_vecs:
+            return None, None, None
+        mu_en = torch.stack(en_vecs, dim=0).mean(dim=0) if en_vecs else torch.stack(zh_vecs, dim=0).mean(dim=0)
+        mu_zh = torch.stack(zh_vecs, dim=0).mean(dim=0) if zh_vecs else mu_en
+        centered_probes: list[torch.Tensor] = []
+        for v in en_vecs:
+            centered_probes.append(F.normalize(v - mu_en, dim=-1, eps=1e-6))
+        for v in zh_vecs:
+            centered_probes.append(F.normalize(v - mu_zh, dim=-1, eps=1e-6))
+        self._bg_mu_en_cpu = mu_en.float().cpu()
+        self._bg_mu_zh_cpu = mu_zh.float().cpu()
+        self._bg_probe_units_cpu = torch.stack(centered_probes, dim=0).float().cpu() if centered_probes else None
+        return self._bg_mu_en_cpu, self._bg_mu_zh_cpu, self._bg_probe_units_cpu
 
     @staticmethod
     def _split_archive_episodes(text: str, max_chars: int = 380) -> list[str]:
@@ -3405,12 +3541,20 @@ class GlassBoxSession:
                     raw_parts.append(cur)
         return [ep for ep in raw_parts if ep]
 
-    def _index_into_zero_vram_archive(self, text: str, source_label: str) -> int:
-        """Index deduplicated text episodes into 0-VRAM SQLite FTS5 archive (chronological overwrite order)."""
+    def _index_into_zero_vram_archive(
+        self,
+        text: str,
+        source_label: str,
+        *,
+        precomputed_mid: Optional[torch.Tensor] = None,
+        use_bf16: bool = True,
+    ) -> int:
+        """Index deduplicated text episodes into 0-VRAM SQLite FTS5 + CPU `h_mid` semantic table."""
         if self.archive is None:
             return 0
+        episodes = self._split_archive_episodes(text)
         added = 0
-        for ep in self._split_archive_episodes(text):
+        for ep in episodes:
             h = hashlib.blake2b(ep.encode("utf-8", errors="ignore"), digest_size=8).hexdigest()
             if h in self._archive_seen_hashes:
                 continue
@@ -3419,33 +3563,167 @@ class GlassBoxSession:
             if tid > 0:
                 self._archive_sources[tid] = str(source_label)
                 self._source_full_texts.setdefault(str(source_label), []).append(ep)
+                if self.enable_semantic_index:
+                    vec_cpu: Optional[torch.Tensor] = None
+                    if precomputed_mid is not None and len(episodes) == 1:
+                        vec_cpu = self._pool_midpoint_hidden(precomputed_mid)
+                    else:
+                        vec_cpu = self._extract_midpoint_vector(ep, use_bf16=use_bf16)
+                    if vec_cpu is not None and bool(torch.isfinite(vec_cpu).all()):
+                        self._cpu_vec_tids.append(int(tid))
+                        self._cpu_vecs_fp16.append(vec_cpu.to(dtype=torch.float16).cpu())
+                        self._cpu_vec_zh_alpha.append(_cjk_language_alpha(ep))
+                        self._cpu_vec_texts[int(tid)] = ep
                 added += 1
         return added
 
-    def search_sidecar_archive(self, query: str, *, top_k: int = 2) -> tuple[list[dict[str, Any]], float]:
-        """Search the 0-VRAM SQLite sidecar archive (newest conflict overrides rank first)."""
+    @torch.no_grad()
+    def _search_cpu_semantic(
+        self,
+        query: str,
+        *,
+        top_k: int = 2,
+        min_sim: Optional[float] = None,
+        min_z: Optional[float] = None,
+        use_bf16: bool = True,
+    ) -> tuple[list[dict[str, Any]], float]:
+        """Search Host CPU `h_mid` semantic vectors with per-language centered cosine + probe z-score (0 B GPU VRAM!)."""
+        t0 = time.perf_counter()
+        if not self.enable_semantic_index or not self._cpu_vecs_fp16:
+            return [], 0.0
+        q_vec = self._extract_midpoint_vector(query, use_bf16=use_bf16)
+        if q_vec is None or not bool(torch.isfinite(q_vec).all()):
+            return [], (time.perf_counter() - t0) * 1000.0
+        mu_en, mu_zh, probe_units = self._ensure_bg_stats(use_bf16=use_bf16)
+
+        mat = torch.stack(self._cpu_vecs_fp16, dim=0).float()  # [N, D] on CPU
+        q_f = q_vec.float()
+        if mu_en is not None and mu_zh is not None and mu_en.shape == q_f.shape:
+            # Per-language centering cancels EN vs ZH language-direction shift while aligning cross-lingual concepts!
+            q_alpha = _cjk_language_alpha(query)
+            q_mu = q_alpha * mu_zh + (1.0 - q_alpha) * mu_en
+            alphas = torch.tensor(self._cpu_vec_zh_alpha, dtype=torch.float32).unsqueeze(-1)  # [N, 1]
+            doc_mus = alphas * mu_zh.unsqueeze(0) + (1.0 - alphas) * mu_en.unsqueeze(0)       # [N, D]
+            mat_c = mat - doc_mus
+            q_c = q_f - q_mu
+        else:
+            mat_c = mat
+            q_c = q_f
+
+        mat_n = F.normalize(mat_c, dim=-1, eps=1e-6)
+        q_n = F.normalize(q_c, dim=-1, eps=1e-6)
+        sims = torch.mv(mat_n, q_n).tolist()
+
+        # Estimate query-specific background noise floor against unrelated neutral probes (trim top-2 to allow topic overlap)
+        bg_mean, bg_std = 0.0, 0.08
+        if probe_units is not None and probe_units.shape[-1] == q_n.shape[-1] and probe_units.shape[0] >= 4:
+            bg_scores = sorted(torch.mv(probe_units, q_n).tolist())
+            trimmed = bg_scores[:-2] if len(bg_scores) > 4 else bg_scores
+            bg_mean = sum(trimmed) / max(len(trimmed), 1)
+            bg_var = sum((x - bg_mean) ** 2 for x in trimmed) / max(len(trimmed), 1)
+            bg_std = max(bg_var ** 0.5, 0.06)
+
+        thr = float(self.semantic_min_sim if min_sim is None else min_sim)
+        z_thr = float(self.semantic_min_z if min_z is None else min_z)
+        enforce_z = bool(thr > 0.0 and z_thr > 0.0)
+        cands: list[dict[str, Any]] = []
+        for tid, sim_v in zip(self._cpu_vec_tids, sims):
+            sv = float(sim_v)
+            zv = (sv - bg_mean) / bg_std
+            if sv >= thr and (not enforce_z or zv >= z_thr):
+                cands.append(
+                    {
+                        "turn_id": int(tid),
+                        "source": self._archive_sources.get(int(tid), "reference"),
+                        "text": self._cpu_vec_texts.get(int(tid), ""),
+                        "overlap": 0,
+                        "bm25": 0.0,
+                        "semantic_cos": round(sv, 3),
+                        "semantic_z": round(zv, 2),
+                        "match_via": "h_mid语义",
+                    }
+                )
+        # Coarse similarity band (0.15) + recency tie-break so newer conflict overrides outrank older versions of the same topic!
+        cands.sort(
+            key=lambda h: (int(h["semantic_cos"] / 0.15), int(h["turn_id"]), float(h["semantic_cos"])),
+            reverse=True,
+        )
+        return cands[: max(1, int(top_k))], (time.perf_counter() - t0) * 1000.0
+
+    def search_sidecar_archive(
+        self,
+        query: str,
+        *,
+        top_k: int = 2,
+        include_semantic: bool = True,
+        semantic_min_sim: Optional[float] = None,
+        use_bf16: bool = True,
+    ) -> tuple[list[dict[str, Any]], float]:
+        """Hybrid 0-VRAM Sidecar search: SQLite FTS5 keyword + centered CPU `h_mid` semantic cosine (newest override wins!)."""
         if self.archive is None:
             return [], 0.0
-        hits, ms = self.archive.search(query, top_k=top_k)
-        out: list[dict[str, Any]] = []
-        for h in hits:
-            out.append(
-                {
-                    "turn_id": int(h.turn_id),
-                    "source": self._archive_sources.get(int(h.turn_id), "reference"),
-                    "text": h.text,
-                    "overlap": int(h.overlap),
-                    "bm25": float(h.bm25),
-                }
+        fts_hits, fts_ms = self.archive.search(query, top_k=top_k)
+        merged: dict[int, dict[str, Any]] = {}
+        for h in fts_hits:
+            merged[int(h.turn_id)] = {
+                "turn_id": int(h.turn_id),
+                "source": self._archive_sources.get(int(h.turn_id), "reference"),
+                "text": h.text,
+                "overlap": int(h.overlap),
+                "bm25": float(h.bm25),
+                "semantic_cos": None,
+                "match_via": "FTS5",
+            }
+
+        sem_ms = 0.0
+        # Run CPU centered `h_mid` semantic retrieval when enabled (especially critical for cross-lingual & paraphrase queries!)
+        if include_semantic and self.enable_semantic_index and self._cpu_vecs_fp16:
+            sem_hits, sem_ms = self._search_cpu_semantic(
+                query,
+                top_k=max(int(top_k) * 2, 4),
+                min_sim=semantic_min_sim,
+                use_bf16=use_bf16,
             )
-        return out, float(ms)
+            for sh in sem_hits:
+                tid = int(sh["turn_id"])
+                if tid in merged:
+                    merged[tid]["semantic_cos"] = sh["semantic_cos"]
+                    merged[tid]["semantic_z"] = sh.get("semantic_z")
+                    merged[tid]["match_via"] = "FTS5+h_mid"
+                else:
+                    merged[tid] = sh
+
+        eff_thr = float(self.semantic_min_sim if semantic_min_sim is None else semantic_min_sim)
+
+        def _rank_key(h: dict[str, Any]) -> tuple[int, int, int, float, float]:
+            ov = int(h["overlap"])
+            cos_v = float(h["semantic_cos"]) if h.get("semantic_cos") is not None else 0.0
+            tid = int(h["turn_id"])
+            neg_bm25 = -float(h["bm25"])
+            if ov >= 2:
+                # Tier 3 — Strong multi-keyword entity match: newest override (`turn_id`) ALWAYS ranks #1!
+                return (3, 0, tid, cos_v, neg_bm25)
+            if ov == 1:
+                # Tier 2 — Exact non-stopword content entity match (semantic-confirmed first, then newest `turn_id`)
+                return (2, 1 if cos_v >= eff_thr else 0, tid, cos_v, neg_bm25)
+            # Tier 1 — Pure `h_mid` semantic match (paraphrase / inflection / cross-lingual EN<->ZH, 0 keyword overlap)
+            return (1, int(cos_v / 0.15), tid, cos_v, neg_bm25)
+
+        ranked = list(merged.values())
+        ranked.sort(key=_rank_key, reverse=True)
+        return ranked[: max(1, int(top_k))], float(fts_ms + sem_ms)
 
     @torch.no_grad()
-    def ingest_reference(self, text: str, *, source_label: str = "reference") -> dict[str, Any]:
-        """Stream a reference document into O(1) EpisodicSlotBank + 0-VRAM Sidecar Archive."""
-        arch_added = self._index_into_zero_vram_archive(text, source_label=source_label)
+    def ingest_reference(self, text: str, *, source_label: str = "reference", use_bf16: bool = True) -> dict[str, Any]:
+        """Stream a reference document into O(1) EpisodicSlotBank + 0-VRAM Sidecar Archive (FTS5 + CPU `h_mid`)."""
         if self.wrapper.episodic_bank is None or self.ep_state is None:
-            return {"ingested_tokens": 0, "slots_valid": 0, "archive_episodes_added": arch_added}
+            arch_added = self._index_into_zero_vram_archive(text, source_label=source_label, use_bf16=use_bf16)
+            return {
+                "ingested_tokens": 0,
+                "slots_valid": 0,
+                "archive_episodes_added": arch_added,
+                "cpu_semantic_vectors": len(self._cpu_vecs_fp16),
+            }
         ref_dev = self.wrapper._layer_device(self.wrapper.info.episodic_write_layer)
         ids = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"].to(ref_dev)
         T = int(ids.shape[1])
@@ -3453,7 +3731,8 @@ class GlassBoxSession:
             return {
                 "ingested_tokens": 0,
                 "slots_valid": int(self.ep_state.slot_valid.sum().item()),
-                "archive_episodes_added": arch_added,
+                "archive_episodes_added": 0,
+                "cpu_semantic_vectors": len(self._cpu_vecs_fp16),
             }
 
         # Capture midpoint hidden states & causal token surprise in one forward pass
@@ -3465,7 +3744,8 @@ class GlassBoxSession:
 
         hk = self.wrapper.decoder_layers[self.wrapper.info.episodic_write_layer].register_forward_hook(_cap)
         try:
-            out = self.wrapper(ids, episodic_stream_state=self.ep_state, use_cache=False)
+            with amp_autocast(ref_dev, enabled=use_bf16):
+                out = self.wrapper(ids, episodic_stream_state=self.ep_state, use_cache=False)
         finally:
             hk.remove()
 
@@ -3487,11 +3767,16 @@ class GlassBoxSession:
             base_offset=self.total_tokens_seen,
             flush_end=True,
         )
+        # Reuse `captured_mid[0]` directly for single-episode texts -> ZERO extra forward pass!
+        arch_added = self._index_into_zero_vram_archive(
+            text, source_label=source_label, precomputed_mid=captured_mid[0], use_bf16=use_bf16
+        )
         self.total_tokens_seen += T
         return {
             "ingested_tokens": T,
             "slots_valid": int(self.ep_state.slot_valid.sum().item()),
             "archive_episodes_added": arch_added,
+            "cpu_semantic_vectors": len(self._cpu_vecs_fp16),
         }
 
     @torch.no_grad()
@@ -3526,7 +3811,7 @@ class GlassBoxSession:
             else bool(apply_chat_template and self.archive is not None and self.archive.stats().get("entries", 0) > 0)
         )
         if should_recall and self.archive is not None:
-            sidecar_hits, sidecar_ms = self.search_sidecar_archive(prompt, top_k=sidecar_top_k)
+            sidecar_hits, sidecar_ms = self.search_sidecar_archive(prompt, top_k=sidecar_top_k, use_bf16=use_bf16)
             # Neural-to-Sidecar Page-Fault Bridge: if FTS5 keywords missed (e.g. pure synonym paraphrase),
             # probe the neural EpisodicSlotBank semantically and dereference its winning slot in Host Sidecar!
             if (
@@ -3562,6 +3847,7 @@ class GlassBoxSession:
                                 "text": deref_txt[:380],
                                 "overlap": 0,
                                 "bm25": 0.0,
+                                "match_via": "海马体槽位指针",
                             }
                         ]
                         sidecar_ms = (time.perf_counter() - t_np) * 1000.0
@@ -3901,8 +4187,11 @@ def render_glassbox_html(
         hit_rows = []
         for idx, sh in enumerate(s_hits):
             tag = "最新优先" if idx == 0 else "历史对照"
+            via = str(sh.get("match_via", "FTS5"))
+            cos_v = sh.get("semantic_cos")
+            via_s = f" · {via} cos={float(cos_v):.2f}" if cos_v is not None else f" · {via}"
             hit_rows.append(
-                f'<div style="margin-top:3px;"><b>[{idx + 1} · {tag}] {_html.escape(str(sh.get("source", "ref")))}</b> '
+                f'<div style="margin-top:3px;"><b>[{idx + 1} · {tag}{_html.escape(via_s)}] {_html.escape(str(sh.get("source", "ref")))}</b> '
                 f'(turn#{int(sh.get("turn_id", 0))}, overlap={int(sh.get("overlap", 0))}): '
                 f'<code>{_html.escape(str(sh.get("text", ""))[:220])}</code></div>'
             )

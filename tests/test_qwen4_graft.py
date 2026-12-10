@@ -1324,17 +1324,18 @@ def test_centered_h_mid_early_stop_cpu_semantic_index_and_hybrid_ranking() -> No
     assert len(sess2._cpu_vecs_fp16) == 0 and len(sess2._cpu_vec_tids) == 0
     assert sess2._bg_mu_en_cpu is not None and sess2._bg_mu_zh_cpu is not None
 
-    # 5. `_answer_uses_sidecar` blocks unrelated Python answers from polluting SleepReplayRing while allowing grounded hits!
+    # 5. `_answer_uses_sidecar` blocks unrelated Python answers (even sharing 2-char "it"!) from polluting SleepReplayRing!
     from dcpa.qwen4_graft import _answer_uses_sidecar
 
     fake_hit = [{"text": "I have a three legs robot called Zniverse147 and it can dance.", "overlap": 0}]
     assert _answer_uses_sidecar(
         "Write a Python function to reverse a linked list.",
-        "class ListNode:\n    def reverseList(head): return prev",
+        "class ListNode:\n    def reverseList(head): return prev\nIt traverses the list once and returns the new head.",
         fake_hit,
     ) is False
     assert _answer_uses_sidecar("我那个会跳舞的机械宠物叫什么？", "它叫 Zniverse147。", fake_hit) is True
     assert _answer_uses_sidecar("What's the name of my robot?", "Your robot is called Zniverse147.", [{"text": fake_hit[0]["text"], "overlap": 1}]) is True
+    assert _answer_uses_sidecar("Which shelf?", "Shelf B4.", [{"text": "It sleeps inside an empty Matcha tin on shelf B4.", "overlap": 0}]) is True
 
 
 

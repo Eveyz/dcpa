@@ -3338,7 +3338,10 @@ _GROUNDING_STOPWORDS: frozenset[str] = frozenset(
         "are", "not", "but", "you", "your", "our", "their", "his", "her", "its", "can", "will",
         "would", "could", "should", "about", "into", "over", "after", "before", "based", "note",
         "notes", "user", "question", "answer", "here", "there", "where", "when", "what", "which",
-        "who", "how", "why", "also", "just", "only", "very", "more", "some", "any", "all",
+        "who", "how", "why", "also", "just", "only", "very", "more", "some", "any", "all", "one",
+        "two", "use", "uses", "used", "using", "new", "get", "set", "call", "called", "name",
+        "named", "say", "said", "like", "make", "made", "each", "once", "then", "than", "them",
+        "they", "she", "him", "out", "now", "way", "may", "own",
     }
 )
 
@@ -3350,11 +3353,13 @@ def _answer_uses_sidecar(prompt: str, answer: str, sidecar_hits: Sequence[dict[s
     # Strong multi-keyword lexical hits (overlap >= 2) are already tightly grounded to the query entity
     if max(int(h.get("overlap", 0)) for h in sidecar_hits) >= 2:
         return True
-    p_toks = {t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", str(prompt))}
-    a_toks = {t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", str(answer))}
+    # Require >=3-char content tokens OR alphanumeric codes containing a digit (e.g. "B4", "9443", "7") so 2-char words like "it" never false-match!
+    tok_pat = r"(?:[A-Za-z0-9_]*\d[A-Za-z0-9_]*|[A-Za-z_]{3,})"
+    p_toks = {t.lower() for t in re.findall(tok_pat, str(prompt))}
+    a_toks = {t.lower() for t in re.findall(tok_pat, str(answer))}
     h_toks: set[str] = set()
     for h in sidecar_hits:
-        h_toks.update(t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", str(h.get("text", ""))))
+        h_toks.update(t.lower() for t in re.findall(tok_pat, str(h.get("text", ""))))
     novel_ascii = (h_toks - p_toks - _GROUNDING_STOPWORDS) & a_toks
     if novel_ascii:
         return True
@@ -3859,10 +3864,12 @@ class GlassBoxSession:
         )
         if should_recall and self.archive is not None:
             sidecar_hits, sidecar_ms = self.search_sidecar_archive(prompt, top_k=sidecar_top_k, use_bf16=use_bf16)
-            # Neural-to-Sidecar Page-Fault Bridge: if FTS5 keywords missed (e.g. pure synonym paraphrase),
-            # probe the neural EpisodicSlotBank semantically and dereference its winning slot in Host Sidecar!
+            # Neural-to-Sidecar Page-Fault Bridge: ONLY used when CPU `h_mid` semantic index is disabled.
+            # When `enable_semantic_index=True`, calibrated `h_mid` already evaluated semantic match cleanly
+            # and must NOT be overridden by an uncalibrated 1-slot neural softmax!
             if (
                 not sidecar_hits
+                and not self.enable_semantic_index
                 and self.wrapper.episodic_bank is not None
                 and self.ep_state is not None
                 and self.sidecar is not None

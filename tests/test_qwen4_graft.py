@@ -1155,10 +1155,19 @@ def test_awake_capture_and_multi_night_sleep_consolidation_loop(tmp_path: Path) 
     assert rep1["nights_completed"] == 1
     assert rep1["short_term_memory_cleared"] is True
     assert out_plug.is_file()
-    # Short-term Sidecar was wiped clean, while BOTH `medical_sibling` and newly consolidated `personal_sleep` are mounted!
+    # Short-term Sidecar AND neural ep_state MUST BOTH be wiped clean!
     assert sess.archive.stats()["entries"] == 0
+    assert sess.ep_state is not None and int(sess.ep_state.slot_valid.sum().item()) == 0
+    assert sess.sidecar is not None and len(sess.sidecar.entries) == 0
     assert set(wrapper.list_mounted_plugins()) == {"medical_sibling", "personal_sleep"}
     assert ring.stats()["pending"] == 0 and ring.stats()["consolidated"] == 2
+
+    # Regression: repetitive garbage loops & 1-char prompts must never auto-capture into SleepReplayRing
+    from dcpa.qwen4_graft import _is_repetitive_garbage
+
+    assert _is_repetitive_garbage("Zn, Cu, Fe, Ni, Cr, Mn, Co, Ni, " * 8) is True
+    assert _is_repetitive_garbage('名字叫"光"的"光"的"光"的"光"的"光"的"光"的"光"的"光"') is True
+    assert _is_repetitive_garbage("Your daughter is three years old and attends True Light Kindergarten.") is False
 
     # Base model weights 100% untouched bit-for-bit!
     for k, orig in base_snapshot.items():

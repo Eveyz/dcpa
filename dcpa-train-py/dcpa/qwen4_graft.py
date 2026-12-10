@@ -2549,6 +2549,13 @@ def train_qwen4_plugin(
                     f"| rep={rep_v:.5f} | att={att_v:.5f}",
                     flush=True,
                 )
+            # In sleep mode on few episodes, stop early once well-learned so `w_d` doesn't explode & cause repetition loops
+            if str(mode) == "sleep" and main_step >= max(12, len(train_batches) * 4) and nll_v < 0.08 and rep_v < 1e-4:
+                print(
+                    f"  [Qwen4 Plugin:{pack_id}] Early-stopped sleep main at step {main_step}/{n_main} (nll={nll_v:.4f}) to prevent overfit residual explosion.",
+                    flush=True,
+                )
+                break
             if ckpt_p is not None and save_every > 0 and (main_step % int(save_every) == 0) and main_step < n_main:
                 _persist_ckpt("main", main_step, 0)
             if max_wall_hours > 0 and (time.time() - t_start) / 3600.0 >= float(max_wall_hours) and main_step < n_main:
@@ -2634,6 +2641,7 @@ def train_qwen4_plugin(
                 with amp_autocast(ref_dev, enabled=eff_bf16):
                     out = wrapper(ids, attention_mask=am_d, use_cache=False)
                 nll_p = _compute_masked_causal_nll(out.logits, ids, lm_d)
+                nll_p_v = float(nll_p.item())
                 nll_p.backward()
                 del out, nll_p
                 torch.nn.utils.clip_grad_norm_([plugin_mod.w_gu, plugin_mod.w_d, plugin_mod.alpha_raw], 1.0)
@@ -2643,6 +2651,8 @@ def train_qwen4_plugin(
                         if bool(sealed_mask[l_i].any()):
                             plugin_mod.w_d.data[l_i, sealed_mask[l_i]] = 0.0
                 polish_step = p_i + 1
+                if str(mode) == "sleep" and polish_step >= max(4, len(train_batches) * 2) and nll_p_v < 0.08:
+                    break
                 if ckpt_p is not None and save_every > 0 and (polish_step % int(save_every) == 0) and polish_step < n_polish:
                     _persist_ckpt("polish", main_step, polish_step)
                 if max_wall_hours > 0 and (time.time() - t_start) / 3600.0 >= float(max_wall_hours) and polish_step < n_polish:
@@ -2879,6 +2889,25 @@ def _strip_think_tags(text: str) -> str:
     if s.startswith("<think>"):
         return ""
     return s.strip()
+
+
+def _is_repetitive_garbage(text: str) -> bool:
+    """Detect degenerate repetition loops (e.g. `the light of the sun, ...` or `Zn, Cu, Fe, ...`) before sleep capture."""
+    s = str(text or "").strip()
+    if len(s) < 24:
+        return False
+    # Check character-level n-gram repetition (catches CJK loops like `的"光"的"光"的"光"` too!)
+    n_c = 5
+    if len(s) >= 24:
+        chunks = [s[i : i + n_c] for i in range(0, len(s) - n_c + 1, 2)]
+        if len(chunks) >= 8 and (len(set(chunks)) / float(len(chunks))) < 0.48:
+            return True
+    words = s.lower().split()
+    if len(words) >= 12:
+        trigrams = [tuple(words[i : i + 3]) for i in range(len(words) - 2)]
+        if trigrams and (len(set(trigrams)) / float(len(trigrams))) < 0.55:
+            return True
+    return False
 
 
 _REFUSAL_MARKERS: tuple[str, ...] = (
@@ -3125,18 +3154,18 @@ def consolidate_qwen4_sleep_ring(
     pack_id: str = "personal_sleep",
     out_plugin: Optional[str | Path] = None,
     anchors_jsonl: Optional[str | Path] = None,
-    anchor_batches_limit: int = 8,
-    steps: int = 60,
-    polish_steps: int = 20,
+    anchor_batches_limit: int = 24,
+    steps: int = 45,
+    polish_steps: int = 15,
     experts_per_layer: int = 2,
-    hidden_dim: int = 256,
-    lr: float = 3e-3,
+    hidden_dim: int = 128,
+    lr: float = 1.2e-3,
     batch_size: int = 2,
     max_seq_len: int = 384,
-    safety_margin: float = 0.025,
+    safety_margin: float = 0.04,
     clear_short_term_memory: bool = True,
     use_bf16: Optional[bool] = None,
-    log_every: int = 20,
+    log_every: int = 15,
 ) -> tuple[Optional[Qwen4PluginPack], dict[str, Any]]:
     """Run in-session Milestone 2 offline sleep consolidation on `session.sleep_ring`!
 
@@ -3189,6 +3218,7 @@ def consolidate_qwen4_sleep_ring(
 
     pack: Optional[Qwen4PluginPack] = None
     summary: dict[str, Any] = {}
+    need_clear_short_term = False
     try:
         cand_pack, report = train_qwen4_plugin(
             wrapper,
@@ -3236,17 +3266,18 @@ def consolidate_qwen4_sleep_ring(
                 summary["saved"] = True
             ring.mark_consolidated([ep.episode_id for ep in episodes])
             summary["nights_completed"] = ring.nights_completed
-            if clear_short_term_memory:
-                session.reset_episodic_memory()
-                summary["short_term_memory_cleared"] = True
+            need_clear_short_term = bool(clear_short_term_memory)
         else:
             # Keep previous valid sleep pack untouched on Gate 5 rejection
             wrapper.unmount_plugin(pack_id)
             if prev_self_pack is not None:
                 wrapper.mount_plugin(prev_self_pack)
     finally:
-        # Restore episodic bank, sibling plugins, eval mode, and DISABLE gradient checkpointing for fast KV-cached chat!
+        # Restore episodic bank FIRST so `session.reset_episodic_memory()` genuinely clears `ep_state` & `sidecar`!
         wrapper.episodic_bank = ep_bak
+        if need_clear_short_term:
+            session.reset_episodic_memory()
+            summary["short_term_memory_cleared"] = True
         for sid, spk in sibling_packs.items():
             wrapper.mount_plugin(spk)
         for ck_tgt in (
@@ -3746,14 +3777,15 @@ class GlassBoxSession:
 
         # Awake daytime auto-capture into `Qwen4SleepReplayRing` (Hippocampus -> Neocortex sleep queue!)
         sleep_captured_reason: Optional[str] = None
-        if self.sleep_ring is not None and self.auto_capture_sleep and events:
+        if self.sleep_ring is not None and self.auto_capture_sleep and events and len(prompt.strip()) >= 4:
             clean_ans = _strip_think_tags(final_text)
             ans_low = clean_ans.lower()
             is_refusal = any(m in ans_low for m in _REFUSAL_MARKERS)
+            is_loop = _is_repetitive_garbage(clean_ans)
             sleep_plug_fired = any(
                 float(e.plugin_activations.get("personal_sleep", 0.0)) > 0.05 for e in events
             )
-            if clean_ans and len(clean_ans) >= 4 and not is_refusal:
+            if clean_ans and len(clean_ans) >= 4 and not is_refusal and not is_loop:
                 if sidecar_hits:
                     self.sleep_ring.add_episode(
                         prompt, clean_ans, peak_surprise_z=float(peak_z), reason="sidecar_grounded", pinned=False

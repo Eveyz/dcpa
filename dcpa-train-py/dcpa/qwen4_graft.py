@@ -848,6 +848,9 @@ def compute_true_sparse_plugin_residual(
     eps: float = 1e-6,
     valid_mask: Optional[torch.Tensor] = None,
     eligible_pack_ids: Optional[set[str]] = None,
+    per_sample_eligible_mask: Optional[torch.Tensor] = None,
+    probe_only: bool = False,
+    probe_out_sr: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
     competition_ratio: float = 0.10,
     competition_min_act_rate: float = 0.04,
     record_attribution: Optional[dict[str, float]] = None,
@@ -856,10 +859,11 @@ def compute_true_sparse_plugin_residual(
 ) -> torch.Tensor:
     """True-sparse Additive Dead-Zone plugin forward (0 FLOPs & exact 0.0 drift when dead-zone closed).
 
-    Supports Sequence-Anchored Competitive Multi-Pack Routing (zero retraining!): when >=2 packs
-    are mounted simultaneously at inference time, weak off-domain hijackers (e.g. <10% of dominant
-    pack's sequence-wide excess cosine margin AND <4% active token rate) are pruned per-sample
-    before SwiGLU execution, and unbiased excess cosine margin `d = ReLU(cos - tau)` ranks Top-K.
+    Supports Global All-Layer Sequence-Anchored Competitive Multi-Pack Routing (zero retraining!):
+    when >=2 packs are mounted simultaneously at inference time, global across-all-layers excess
+    cosine margin `S_p` and active token fraction `R_p` prune weak off-domain hijackers across ALL
+    layers (preventing early-layer residual hijacking of deeper-layer domain packs!), and unbiased
+    excess cosine margin `d = ReLU(cos - tau)` ranks Top-K.
     """
     orig_shape = x_normed.shape
     D = orig_shape[-1]
@@ -882,9 +886,8 @@ def compute_true_sparse_plugin_residual(
 
     cos_sim = F.linear(h_hat, all_keys)  # [N, E_total]
     d = F.relu(cos_sim - all_tau.unsqueeze(0))
-    g_all = torch.tanh(all_alpha.unsqueeze(0) * d)  # [N, E_total]
 
-    # Build normalized valid token mask `vm_flat` ([N]) for sequence competition & pad-free mean telemetry
+    # Build normalized valid token mask `vm_2d` ([B, T]) for sequence competition & pad-free mean telemetry
     has_3d = x_normed.ndim == 3
     vm_2d: Optional[torch.Tensor] = None
     if has_3d:
@@ -894,15 +897,44 @@ def compute_true_sparse_plugin_residual(
         else:
             vm_2d = torch.ones((B_sz, T_sz), device=dev, dtype=torch.float32)
 
+    # Global unperturbed probe mode: collect per-sample `[B, P]` excess margin & active rate with ZERO residual mutation!
+    if probe_only:
+        if has_3d and vm_2d is not None and probe_out_sr is not None:
+            B_sz, T_sz, _ = orig_shape
+            d_3d = d.view(B_sz, T_sz, -1)
+            denom = vm_2d.sum(dim=1).clamp_min(1.0)
+            s_list: list[torch.Tensor] = []
+            r_list: list[torch.Tensor] = []
+            off_e = 0
+            for e_p in pack_sizes:
+                d_p = d_3d[:, :, off_e : off_e + e_p].max(dim=-1).values * vm_2d
+                s_list.append(d_p.sum(dim=1) / denom)
+                r_list.append((d_p > 0.0).float().sum(dim=1) / denom)
+                off_e += e_p
+            probe_out_sr.append((torch.stack(s_list, dim=-1).detach().cpu(), torch.stack(r_list, dim=-1).detach().cpu()))
+        return torch.zeros(orig_shape, device=dev, dtype=out_dtype)
+
+    g_all = torch.tanh(all_alpha.unsqueeze(0) * d)  # [N, E_total]
+
     # Sequence-Anchored Competitive Multi-Pack Routing (inference-only when >=2 packs mounted!)
     if not torch.is_grad_enabled() and len(packs) >= 2:
-        if has_3d and orig_shape[1] >= 4 and float(competition_ratio) > 0.0:
+        if per_sample_eligible_mask is not None and has_3d:
+            B_sz, T_sz, _ = orig_shape
+            elig_bp = per_sample_eligible_mask.to(device=dev, dtype=torch.bool)
+            elig_cols: list[torch.Tensor] = []
+            for p_i, e_p in enumerate(pack_sizes):
+                elig_cols.append(elig_bp[:, p_i : p_i + 1].expand(B_sz, e_p))
+            elig_be = torch.cat(elig_cols, dim=-1).to(dtype=d.dtype)
+            elig_ne = elig_be.unsqueeze(1).expand(B_sz, T_sz, -1).reshape(N, -1)
+            d = d * elig_ne
+            g_all = g_all * elig_ne
+        elif has_3d and orig_shape[1] >= 4 and float(competition_ratio) > 0.0:
             B_sz, T_sz, _ = orig_shape
             assert vm_2d is not None
             d_3d = d.view(B_sz, T_sz, -1)
             denom = vm_2d.sum(dim=1).clamp_min(1.0)  # [B]
-            s_list: list[torch.Tensor] = []
-            r_list: list[torch.Tensor] = []
+            s_list = []
+            r_list = []
             off_e = 0
             for pid, e_p in zip(pack_ids, pack_sizes):
                 d_p = d_3d[:, :, off_e : off_e + e_p].max(dim=-1).values * vm_2d  # [B, T]
@@ -922,8 +954,7 @@ def compute_true_sparse_plugin_residual(
                 | (s_mat >= float(competition_ratio) * s_max)
                 | (r_mat >= float(competition_min_act_rate))
             )  # [B, P]
-            # Expand per-pack eligibility to [B, T, E_total] -> [N, E_total]
-            elig_cols: list[torch.Tensor] = []
+            elig_cols = []
             for p_i, e_p in enumerate(pack_sizes):
                 elig_cols.append(elig_bp[:, p_i : p_i + 1].expand(B_sz, e_p))
             elig_be = torch.cat(elig_cols, dim=-1).to(dtype=d.dtype)  # [B, E_total]
@@ -1733,6 +1764,9 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self.last_plugin_mean_activation: dict[str, float] = {}
         self._sticky_eligible_packs: Optional[set[str]] = None
         self._cur_prompt_evidence: Optional[dict[str, tuple[float, float, int]]] = None
+        self._cur_probe_mode: bool = False
+        self._cur_probe_sr: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None
+        self._cur_per_sample_elig: Optional[torch.Tensor] = None
         self.last_episodic_stats: dict[str, Any] = {}
         self.last_ortho_loss: Optional[torch.Tensor] = None
         self._cache_kwarg_name: str = "past_key_values"
@@ -1770,14 +1804,17 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
                     x_in = inp[0] if (isinstance(inp, tuple) and len(inp) > 0 and isinstance(inp[0], torch.Tensor)) else None
                     if x_in is None:
                         return out
-                    rec = self.last_plugin_attribution if self._cur_telemetry_on else None
-                    rec_mean = self.last_plugin_mean_activation if self._cur_telemetry_on else None
+                    rec = self.last_plugin_attribution if (self._cur_telemetry_on and not self._cur_probe_mode) else None
+                    rec_mean = self.last_plugin_mean_activation if (self._cur_telemetry_on and not self._cur_probe_mode) else None
                     delta = compute_true_sparse_plugin_residual(
                         x_in,
                         l_packs,
                         plugin_top_k=self.plugin_top_k,
                         valid_mask=self._cur_valid_mask,
                         eligible_pack_ids=self._sticky_eligible_packs,
+                        per_sample_eligible_mask=self._cur_per_sample_elig,
+                        probe_only=self._cur_probe_mode,
+                        probe_out_sr=self._cur_probe_sr,
                         competition_ratio=self.multi_pack_competition_ratio,
                         competition_min_act_rate=self.multi_pack_min_act_rate,
                         record_attribution=rec,
@@ -2041,33 +2078,66 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
 
         has_kv = (call_kw.get("past_key_values") is not None) or (call_kw.get("cache") is not None)
         is_cached_decode = bool(has_kv and input_ids.ndim == 2 and int(input_ids.shape[1]) < 4)
+        use_global_probe = bool(
+            not has_kv
+            and not self._cur_grad_active
+            and len(self._mounted_packs) >= 2
+            and self.multi_pack_competition_ratio > 0.0
+            and input_ids.ndim == 2
+            and int(input_ids.shape[1]) >= 4
+        )
         if not is_cached_decode:
             self._sticky_eligible_packs = None
-            self._cur_prompt_evidence = (
-                {} if (not self._cur_grad_active and len(self._mounted_packs) >= 2 and input_ids.ndim == 2 and int(input_ids.shape[0]) == 1 and int(input_ids.shape[1]) >= 4) else None
-            )
-        else:
-            self._cur_prompt_evidence = None
+        self._cur_prompt_evidence = None
+        self._cur_per_sample_elig = None
+        self._cur_probe_mode = False
+        self._cur_probe_sr = None
 
         try:
+            if use_global_probe:
+                # Pass 1: Global all-layer unperturbed dead-zone probe (0 SwiGLU FLOPs, prevents early-layer hijacking!)
+                self._cur_probe_mode = True
+                self._cur_probe_sr = []
+                probe_kw = dict(call_kw)
+                probe_kw.pop("labels", None)
+                with torch.no_grad():
+                    probe_out = self.base_model(input_ids=input_ids, **probe_kw)
+                self._cur_probe_mode = False
+                sr_list = self._cur_probe_sr
+                self._cur_probe_sr = None
+
+                if sr_list:
+                    s_avg = torch.stack([s for s, _ in sr_list], dim=0).mean(dim=0)  # [B, P]
+                    r_avg = torch.stack([r for _, r in sr_list], dim=0).mean(dim=0)  # [B, P]
+                    s_max = s_avg.max(dim=-1, keepdim=True).values  # [B, 1]
+                    if not bool((s_max > 0.0).any()):
+                        # Fast path: ALL mounted packs fell cleanly inside dead-zone across every layer -> return bare output directly!
+                        if labels is None:
+                            return probe_out
+                    else:
+                        elig_bp = (
+                            (s_max <= 0.0)
+                            | (s_avg >= self.multi_pack_competition_ratio * s_max)
+                            | (r_avg >= self.multi_pack_min_act_rate)
+                        )  # [B, P]
+                        self._cur_per_sample_elig = elig_bp
+                        if int(input_ids.shape[0]) == 1:
+                            p_order = list(self._layer_plugin_maps[self.info.plugin_layer_indices[0]].keys())
+                            self._sticky_eligible_packs = {
+                                pid for j, pid in enumerate(p_order) if j < elig_bp.shape[1] and bool(elig_bp[0, j].item())
+                            }
+                del probe_out
+
             out = self.base_model(input_ids=input_ids, **call_kw)
         finally:
+            self._cur_probe_mode = False
+            self._cur_probe_sr = None
+            self._cur_per_sample_elig = None
             n_plug_l = max(1, len(self.info.plugin_layer_indices))
             if self._cur_telemetry_on and self.last_plugin_mean_activation:
                 self.last_plugin_mean_activation = {
                     pid: val / float(n_plug_l) for pid, val in self.last_plugin_mean_activation.items()
                 }
-            if self._cur_prompt_evidence:
-                s_avg = {pid: (sv / max(cnt, 1)) for pid, (sv, _, cnt) in self._cur_prompt_evidence.items()}
-                r_avg = {pid: (rv / max(cnt, 1)) for pid, (_, rv, cnt) in self._cur_prompt_evidence.items()}
-                max_s = max(s_avg.values(), default=0.0)
-                if max_s > 0.0:
-                    self._sticky_eligible_packs = {
-                        pid
-                        for pid in s_avg
-                        if (s_avg[pid] >= self.multi_pack_competition_ratio * max_s)
-                        or (r_avg[pid] >= self.multi_pack_min_act_rate)
-                    }
             self._cur_prompt_evidence = None
             if qsa_train_window is not None and not self._cur_grad_active:
                 self._cur_qsa_train_window = prev_qsa_win

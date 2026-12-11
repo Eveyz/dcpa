@@ -293,3 +293,71 @@ def test_sequence_anchored_multi_pack_competition_prevents_hijacking_and_pad_fre
     assert float(out_dec.abs().max().item()) == 0.0
     assert rec_dec["medical_expert"] == 0.0
 
+    # 4. Global All-Layer Probe prevents an early-layer tiny hijacker from corrupting a deeper-layer dominant pack!
+    from dcpa.qwen4_graft import Qwen4PluginPack, _safe_l2_normalize
+
+    torch.manual_seed(99)
+    base = _MockQwen4Model(vocab_size=256, hidden_size=32, n_layers=8).eval()
+    wrapper = DCPA_Qwen4_GraftWrapper(base, model_id="mock/global-probe", plugin_layers="back_half", enable_episodic=False)
+    ids = torch.randint(1, 120, (1, 16))
+    # Capture actual unperturbed layer MLP inputs on layers 4..7
+    layer_xs: dict[int, torch.Tensor] = {}
+    hks = []
+    from dcpa.qwen4_graft import find_layer_mlp
+
+    for li in wrapper.info.plugin_layer_indices:
+        hks.append(find_layer_mlp(wrapper.decoder_layers[li]).register_forward_hook(lambda m, inp, out, idx=li: layer_xs.__setitem__(idx, inp[0].detach().clone())))
+    with torch.no_grad():
+        wrapper(ids, use_cache=False)
+    for hk in hks:
+        hk.remove()
+
+    # Construct `legal_deep`: quiet on layer 4 (tau=2.0), strongly active on layers 5..7 (matches all tokens!)
+    # Construct `med_early_leak`: tiny leak ONLY on layer 4 token 0 (1/16 = 6.25% on L4 alone -> 1.56% across all 4 layers!), quiet on L5..7!
+    p_idxs = wrapper.info.plugin_layer_indices
+    leg_k, leg_tau, leg_a, leg_gu, leg_d = [], [], [], [], []
+    med_k, med_tau, med_a, med_gu, med_d = [], [], [], [], []
+    for rel_i, li in enumerate(p_idxs):
+        hn = _safe_l2_normalize(layer_xs[li][0])  # [16, 32]
+        mean_dir = _safe_l2_normalize(hn.mean(dim=0, keepdim=True))
+        tok0_dir = hn[0:1]
+        if rel_i == 0:
+            # Layer 4: legal is quiet, medical has a tiny leak on token 0 only (mean_d tiny across all 4 layers)
+            leg_k.append(mean_dir)
+            leg_tau.append(torch.tensor([1.05]))
+            med_k.append(tok0_dir)
+            med_tau.append(torch.tensor([0.99]))
+        else:
+            # Layers 5..7: legal fires strongly across all tokens, medical is completely quiet
+            leg_k.append(mean_dir)
+            leg_tau.append(torch.tensor([0.35]))
+            med_k.append(tok0_dir)
+            med_tau.append(torch.tensor([1.05]))
+        leg_a.append(torch.tensor([4.0]))
+        med_a.append(torch.tensor([20.0]))
+        leg_gu.append(torch.randn(1, 32, 32) * 0.2)
+        leg_d.append(torch.randn(1, 32, 16) * 0.2)
+        med_gu.append(torch.randn(1, 32, 32) * 1.5)  # Huge perturbation if medical hijacks layer 4!
+        med_d.append(torch.randn(1, 32, 16) * 1.5)
+
+    pk_leg = Qwen4PluginPack("legal_deep", p_idxs, torch.stack(leg_k), torch.stack(leg_tau), torch.stack(leg_a), torch.stack(leg_gu), torch.stack(leg_d))
+    pk_med = Qwen4PluginPack("med_early_leak", p_idxs, torch.stack(med_k), torch.stack(med_tau), torch.stack(med_a), torch.stack(med_gu), torch.stack(med_d))
+
+    wrapper.mount_plugin(pk_leg)
+    with torch.no_grad():
+        logits_leg_only = wrapper(ids, use_cache=False).logits.detach().clone()
+    wrapper.mount_plugin(pk_med)
+    with torch.no_grad():
+        logits_both = wrapper(ids, use_cache=False, record_telemetry=True).logits.detach().clone()
+
+    # Global All-Layer Probe saw legal_deep dominates across L4..L7 -> pruned med_early_leak on L4 -> matches single legal_deep!
+    assert float((logits_both - logits_leg_only).abs().max().item()) < 1e-5
+    assert wrapper.last_plugin_mean_activation["med_early_leak"] == 0.0
+    assert wrapper.last_plugin_mean_activation["legal_deep"] > 0.0
+    # Contrast: disabling competition lets med_early_leak hijack Layer 4 and visibly corrupt logits!
+    wrapper.multi_pack_competition_ratio = 0.0
+    with torch.no_grad():
+        logits_unprotected = wrapper(ids, use_cache=False).logits.detach().clone()
+    assert float((logits_unprotected - logits_leg_only).abs().max().item()) > 1e-2
+
+

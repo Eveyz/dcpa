@@ -1768,6 +1768,8 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self._platonic_base_tokenizer: Optional[Any] = None
         self.last_platonic_routing: dict[str, Any] = {}
         self.platonic_pass1_skipped_count: int = 0
+        # Last v1.0 global Pass-1 probe eligibility decision `[B, P]` (CPU bool) for falsification diagnostics
+        self.last_probe_eligible: Optional[torch.Tensor] = None
         self._cur_prompt_evidence: Optional[dict[str, tuple[float, float, int]]] = None
         self._cur_probe_mode: bool = False
         self._cur_probe_sr: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None
@@ -2139,6 +2141,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         )
         if not is_cached_decode:
             self._sticky_eligible_packs = None
+            self.last_probe_eligible = None
         self._cur_prompt_evidence = None
         self._cur_per_sample_elig = None
         self._cur_probe_mode = False
@@ -2186,6 +2189,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
                     r_avg = torch.stack([r for _, r in sr_list], dim=0).mean(dim=0)  # [B, P]
                     s_max = s_avg.max(dim=-1, keepdim=True).values  # [B, 1]
                     if not bool((s_max > 0.0).any()):
+                        self.last_probe_eligible = torch.zeros(tuple(s_avg.shape), dtype=torch.bool)
                         # Fast path: ALL mounted packs fell cleanly inside dead-zone across every layer -> return bare output directly!
                         if labels is None:
                             return probe_out
@@ -2195,6 +2199,8 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
                             | (s_avg >= self.multi_pack_competition_ratio * s_max)
                             | (r_avg >= self.multi_pack_min_act_rate)
                         )  # [B, P]
+                        # Rows whose packs ALL stayed inside the dead-zone are effectively silent (record as no pack firing)
+                        self.last_probe_eligible = (elig_bp & (s_max > 0.0)).detach().cpu()
                         self._cur_per_sample_elig = elig_bp
                         if int(input_ids.shape[0]) == 1:
                             p_order = list(self._layer_plugin_maps[self.info.plugin_layer_indices[0]].keys())

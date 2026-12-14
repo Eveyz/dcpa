@@ -103,6 +103,7 @@ class SIGRegLoss(nn.Module):
         t_max: float = 3.0,
         bandwidth: float = 1.0,
         stat_scale: float = 16.0,
+        scale_by_n: bool = False,
     ) -> None:
         super().__init__()
         self.num_slices = max(16, int(num_slices))
@@ -110,6 +111,9 @@ class SIGRegLoss(nn.Module):
         self.t_max = float(t_max)
         self.bandwidth = float(bandwidth)
         self.stat_scale = float(stat_scale)
+        # `scale_by_n=True` reproduces the classical Epps-Pulley statistic N * int |phi_N - phi|^2 w (as in the
+        # official LeJEPA code, where SIGReg grows with the number of embeddings; pair with lam ~ 0.02).
+        self.scale_by_n = bool(scale_by_n)
 
         # Symmetric integration over [-t_max, t_max] reduces to 2 * [0, t_max] for even integrand
         t_knots = torch.linspace(0.0, self.t_max, self.num_points, dtype=torch.float32)
@@ -150,6 +154,8 @@ class SIGRegLoss(nn.Module):
 
         diff_sq = (ecf_real - self.target_cf.unsqueeze(0)).pow(2) + ecf_imag.pow(2)  # [M, T]
         ep_per_slice = (diff_sq * self.quad_weights.unsqueeze(0)).sum(dim=-1)  # [M]
+        if self.scale_by_n:
+            return ep_per_slice.mean() * float(n)
         return ep_per_slice.mean() * self.stat_scale
 
 

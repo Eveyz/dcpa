@@ -916,8 +916,8 @@ def compute_true_sparse_plugin_residual(
 
     g_all = torch.tanh(all_alpha.unsqueeze(0) * d)  # [N, E_total]
 
-    # Sequence-Anchored Competitive Multi-Pack Routing (inference-only when >=2 packs mounted!)
-    if not torch.is_grad_enabled() and len(packs) >= 2:
+    # Sequence-Anchored Competitive Multi-Pack Routing (inference-only when >=2 packs mounted or Platonic Router active!)
+    if not torch.is_grad_enabled() and (len(packs) >= 2 or per_sample_eligible_mask is not None or eligible_pack_ids is not None):
         if per_sample_eligible_mask is not None and has_3d:
             B_sz, T_sz, _ = orig_shape
             elig_bp = per_sample_eligible_mask.to(device=dev, dtype=torch.bool)
@@ -928,7 +928,7 @@ def compute_true_sparse_plugin_residual(
             elig_ne = elig_be.unsqueeze(1).expand(B_sz, T_sz, -1).reshape(N, -1)
             d = d * elig_ne
             g_all = g_all * elig_ne
-        elif has_3d and orig_shape[1] >= 4 and float(competition_ratio) > 0.0:
+        elif len(packs) >= 2 and has_3d and orig_shape[1] >= 4 and float(competition_ratio) > 0.0:
             B_sz, T_sz, _ = orig_shape
             assert vm_2d is not None
             d_3d = d.view(B_sz, T_sz, -1)
@@ -1763,6 +1763,11 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self.last_plugin_attribution: dict[str, float] = {}
         self.last_plugin_mean_activation: dict[str, float] = {}
         self._sticky_eligible_packs: Optional[set[str]] = None
+        # Optional base-agnostic Platonic Concept Router (replaces 2x-prefill Pass-1 global probe!)
+        self.platonic_router: Optional[Any] = None
+        self._platonic_base_tokenizer: Optional[Any] = None
+        self.last_platonic_routing: dict[str, Any] = {}
+        self.platonic_pass1_skipped_count: int = 0
         self._cur_prompt_evidence: Optional[dict[str, tuple[float, float, int]]] = None
         self._cur_probe_mode: bool = False
         self._cur_probe_sr: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None
@@ -1999,6 +2004,41 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
     def list_mounted_plugins(self) -> list[str]:
         return list(self._mounted_packs.keys())
 
+    def attach_platonic_router(self, router: Optional[Any], *, base_tokenizer: Optional[Any] = None) -> None:
+        """Attach a base-agnostic `PlatonicConceptRouter` to replace 2x-prefill NTP Pass-1 probing."""
+        self.platonic_router = router
+        if base_tokenizer is not None:
+            self._platonic_base_tokenizer = base_tokenizer
+        self._sticky_eligible_packs = None
+        self.last_platonic_routing = {}
+
+    def detach_platonic_router(self) -> None:
+        self.platonic_router = None
+        self._sticky_eligible_packs = None
+        self.last_platonic_routing = {}
+
+    def _decode_prompts_for_platonic_routing(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+    ) -> list[str]:
+        tok = self._platonic_base_tokenizer
+        if tok is None:
+            return []
+        ids_cpu = input_ids.detach().cpu()
+        am_cpu = attention_mask.detach().cpu() if attention_mask is not None else None
+        texts: list[str] = []
+        for b in range(int(ids_cpu.shape[0])):
+            row = ids_cpu[b]
+            if am_cpu is not None and am_cpu.ndim == 2 and am_cpu.shape[0] == ids_cpu.shape[0]:
+                row = row[am_cpu[b] > 0]
+            try:
+                txt = tok.decode(row.tolist(), skip_special_tokens=False)
+            except TypeError:
+                txt = tok.decode(row.tolist())
+            texts.append(str(txt))
+        return texts
+
     # --- O(1) QSA KV Cache Sliding-Window Cap Helper ---
 
     def enforce_o1_kv_cache_cap(self, past_key_values: Any) -> Any:
@@ -2052,6 +2092,7 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         mask_episodic_slot: Optional[int] = None,
         qsa_train_window: Optional[int] = None,
         record_telemetry: bool = False,
+        prompt_texts: Optional[Sequence[str]] = None,
         **hf_kwargs: Any,
     ) -> Any:
         self._cur_token_surp = token_surprise.detach() if token_surprise is not None else None
@@ -2078,8 +2119,18 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
 
         has_kv = (call_kw.get("past_key_values") is not None) or (call_kw.get("cache") is not None)
         is_cached_decode = bool(has_kv and input_ids.ndim == 2 and int(input_ids.shape[1]) < 4)
+        use_platonic_route = bool(
+            self.platonic_router is not None
+            and not has_kv
+            and not self._cur_grad_active
+            and len(self._mounted_packs) >= 1
+            and input_ids.ndim == 2
+            and int(input_ids.shape[1]) >= 4
+            and (prompt_texts is not None or self._platonic_base_tokenizer is not None)
+        )
         use_global_probe = bool(
-            not has_kv
+            not use_platonic_route
+            and not has_kv
             and not self._cur_grad_active
             and len(self._mounted_packs) >= 2
             and self.multi_pack_competition_ratio > 0.0
@@ -2094,7 +2145,31 @@ class DCPA_Qwen4_GraftWrapper(nn.Module):
         self._cur_probe_sr = None
 
         try:
-            if use_global_probe:
+            if use_platonic_route:
+                # Single-pass Platonic Concept Routing (~1–2 ms, skips full 4B Pass-1 probe!)
+                t_pr0 = time.perf_counter()
+                p_texts = (
+                    list(prompt_texts)
+                    if prompt_texts is not None
+                    else self._decode_prompts_for_platonic_routing(input_ids, attention_mask)
+                )
+                p_order = list(self._layer_plugin_maps[self.info.plugin_layer_indices[0]].keys())
+                if len(p_texts) == int(input_ids.shape[0]) and p_order:
+                    pr_out = self.platonic_router.route_texts(p_texts, pack_order=p_order)
+                    elig_bp = pr_out["eligible_mask"]  # [B, P]
+                    self._cur_per_sample_elig = elig_bp
+                    if int(input_ids.shape[0]) == 1:
+                        self._sticky_eligible_packs = {
+                            pid for j, pid in enumerate(p_order) if j < elig_bp.shape[1] and bool(elig_bp[0, j].item())
+                        }
+                    self.platonic_pass1_skipped_count += 1
+                    self.last_platonic_routing = {
+                        "latency_ms": (time.perf_counter() - t_pr0) * 1000.0,
+                        "pack_order": p_order,
+                        "eligible_mask": elig_bp.tolist(),
+                        "margins": pr_out["margins"].tolist(),
+                    }
+            elif use_global_probe:
                 # Pass 1: Global all-layer unperturbed dead-zone probe (0 SwiGLU FLOPs, prevents early-layer hijacking!)
                 self._cur_probe_mode = True
                 self._cur_probe_sr = []
@@ -3615,9 +3690,13 @@ class GlassBoxSession:
         sleep_capture_z_threshold: float = 1.6,
         multi_turn: bool = False,
         l1_window_turns: int = 4,
+        semantic_encoder: Optional[Any] = None,
+        spectral_whitener: Optional[Any] = None,
     ) -> None:
         self.wrapper = wrapper
         self.tokenizer = tokenizer
+        self.semantic_encoder = semantic_encoder
+        self.spectral_whitener = spectral_whitener
         self.s_ema = float(surprise_ema_init)
         self.s_std = float(surprise_std_init)
         self.ep_state: Optional[Qwen4EpisodicState] = (
@@ -3720,10 +3799,16 @@ class GlassBoxSession:
 
     @torch.no_grad()
     def _extract_midpoint_vector(self, text: str, *, use_bf16: bool = True) -> Optional[torch.Tensor]:
-        """Extract frozen backbone midpoint vector `h_mid` with early-stop (skips back half + lm_head, 0 B GPU cache!)."""
+        """Extract L3 semantic vector: uses lightweight `PlatonicTextEncoder` if attached, else frozen `h_mid` (+ optional spectral whitening)."""
         s = str(text).strip()
         if not s:
             return None
+        if self.semantic_encoder is not None:
+            if hasattr(self.semantic_encoder, "embed_prompts"):
+                vec = self.semantic_encoder.embed_prompts([s])[0]
+            else:
+                vec = self.semantic_encoder.encode_texts([s], normalize=True, use_bf16=use_bf16)[0]
+            return vec.detach().float().cpu()
         mid_idx = self.wrapper.info.episodic_write_layer
         in_dev = self.wrapper._layer_device(0)
         try:
@@ -3756,7 +3841,12 @@ class GlassBoxSession:
         finally:
             hk.remove()
             self.wrapper._cur_forward_active = prev_active
-        return captured[0] if captured else None
+        if not captured:
+            return None
+        v = captured[0]
+        if self.spectral_whitener is not None:
+            v = self.spectral_whitener.transform(v.unsqueeze(0), normalize=True)[0].cpu()
+        return v
 
     @torch.no_grad()
     def _ensure_bg_stats(self, *, use_bf16: bool = True) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
@@ -3889,7 +3979,11 @@ class GlassBoxSession:
 
         mat = torch.stack(self._cpu_vecs_fp16, dim=0).float()  # [N, D] on CPU
         q_f = q_vec.float()
-        if mu_en is not None and mu_zh is not None and mu_en.shape == q_f.shape:
+        if self.semantic_encoder is not None or self.spectral_whitener is not None:
+            # Platonic / spectrally whitened spaces are already cross-lingually centered & isotropic!
+            mat_c = mat
+            q_c = q_f
+        elif mu_en is not None and mu_zh is not None and mu_en.shape == q_f.shape:
             # Per-language centering cancels EN vs ZH language-direction shift while aligning cross-lingual concepts!
             q_alpha = _cjk_language_alpha(query)
             q_mu = q_alpha * mu_zh + (1.0 - q_alpha) * mu_en
@@ -3931,7 +4025,7 @@ class GlassBoxSession:
                         "bm25": 0.0,
                         "semantic_cos": round(sv, 3),
                         "semantic_z": round(zv, 2),
-                        "match_via": "h_mid语义",
+                        "match_via": "Platonic语义" if self.semantic_encoder is not None else "h_mid语义",
                     }
                 )
         # Coarse similarity band (0.15) + recency tie-break so newer conflict overrides outrank older versions of the same topic!

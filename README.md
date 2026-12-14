@@ -115,7 +115,7 @@ dcpa/
 │   ├── qwen4_graft.py                              # Core Zero-Drift Sparse Plugin engine, O(1) EpisodicSlotBank,
 │   │                                               # SleepReplayRing, Global Multi-Pack Probe & Glass-Box telemetry
 │   ├── episodic_archive_v6.py                      # 0-VRAM SQLite-FTS5 chronological overwrite archive
-│   ├── model_v6.py / model_flat.py                 # Native DCPA v6 Brain & Flat v3.3 PyTorch models
+│   ├── model_v6.py / sleep_v6.py                   # Native DCPA v6 Brain model & sleep consolidation engine
 │   └── modules/                                    # Native byte-level, DeltaNet/SWA, Hippocampus & MoE modules
 ├── data/
 │   ├── build_skill_packs_data.py                   # Leak-free Medical + Finance (FinGPT/FiQASA) + Legal (CaseHOLD) forge
@@ -128,7 +128,7 @@ dcpa/
 ├── notebooks/
 │   ├── Colab_ZeroDrift_SkillPacks_Benchmark.ipynb  # Dedicated 3-Domain Skill Packs vs. LoRA Colab notebook
 │   ├── Colab_DCPA_Qwen4_T0.ipynb                   # Full Qwen3.5/Qwen4 T0 grafting & Glass-Box studio
-│   └── Colab_DCPA_v6_Brain.ipynb                   # Native DCPA v6 scratch training notebook
+│   └── Colab_DCPA_V6_Train.ipynb                   # Native DCPA v6 scratch training notebook
 ├── docs/
 │   ├── ZERO_DRIFT_SKILL_PACKS_REPORT.md            # Final 3-Domain vs. LoRA benchmark & project post-mortem
 │   ├── QWEN35_4B_T0_EXPERIMENT_REPORT.md           # Qwen3.5-4B T0 grafting, 50K VRAM & Glass-Box report

@@ -26,12 +26,14 @@ import os
 import random
 import re
 import tokenize
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from dcpa.platonic_jepa import (
     LeJEPAProjector,
@@ -109,7 +111,9 @@ def rename_python_identifiers(code: str, rng: random.Random) -> str:
     string literals (f-strings). Returns the code unchanged if it does not parse.
     """
     try:
-        tree = ast.parse(code)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return code
     bound: set[str] = set()
@@ -158,7 +162,9 @@ def rename_python_identifiers(code: str, rng: random.Random) -> str:
             prev_sig = tk
     try:
         new_code = tokenize.untokenize(out_toks)
-        ast.parse(new_code)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            ast.parse(new_code)
         return new_code
     except Exception:
         return code
@@ -362,16 +368,43 @@ class ScratchCodeEncoder(nn.Module):
             return pooled, self.projector(pooled)
         return pooled
 
-    def ntp_loss(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    def ntp_loss(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, *, chunk_tokens: int = 2048) -> torch.Tensor:
+        """Exact tied-head next-token cross-entropy, chunked & checkpointed over active tokens.
+
+        Avoids materializing the full `[B*T, V]` FP32 logits tensor (~13 GiB for 256x256x51k),
+        cutting peak vocab-head memory by ~30x with identical forward values and gradients.
+        """
         if not self.causal:
             raise RuntimeError("ntp_loss requires causal=True")
         h = self.backbone(input_ids, attention_mask)
-        logits = F.linear(h, self.backbone.tok_emb.weight)  # tied head
-        tgt = input_ids[:, 1 : h.shape[1]]
-        lg = logits[:, : tgt.shape[1]]
-        w = attention_mask[:, 1 : h.shape[1]].float()
-        ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]).float(), tgt.reshape(-1), reduction="none").view_as(w)
-        return (ce * w).sum() / w.sum().clamp_min(1.0)
+        t_pred = h.shape[1] - 1
+        if t_pred <= 0:
+            return h.sum() * 0.0
+        h_flat = h[:, :t_pred, :].reshape(-1, h.shape[-1])
+        tgt_flat = input_ids[:, 1 : t_pred + 1].reshape(-1)
+        active = attention_mask[:, 1 : t_pred + 1].reshape(-1) > 0
+        n_act = int(active.sum().item())
+        if n_act == 0:
+            return h.sum() * 0.0
+        h_act = h_flat[active]
+        tgt_act = tgt_flat[active]
+        w_emb = self.backbone.tok_emb.weight
+
+        def _chunk_ce(hc: torch.Tensor, tc: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            lg = F.linear(hc, w.to(dtype=hc.dtype)).float()
+            return F.cross_entropy(lg, tc, reduction="sum")
+
+        total_ce = torch.zeros((), device=h.device, dtype=torch.float32)
+        step = max(1, int(chunk_tokens))
+        use_ckpt = bool(torch.is_grad_enabled() and h_act.requires_grad)
+        for s in range(0, n_act, step):
+            hc = h_act[s : s + step]
+            tc = tgt_act[s : s + step]
+            if use_ckpt:
+                total_ce = total_ce + _grad_checkpoint(_chunk_ce, hc, tc, w_emb, use_reentrant=False)
+            else:
+                total_ce = total_ce + _chunk_ce(hc, tc, w_emb)
+        return total_ce / float(n_act)
 
     @torch.no_grad()
     def encode_texts(

@@ -18,17 +18,23 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "dcpa-train-py")):
 
 from dcpa.code_jepa import (
     CodeViewGenerator,
+    HFCodeEncoderAdapter,
     ScratchCodeEncoder,
     TfidfCodeEncoder,
+    apply_role_prefix,
+    baseline_is_llm_hidden,
     cross_language_retrieval,
     map_at_r,
     mutual_knn_alignment,
+    pool_hidden_states,
     procrustes_retrieval_r1,
     rename_python_identifiers,
+    resolve_baseline_spec,
     supcon_loss,
 )
 from train.falsify_direction1 import (
     TfidfSoftmaxRouter,
+    derive_verdicts,
     mcnemar_exact_p,
     paired_compare,
     wilson_ci,
@@ -71,6 +77,42 @@ def test_tfidf_router_separates_domains_and_general() -> None:
     assert preds == ["medical", "finance", "legal", "general"]
     route = r.route_texts(["The court holding concerned the statute"], pack_order=["medical_expert", "finance_expert", "legal_expert"])
     assert route["eligible_mask"].tolist() == [[False, False, True]]
+
+
+def _r5_comps(per_domain: dict[str, tuple[float, float]]) -> dict[str, list[dict]]:
+    """Per-domain `(diff, p)` for the treatment-minus-reference R5 comparison (gated LoRA − DCPA)."""
+    return {
+        dom: [{"label": "R5 gated LoRA (e5) vs DCPA", "diff": diff, "p": p}]
+        for dom, (diff, p) in per_domain.items()
+    }
+
+
+def test_derive_verdicts_r5_scopes_significantly_worse_domains() -> None:
+    # Mirrors the 1500-item readout: med tie (not worse), finance DCPA ahead (LoRA sig. worse),
+    # legal LoRA ahead (not worse). `all(not_worse)` is False -> R5 fails; LoRA is NOT significantly
+    # worse on every domain, so the verdict must name only the domains that actually differ.
+    comps = _r5_comps({"med": (0.0047, 0.55), "finance": (-0.0613, 0.001), "legal": (0.0747, 0.001)})
+    v = derive_verdicts(comps, router_quality={}, neg_drift={}, routers=["e5"], exps={3})
+    assert v["R5_dcpa_zero_drift_not_unique"]["e5"] is False
+    assert v["R5_details"]["e5"] == {
+        "not_worse_domains": ["med", "legal"],
+        "significantly_worse_domains": ["finance"],
+        "missing_domains": [],
+    }
+    line = next(x for x in v["summary_lines"] if x.startswith("Exp3 (e5):"))
+    assert "significantly worse than DCPA on every domain" not in line
+    assert "significantly worse than DCPA on finance" in line
+    assert "not significantly worse on med, legal" in line
+    assert "NOT unique" not in line
+
+
+def test_derive_verdicts_r5_holds_when_lora_not_worse_everywhere() -> None:
+    comps = _r5_comps({"med": (0.0047, 0.55), "finance": (0.02, 0.3), "legal": (0.0747, 0.001)})
+    v = derive_verdicts(comps, router_quality={}, neg_drift={}, routers=["e5"], exps={3})
+    assert v["R5_dcpa_zero_drift_not_unique"]["e5"] is True
+    line = next(x for x in v["summary_lines"] if x.startswith("Exp3 (e5):"))
+    assert "NOT significantly worse than DCPA on every domain" in line
+    assert "NOT unique" in line
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +203,150 @@ def test_scratch_code_encoder_save_load_and_ntp(tmp_path: Path) -> None:
     assert torch.allclose(a, b, atol=1e-6)
 
 
+def test_baseline_specs_2026_recipes() -> None:
+    qwen = resolve_baseline_spec("Qwen/Qwen3-Embedding-0.6B")
+    assert qwen.family == "embedding" and qwen.pooling == "last"
+    assert "Instruct:" in qwen.query_prefix and qwen.doc_prefix == ""
+    assert not baseline_is_llm_hidden("Qwen/Qwen3-Embedding-0.6B")
+    assert resolve_baseline_spec("Qwen/Qwen3-Embedding-0.6B").batch_size == 16
+    assert resolve_baseline_spec("Qwen/Qwen3-Embedding-4B").batch_size == 4
+    assert resolve_baseline_spec("Qwen/Qwen3-Embedding-8B").batch_size == 2
+
+    papr = resolve_baseline_spec("papr-ai/papr-embed-code-1-0.6b")
+    assert papr.family == "embedding" and papr.pooling == "last" and "Instruct:" in papr.query_prefix
+    assert resolve_baseline_spec("papr-ai/papr-embed-code-1-4b").batch_size == 4
+
+    gemma = resolve_baseline_spec("google/embeddinggemma-2")
+    assert gemma.pooling == "mean" and gemma.doc_prefix.startswith("title: none")
+    assert gemma.query_prefix.startswith("task: search result")
+
+    c2 = resolve_baseline_spec("codefuse-ai/C2LLM-0.5B")
+    assert c2.pooling == "encode" and c2.trust_remote_code
+    nomic = resolve_baseline_spec("nomic-ai/nomic-embed-code")
+    assert nomic.pooling == "last" and "Represent this query" in nomic.query_prefix and nomic.batch_size == 2
+
+    assert baseline_is_llm_hidden("Qwen/Qwen2.5-Coder-1.5B")
+    assert resolve_baseline_spec("microsoft/unixcoder-base").pooling == "mean"
+    assert resolve_baseline_spec("Salesforce/codet5p-110m-embedding").pooling == "native"
+    assert resolve_baseline_spec("some/unknown-encoder").family == "encoder"
+    # Role prefixes are applied only for the requested side.
+    assert apply_role_prefix(["x"], gemma, role="doc") == ["title: none | text: x"]
+    assert apply_role_prefix(["x"], gemma, role="query") == ["task: search result | query: x"]
+    assert apply_role_prefix(["x"], qwen, role="doc") == ["x"]
+
+
+def test_pool_hidden_states_mean_last_cls_padding_aware() -> None:
+    h = torch.arange(2 * 4 * 2, dtype=torch.float32).reshape(2, 4, 2)
+    mask = torch.tensor([[1, 1, 0, 0], [1, 1, 1, 0]])
+    assert torch.allclose(pool_hidden_states(h, mask, "last")[0], h[0, 1])
+    assert torch.allclose(pool_hidden_states(h, mask, "last")[1], h[1, 2])
+    assert torch.allclose(pool_hidden_states(h, mask, "cls"), h[:, 0])
+    assert torch.allclose(pool_hidden_states(h, mask, "mean")[0], h[0, :2].mean(0))
+    # Left padding: last non-pad token is at the final position, not at mask.sum()-1.
+    mask_left = torch.tensor([[0, 0, 1, 1]])
+    assert torch.allclose(pool_hidden_states(h[:1], mask_left, "last")[0], h[0, 3])
+
+
+class _StubBatch(dict):
+    def to(self, device: Any) -> "_StubBatch":
+        return self
+
+
+class _StubTokenizer:
+    def __init__(self) -> None:
+        self.seen: list[list[str]] = []
+        self.pad_token_id = 0
+
+    def __call__(self, texts: list[str], padding: bool = True, truncation: bool = True, max_length: int = 512, return_tensors: str = "pt") -> _StubBatch:
+        self.seen.append(list(texts))
+        n, L = len(texts), max(1, max(len(t) for t in texts))
+        ids = torch.zeros((n, L), dtype=torch.long)
+        mask = torch.zeros((n, L), dtype=torch.long)
+        for i, t in enumerate(texts):
+            for j, ch in enumerate(t):
+                ids[i, j] = (ord(ch) % 5) + 1
+                mask[i, j] = 1
+        return _StubBatch(input_ids=ids, attention_mask=mask)
+
+
+class _StubOut:
+    def __init__(self, hidden_states: tuple[torch.Tensor, ...]) -> None:
+        self.hidden_states = hidden_states
+
+
+class _StubModel:
+    def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, output_hidden_states: bool = True) -> _StubOut:
+        B, T = input_ids.shape
+        base = input_ids.float()
+        pos = torch.arange(T, dtype=torch.float32).unsqueeze(0).expand(B, T)
+        h = torch.stack([base + 0.01 * pos, base - 0.01 * pos], dim=-1)
+        return _StubOut((h,) * 3)
+
+
+class _StubEncodeModel:
+    def encode(self, texts: list[str], **_: Any) -> torch.Tensor:
+        return torch.tensor([[float(len(t)), 1.0] for t in texts])
+
+
+class _StubLastOnlyOut:
+    def __init__(self, last_hidden_state: torch.Tensor) -> None:
+        self.last_hidden_state = last_hidden_state
+
+
+class _StubLastOnlyModel:
+    """Mimics composite embedding models that expose only `.last_hidden_state` (no hidden_states tuple)."""
+
+    def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> _StubLastOnlyOut:
+        B, T = input_ids.shape
+        base = input_ids.float()
+        pos = torch.arange(T, dtype=torch.float32).unsqueeze(0).expand(B, T)
+        return _StubLastOnlyOut(torch.stack([base + 0.01 * pos, base - 0.01 * pos], dim=-1))
+
+
+def _stub_adapter(name: str, layer: str = "last") -> HFCodeEncoderAdapter:
+    ad = HFCodeEncoderAdapter.__new__(HFCodeEncoderAdapter)
+    ad.name = name
+    ad.spec = resolve_baseline_spec(name)
+    ad.device = torch.device("cpu")
+    ad.use_bf16 = False
+    ad.max_length = 512
+    ad.layer = layer
+    ad.default_batch_size = ad.spec.batch_size
+    ad.pooling = "mean" if ad.spec.family == "llm_hidden" else ad.spec.pooling
+    ad.native_embedding = ad.pooling == "native"
+    ad.tokenizer = _StubTokenizer()
+    ad.model = _StubModel()
+    return ad
+
+
+def test_hf_adapter_pooling_is_padding_invariant_and_applies_role_prefix() -> None:
+    ad = _stub_adapter("papr-ai/papr-embed-code-1-0.6b")
+    single = ad.encode_texts(["ab"])
+    batch = ad.encode_texts(["ab", "abcde"])
+    assert torch.allclose(single[0], batch[0], atol=1e-6)
+    assert torch.allclose(batch.norm(dim=-1), torch.ones(2), atol=1e-5)
+    ad.encode_texts(["hello"], role="query")
+    ad.encode_texts(["hello"], role="doc")
+    assert ad.tokenizer.seen[-2][0].startswith("Instruct:")
+    assert ad.tokenizer.seen[-1][0] == "hello"
+
+    mean_ad = _stub_adapter("microsoft/unixcoder-base")
+    assert torch.allclose(mean_ad.encode_texts(["ab"])[0], mean_ad.encode_texts(["ab", "abcde"])[0], atol=1e-6)
+
+    encode_ad = _stub_adapter("codefuse-ai/C2LLM-0.5B")
+    encode_ad.model = _StubEncodeModel()
+    emb = encode_ad.encode_texts(["ab", "abc"])
+    assert emb.shape == (2, 2) and torch.allclose(emb.norm(dim=-1), torch.ones(2), atol=1e-5)
+
+    # Composite embedding model returning only `.last_hidden_state` (EmbeddingGemma-2 path).
+    gemma_ad = _stub_adapter("google/embeddinggemma-2")
+    gemma_ad.model = _StubLastOnlyModel()
+    g1 = gemma_ad.encode_texts(["ab"])
+    g2 = gemma_ad.encode_texts(["ab", "abcd"])
+    assert g1.shape == (1, 2) and torch.allclose(g1[0], g2[0], atol=1e-6)
+    assert gemma_ad.tokenizer.seen[-1][0].startswith("title: none | text: ")
+
+
 def test_offline_code_forge_and_notebooks(tmp_path: Path) -> None:
     out = tmp_path / "code"
     subprocess.run([sys.executable, str(_REPO_ROOT / "data" / "build_code_jepa_data.py"), "--offline", "--out-dir", str(out)], check=True)
@@ -168,7 +354,7 @@ def test_offline_code_forge_and_notebooks(tmp_path: Path) -> None:
     assert man["train"] >= 8 and man["eval"] >= 8 and man["poj104"] >= 16
     for nb_name, n_code, tokens in (
         ("Colab_Direction1_Falsification.ipynb", 5, ("falsify_direction1.py", "build_eval", "--exps", "train_lora_single")),
-        ("Colab_Code_JEPA.ipynb", 6, ("train_code_jepa.py", "build_data", "eval_all", "jepa_good", "ntp_grouped", "--good-fraction")),
+        ("Colab_Code_JEPA.ipynb", 6, ("train_code_jepa.py", "build_data", "eval_all", "jepa_good", "ntp_grouped", "--good-fraction", "Qwen/Qwen3-Embedding-0.6B", "papr-ai/papr-embed-code-1-0.6b", "google/embeddinggemma-2", "Qwen2.5-Coder-1.5B")),
     ):
         nb = json.loads((_REPO_ROOT / "notebooks" / nb_name).read_text(encoding="utf-8"))
         cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]

@@ -38,10 +38,12 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "dcpa-train-py")):
         sys.path.insert(0, _p)
 
 from dcpa.code_jepa import (
+    DEFAULT_BASELINES,
     CodeViewGenerator,
     HFCodeEncoderAdapter,
     ScratchCodeEncoder,
     TfidfCodeEncoder,
+    baseline_is_llm_hidden,
     canon_lang,
     crop_code_lines,
     evaluate_code_representation,
@@ -308,13 +310,16 @@ def evaluate_all(
         print(f"  -> {time.perf_counter() - t0:.0f}s | " + " ".join(f"{k}={results[name].get(k):.3f}" for k in METRIC_KEYS if isinstance(results[name].get(k), float)), flush=True)
 
     for bname in baselines:
-        is_llm = any(t in bname.lower() for t in ("qwen", "llama", "deepseek", "starcoder", "codegemma", "mistral"))
+        is_llm = baseline_is_llm_hidden(bname)
         for layer in (llm_layers if is_llm else ["last"]):
             label = f"{bname.split('/')[-1]}" + (f"@{layer}" if is_llm else "")
             try:
                 ad = HFCodeEncoderAdapter(bname, device=device, use_bf16=use_bf16, layer=layer)
-                results[label] = evaluate_code_representation(lambda ts, _a=ad: _a.encode_texts(list(ts), batch_size=16), eval_groups, poj_rows=poj_rows, text_encode_fn=text_fn)
-                meta[label] = {"kind": "pretrained", "objective": "pretrained"}
+                results[label] = evaluate_code_representation(
+                    lambda ts, _a=ad: _a.encode_texts(list(ts), batch_size=_a.default_batch_size),
+                    eval_groups, poj_rows=poj_rows, text_encode_fn=text_fn,
+                )
+                meta[label] = {"kind": "pretrained", "objective": "pretrained", "pooling": ad.pooling, "layer": layer}
                 print(f"  [Baseline] {label}: " + " ".join(f"{k}={results[label].get(k):.3f}" for k in METRIC_KEYS if isinstance(results[label].get(k), float)), flush=True)
                 del ad
                 gc.collect()
@@ -505,7 +510,7 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--text-encoder", type=str, default="intfloat/multilingual-e5-small")
-    ap.add_argument("--baselines", type=str, default="microsoft/unixcoder-base,Salesforce/codet5p-110m-embedding,Qwen/Qwen2.5-Coder-0.5B,Qwen/Qwen2.5-Coder-1.5B")
+    ap.add_argument("--baselines", type=str, default=",".join(DEFAULT_BASELINES))
     ap.add_argument("--llm-layers", type=str, default="mid,last")
     ap.add_argument("--no-bf16", action="store_true")
     a = ap.parse_args()

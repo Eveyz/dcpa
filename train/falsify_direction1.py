@@ -927,13 +927,27 @@ def derive_verdicts(
     v["routers_that_recover_all_domains_with_fpr_le_1pct"] = good_routers
     if 2 in exps:
         v["R4_lejepa_warranted"] = bool(interference_any and not good_routers)
+    r5_detail: dict[str, dict[str, list[str]]] = {}
     if 3 in exps:
-        r5 = {
-            r: all(v["per_domain"][dm].get(f"R5_gated_lora_{r}_not_worse", False) for dm in v["per_domain"])
-            for r in routers
-            if any(f"R5_gated_lora_{r}_not_worse" in v["per_domain"][dm] for dm in v["per_domain"])
-        }
-        v["R5_dcpa_zero_drift_not_unique"] = {r: ok for r, ok in r5.items()}
+        r5: dict[str, bool] = {}
+        for r in routers:
+            key = f"R5_gated_lora_{r}_not_worse"
+            doms_with = [dm for dm in v["per_domain"] if key in v["per_domain"][dm]]
+            if not doms_with:
+                continue
+            not_worse = [dm for dm in doms_with if v["per_domain"][dm][key]]
+            worse = [dm for dm in doms_with if not v["per_domain"][dm][key]]
+            missing = [dm for dm in v["per_domain"] if dm not in doms_with]
+            # R5 ("not significantly worse on EVERY domain") holds only if no measured domain is
+            # significantly worse and no domain comparison is missing.
+            r5[r] = bool(not worse and not missing)
+            r5_detail[r] = {
+                "not_worse_domains": not_worse,
+                "significantly_worse_domains": worse,
+                "missing_domains": missing,
+            }
+        v["R5_dcpa_zero_drift_not_unique"] = r5
+        v["R5_details"] = r5_detail
 
     lines: list[str] = []
     lines.append(
@@ -950,10 +964,37 @@ def derive_verdicts(
         lines.append(f"R4 (LeJEPA warranted): {v.get('R4_lejepa_warranted')}")
     if 3 in exps and v.get("R5_dcpa_zero_drift_not_unique"):
         for r, ok in v["R5_dcpa_zero_drift_not_unique"].items():
-            lines.append(
-                f"Exp3 ({r}): gated LoRA is {'NOT significantly worse than' if ok else 'significantly worse than'} DCPA on every domain"
-                + (" -> DCPA zero-drift advantage is NOT unique." if ok else " -> DCPA keeps an accuracy edge under equal routing.")
-            )
+            det = r5_detail.get(r, {})
+            worse = det.get("significantly_worse_domains", [])
+            not_worse = det.get("not_worse_domains", [])
+            missing = det.get("missing_domains", [])
+            if ok:
+                lines.append(
+                    f"Exp3 ({r}): gated LoRA is NOT significantly worse than DCPA on every domain "
+                    "-> DCPA zero-drift advantage is NOT unique (R5 holds)."
+                )
+            elif worse:
+                # `all(not_worse)` being False only means gated LoRA is significantly worse on AT LEAST
+                # ONE domain, NOT on every domain: scope the conclusion to the domains that differ.
+                lines.append(
+                    f"Exp3 ({r}): R5 does NOT hold: gated LoRA is significantly worse than DCPA on "
+                    f"{', '.join(worse)}"
+                    + (f" (not significantly worse on {', '.join(not_worse)})" if not_worse else "")
+                    + (f"; missing comparison on {', '.join(missing)}" if missing else "")
+                    + " -> DCPA keeps an accuracy edge on the significantly-worse domain(s) only."
+                )
+            else:
+                lines.append(
+                    f"Exp3 ({r}): R5 undetermined: gated LoRA is not significantly worse than DCPA on any measured domain, "
+                    f"but comparison(s) are missing on {', '.join(missing) if missing else 'unknown'}."
+                )
+            per_dom = [
+                f"{dm}={'LoRA sig. worse' if not v['per_domain'][dm][f'R5_gated_lora_{r}_not_worse'] else 'not-worse'}"
+                for dm in v["per_domain"]
+                if f"R5_gated_lora_{r}_not_worse" in v["per_domain"][dm]
+            ]
+            if per_dom:
+                lines.append(f"  R5 per-domain ({r}): " + "; ".join(per_dom))
     v["summary_lines"] = lines
     return v
 

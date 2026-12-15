@@ -63,7 +63,7 @@ Run: `notebooks/Colab_Code_JEPA.ipynb`. CLI: `train/train_code_jepa.py --task bu
 - **Objectives**: `jepa_good`, `jepa_bad`, `jepa_bad_transform` (Python alpha-renaming, semantics-checked), `supcon_good` (separates positives from objective), `ntp`, `ntp_grouped` (NTP gets the grouping signal).
 - **LeJEPA settings** (paper): invariance to the mean of 2 global views + SIGReg with the classical N-scaled Epps–Pulley statistic, λ = 0.02, 1024 slices, grad-clip 1.0, warmup + cosine. A CPU check on synthetic groups confirmed λ = 0.02 expands projector std to ~0.86 without collapse while keeping invariance (λ = 0.1 hurt retrieval).
 - **Metrics** (zero-shot): ρ_problem ↑ / ρ_language ↓, effective rank, cross-language MAP@R & R@1, all-solutions MAP@R, POJ-104 MAP@R, correct-vs-incorrect AUC (diagnostic), code↔description mutual-kNN (one item per problem per side) and one-rotation Procrustes R@1, pair-free per-language encoder alignment.
-- **Baselines**: random init, TF-IDF lexical floor, UniXcoder, CodeT5+ 110M embedding, Qwen2.5-Coder 0.5B/1.5B (mid & last layer; add 7B on A100).
+- **Baselines**: random init, TF-IDF lexical floor; legacy anchors UniXcoder + CodeT5+ 110M embedding; 2025–2026 embedding specialists Qwen3-Embedding-0.6B/4B, papr-embed-code-1-0.6b/4b, EmbeddingGemma-2 (single L4, bf16), plus Qwen3-Embedding-8B / nomic-embed-code / SFR-Embedding-Code-2B_R / C2LLM on A100 (C2LLM optional: remote code needs peft+deepspeed); code-LLM hidden states Qwen2.5-Coder-1.5B (mid & last layer; add 7B on A100). Per-model pooling / prompt recipes: `resolve_baseline_spec` in `dcpa/code_jepa.py` (`DEFAULT_BASELINES` = 8-model L4 suite).
 
 ### 2.3 Pre-registered hypotheses
 

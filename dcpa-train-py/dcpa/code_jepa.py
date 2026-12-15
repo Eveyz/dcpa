@@ -27,6 +27,7 @@ import random
 import re
 import tokenize
 import warnings
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -475,8 +476,208 @@ class ScratchCodeEncoder(nn.Module):
         return obj.eval()
 
 
+# ---------------------------------------------------------------------------
+# Pretrained baseline recipes (2026-12)
+# ---------------------------------------------------------------------------
+
+DEFAULT_BASELINES: tuple[str, ...] = (
+    # legacy reference anchors (kept for comparability with earlier code-retrieval literature)
+    "microsoft/unixcoder-base",
+    "Salesforce/codet5p-110m-embedding",
+    # 2025-2026 code-embedding specialists (fits single L4 24GB in bf16)
+    "Qwen/Qwen3-Embedding-0.6B",
+    "Qwen/Qwen3-Embedding-4B",
+    "papr-ai/papr-embed-code-1-0.6b",
+    "papr-ai/papr-embed-code-1-4b",
+    "google/embeddinggemma-2",
+    # legacy code-LLM hidden-state anchor (evaluated at mid + last layer, mean pooled)
+    "Qwen/Qwen2.5-Coder-1.5B",
+)
+# Optional additions for A100 / longer runs (not in the default L4 list).
+# `codefuse-ai/C2LLM-0.5B` is supported via its remote `encode()` (pooling="encode") but its remote
+# code imports `peft` and `deepspeed` unconditionally, so install those before adding it.
+A100_EXTRA_BASELINES: tuple[str, ...] = (
+    "Qwen/Qwen3-Embedding-8B",
+    "nomic-ai/nomic-embed-code",
+    "codefuse-ai/C2LLM-0.5B",
+    "codefuse-ai/C2LLM-7B",
+    "Salesforce/SFR-Embedding-Code-2B_R",  # CC-BY-NC-4.0
+    "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+)
+
+
+@dataclass(frozen=True)
+class BaselineSpec:
+    """How a pretrained HF checkpoint is turned into one vector per text.
+
+    family: "embedding"  -> one vector per text (pooling recipe below)
+            "llm_hidden" -> causal code-LLM hidden states, evaluated per layer (mid / last) and mean pooled
+            "encoder"    -> generic fallback (masked mean of last hidden state)
+    pooling: "mean" | "last" (last non-padding token) | "cls" (first token) | "native" (model's own
+             embedding head, e.g. CodeT5+) | "encode" (custom remote-code `model.encode(texts)` such as C2LLM)
+    """
+
+    family: str = "encoder"
+    pooling: str = "mean"
+    doc_prefix: str = ""
+    query_prefix: str = ""
+    trust_remote_code: bool = True
+    max_length: Optional[int] = None
+    batch_size: int = 16
+    note: str = ""
+
+
+# Order matters: first matching pattern wins, so specific embedding specialists must precede the
+# generic LLM-hidden-state heuristic (e.g. Qwen3-Embedding before "qwen").
+_BASELINE_SPECS: tuple[tuple[tuple[str, ...], BaselineSpec], ...] = (
+    # --- decoder embedding specialists: last non-pad token, query-side instruction, documents bare ---
+    (
+        ("qwen/qwen3-embedding-",),
+        BaselineSpec(
+            family="embedding",
+            pooling="last",
+            query_prefix="Instruct: Given a question, retrieve relevant code that answers the question\nQuery:",
+            note="Qwen3-Embedding: last-token pooling; query instruction only; batch_size auto by size",
+        ),
+    ),
+    (
+        ("papr-ai/papr-embed-code-",),
+        BaselineSpec(
+            family="embedding",
+            pooling="last",
+            query_prefix="Instruct: Given a question, retrieve the code that answers it\nQuery:",
+            note="papr-embed-code-1: last-token pooling, Apache-2.0, trained on CoIR train splits",
+        ),
+    ),
+    (
+        ("nomic-ai/nomic-embed-code",),
+        BaselineSpec(
+            family="embedding",
+            pooling="last",
+            batch_size=2,
+            query_prefix="Represent this query for searching relevant code: ",
+            note="nomic-embed-code: 7B, last-token pooling; use batch_size<=2 on L4 24GB",
+        ),
+    ),
+    # --- masked-mean embedders with task prompts ---
+    (
+        ("google/embeddinggemma-2",),
+        BaselineSpec(
+            family="embedding",
+            pooling="mean",
+            doc_prefix="title: none | text: ",
+            query_prefix="task: search result | query: ",
+            note="EmbeddingGemma-2: mean pooling over prompt+text; bf16/fp32 only (fp16 yields NaN)",
+        ),
+    ),
+    # --- custom remote-code embedders ---
+    (
+        ("codefuse-ai/c2llm-",),
+        BaselineSpec(
+            family="embedding",
+            pooling="encode",
+            trust_remote_code=True,
+            note="C2LLM: adaptive cross-attention (PMA) pooling via remote model.encode()",
+        ),
+    ),
+    # --- Salesforce CodeXEmbed / SFR-Embedding-Code (CC-BY-NC-4.0) ---
+    (
+        ("salesforce/sfr-embedding-code-400m_r",),
+        BaselineSpec(family="embedding", pooling="cls", trust_remote_code=True, note="CodeXEmbed-400M: first-token pooling"),
+    ),
+    (
+        ("salesforce/sfr-embedding-code-",),
+        BaselineSpec(family="embedding", pooling="last", trust_remote_code=True, note="CodeXEmbed-2B/7B: last-token pooling"),
+    ),
+    # --- legacy encoders ---
+    (
+        ("salesforce/codet5p-110m-embedding",),
+        BaselineSpec(family="embedding", pooling="native", note="CodeT5+ embedding head"),
+    ),
+    (
+        ("microsoft/unixcoder-base",),
+        BaselineSpec(family="embedding", pooling="mean", note="UniXcoder: masked mean pooling"),
+    ),
+    # --- explicit code-LLM hidden-state anchors (mid + last layer, masked mean) ---
+    (
+        ("qwen/qwen2.5-coder-", "qwen/qwen3-coder", "qwen/qwen3.5-"),
+        BaselineSpec(family="llm_hidden", pooling="mean", note="code-LLM hidden states; evaluated at mid and last layer"),
+    ),
+)
+
+_SIZE_RE = re.compile(r"(?:^|[-_/])(\d+(?:\.\d+)?)b(?=$|[-_])")
+_LARGE_LLM_HINTS = ("qwen", "llama", "deepseek", "starcoder", "codegemma", "mistral")
+
+
+def _auto_batch_size(name: str, default: int = 16) -> int:
+    """Rough bf16 batch-size guard for single-L4 evaluation from the parameter count in the name."""
+    base = str(name).strip().lower().split("/")[-1]
+    matches = list(_SIZE_RE.finditer(base))
+    if not matches:
+        return int(default)
+    try:
+        params_b = float(matches[-1].group(1))
+    except ValueError:
+        return int(default)
+    if params_b >= 12.0:
+        return 1
+    if params_b >= 6.0:
+        return 2
+    if params_b >= 3.0:
+        return 4
+    return int(default)
+
+
+def resolve_baseline_spec(name: str) -> BaselineSpec:
+    """Resolve the pooling / prompt recipe for a HF model id (or local path)."""
+    key = str(name).strip().lower()
+    for patterns, spec in _BASELINE_SPECS:
+        if any(p in key for p in patterns):
+            if spec.family == "embedding":
+                return replace(spec, batch_size=_auto_batch_size(key, spec.batch_size))
+            return spec
+    # Fallback keeps the historical behaviour for unregistered checkpoints.
+    if any(t in key for t in _LARGE_LLM_HINTS):
+        return BaselineSpec(family="llm_hidden", pooling="mean", batch_size=_auto_batch_size(key, 16))
+    return BaselineSpec(family="encoder", pooling="mean")
+
+
+def baseline_is_llm_hidden(name: str) -> bool:
+    """True when the caller should evaluate this baseline at each layer in `llm_layers` (mid, last)."""
+    return resolve_baseline_spec(name).family == "llm_hidden"
+
+
+def pool_hidden_states(hidden_states: torch.Tensor, attention_mask: torch.Tensor, pooling: str) -> torch.Tensor:
+    """Pool token hidden states `[B, T, D]` -> `[B, D]` with padding-aware mean / last / cls."""
+    pooling = str(pooling).lower()
+    if pooling == "cls":
+        return hidden_states[:, 0]
+    if pooling == "last":
+        # Robust to both left and right padding: index of the last position with mask == 1.
+        positions = torch.arange(attention_mask.size(1), device=attention_mask.device).unsqueeze(0)
+        last_idx = (positions * attention_mask.to(torch.long)).max(dim=1).values.clamp_min(0)
+        return hidden_states[torch.arange(hidden_states.size(0), device=hidden_states.device), last_idx]
+    if pooling == "mean":
+        m = attention_mask.unsqueeze(-1).to(hidden_states.dtype)
+        return (hidden_states * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
+    raise ValueError(f"Unknown pooling: {pooling!r} (expected mean | last | cls)")
+
+
+def apply_role_prefix(texts: Sequence[str], spec: BaselineSpec, role: str = "doc") -> list[str]:
+    """Prefix texts with the model's query/doc prompt (query and doc prompts differ in retrieval models)."""
+    prefix = spec.query_prefix if str(role).lower() == "query" else spec.doc_prefix
+    out = [str(t) for t in texts]
+    return [prefix + t for t in out] if prefix else out
+
+
 class HFCodeEncoderAdapter:
-    """Pretrained baselines: encoder models (mean pool), CodeT5+ embedding (native), decoder LLM hidden states (layer pick)."""
+    """Pretrained baselines with per-model pooling / prompt recipes (`resolve_baseline_spec`).
+
+    Supported recipes: masked mean (UniXcoder), CodeT5+ native embedding, decoder last-token pooling
+    (Qwen3-Embedding / papr-embed-code-1 / nomic-embed-code, bare documents + query instruction),
+    mean pooling with task prompts (EmbeddingGemma-2), custom remote-code `model.encode` (C2LLM),
+    and code-LLM hidden states (Qwen2.5-Coder etc., layer picked by `layer="mid"|"last"`).
+    """
 
     def __init__(
         self,
@@ -490,36 +691,94 @@ class HFCodeEncoderAdapter:
         import transformers
 
         self.name = name
+        self.spec = resolve_baseline_spec(name)
         self.device = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.use_bf16 = bool(use_bf16 and self.device.type == "cuda")
-        self.max_length = int(max_length)
+        self.max_length = int(self.spec.max_length or max_length)
         self.layer = layer
-        self.native_embedding = "codet5p" in name.lower() and "embedding" in name.lower()
-        self.tokenizer = transformers.AutoTokenizer.from_pretrained(name, trust_remote_code=True)
+        self.default_batch_size = int(self.spec.batch_size)
+        # LLM hidden-state anchors are mean pooled in the caller's per-layer loop; all other models
+        # use their registered pooling / prompt recipe.
+        self.pooling = "mean" if self.spec.family == "llm_hidden" else str(self.spec.pooling).lower()
+        self.native_embedding = self.pooling == "native"
+        self.tokenizer = transformers.AutoTokenizer.from_pretrained(name, trust_remote_code=self.spec.trust_remote_code)
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token or self.tokenizer.unk_token
         dtype = torch.bfloat16 if self.use_bf16 else torch.float32
-        self.model = transformers.AutoModel.from_pretrained(name, trust_remote_code=True, torch_dtype=dtype).to(self.device).eval()
+        try:
+            self.model = transformers.AutoModel.from_pretrained(
+                name, trust_remote_code=self.spec.trust_remote_code, torch_dtype=dtype
+            )
+        except TypeError:  # transformers >= 5 renamed torch_dtype -> dtype
+            self.model = transformers.AutoModel.from_pretrained(
+                name, trust_remote_code=self.spec.trust_remote_code, dtype=dtype
+            )
+        self.model = self.model.to(self.device).eval()
 
     @torch.no_grad()
-    def encode_texts(self, texts: Sequence[str], *, batch_size: int = 32, normalize: bool = True, **_: Any) -> torch.Tensor:
+    def encode_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        batch_size: Optional[int] = None,
+        normalize: bool = True,
+        role: str = "doc",
+        **_: Any,
+    ) -> torch.Tensor:
+        """Encode texts as documents by default; pass `role="query"` to apply the query-side instruction."""
+        texts = [str(t) for t in texts]
+        bs = max(1, int(batch_size or self.default_batch_size))
         outs: list[torch.Tensor] = []
-        for i in range(0, len(texts), int(batch_size)):
-            enc = self.tokenizer(list(texts[i : i + int(batch_size)]), padding=True, truncation=True, max_length=self.max_length, return_tensors="pt").to(self.device)
+        for i in range(0, len(texts), bs):
+            chunk = apply_role_prefix(texts[i : i + bs], self.spec, role=role)
+            if self.pooling == "encode":
+                v = self.model.encode(
+                    chunk,
+                    batch_size=len(chunk),
+                    convert_to_tensor=True,
+                    convert_to_numpy=False,
+                    show_progress_bar=False,
+                    max_seq_length=self.max_length,
+                )
+                v = v.float() if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=torch.float32)
+                outs.append((_safe_l2_normalize(v) if normalize else v).cpu())
+                continue
+            enc = self.tokenizer(chunk, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt").to(self.device)
             if self.native_embedding:
                 v = self.model(enc["input_ids"], attention_mask=enc["attention_mask"])
                 v = v[0] if isinstance(v, (tuple, list)) else v
             else:
-                out = self.model(**enc, output_hidden_states=True)
-                hs = out.hidden_states
-                if self.layer == "last":
-                    h = hs[-1]
-                elif self.layer == "mid":
-                    h = hs[len(hs) // 2]
+                if self.spec.family == "llm_hidden":
+                    # LLM hidden-state anchors need the per-layer tuple to evaluate `mid` / `last`.
+                    out = self.model(**enc, output_hidden_states=True)
+                    hs = getattr(out, "hidden_states", None)
+                    if hs is None and isinstance(out, (tuple, list)):
+                        hs = out
+                    if hs is None:
+                        raise RuntimeError(f"{self.name}: model returned no hidden_states (layer={self.layer})")
+                    if self.layer == "last":
+                        h = hs[-1]
+                    elif self.layer == "mid":
+                        h = hs[len(hs) // 2]
+                    else:
+                        h = hs[int(self.layer)]
                 else:
-                    h = hs[int(self.layer)]
-                m = enc["attention_mask"].unsqueeze(-1).to(h.dtype)
-                v = (h * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
+                    # Embedding / encoder models: plain forward + last_hidden_state. Some composite
+                    # models (e.g. google/embeddinggemma-2, multimodal EmbeddingGemma2Model) return an
+                    # embedding output whose `.hidden_states` is absent, so do not request it here.
+                    out = self.model(**enc)
+                    h = getattr(out, "last_hidden_state", None)
+                    if h is None and isinstance(out, (tuple, list)):
+                        h = out[0]
+                    if h is None and isinstance(out, dict):
+                        h = out.get("last_hidden_state")
+                    if h is None:
+                        hs = getattr(out, "hidden_states", None)
+                        if hs is not None:
+                            h = hs[-1] if self.layer == "last" else hs[len(hs) // 2]
+                    if h is None:
+                        raise RuntimeError(f"{self.name}: no token hidden states in model output ({type(out).__name__})")
+                v = pool_hidden_states(h, enc["attention_mask"], self.pooling)
             v = v.float()
             outs.append((_safe_l2_normalize(v) if normalize else v).cpu())
         return torch.cat(outs, dim=0)

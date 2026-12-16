@@ -24,12 +24,16 @@ from dcpa.code_jepa import (
     apply_role_prefix,
     baseline_is_llm_hidden,
     cross_language_retrieval,
+    evaluate_code_representation,
+    evaluate_cross_encoder_alignment,
     map_at_r,
     mutual_knn_alignment,
+    normalize_code_surface,
     pool_hidden_states,
     procrustes_retrieval_r1,
     rename_python_identifiers,
     resolve_baseline_spec,
+    resolve_layer_index,
     supcon_loss,
 )
 from train.falsify_direction1 import (
@@ -347,6 +351,115 @@ def test_hf_adapter_pooling_is_padding_invariant_and_applies_role_prefix() -> No
     assert gemma_ad.tokenizer.seen[-1][0].startswith("title: none | text: ")
 
 
+def test_normalize_code_surface_strips_constants_strings_comments_and_ids() -> None:
+    py = 'MOD = 1000000007 # problem constant\ndp = [0] * (n + 1)\nfor i in range(n):\n    dp[i] = (dp[i] + 42) % MOD\nprint("YES")\n'
+    cpp = '#include <bits/stdc++.h>\n// problem constant\nconst long long MOD = 1000000007;\nint main() { vector<int> dp(n + 1, 0); cout << "YES"; }\n'
+    java = '/* comment */\nclass Sol { static final int MOD = 1000000007; public static void main(String[] args) { System.out.println("YES"); } }\n'
+    py_n = normalize_code_surface(py, "python")
+    cpp_n = normalize_code_surface(cpp, "cpp")
+    java_n = normalize_code_surface(java, "java")
+    for s in (py_n, cpp_n, java_n):
+        assert "1000000007" not in s and "YES" not in s and "MOD" not in s and "constant" not in s
+    assert "dp" not in py_n and "dp" not in cpp_n and "for" in py_n and "range" in py_n and "print" in py_n
+    assert "#include" in cpp_n and "vector" in cpp_n and "cout" in cpp_n and "main" in cpp_n
+    assert "class" in java_n and "System" in java_n and "println" in java_n
+    # Deterministic: identical structure with different variable names produces identical normalized code
+    py_alt = 'PRIME = 998244353\ntable = [1] * (sz + 9)\nfor k in range(sz):\n    table[k] = (table[k] + 7) % PRIME\nprint("NO")\n'
+    assert normalize_code_surface(py, "python") == normalize_code_surface(py_alt, "python")
+
+
+def test_bn_projector_and_legacy_checkpoint_compat(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    enc_bn = ScratchCodeEncoder(tokenizer_name="hash", size="tiny", max_length=32, proj_norm="bn")
+    ids, am = enc_bn.tokenize(["def f(x): return x", "def g(y): return y + 1"], torch.device("cpu"))
+    pooled, proj = enc_bn.forward_tokens(ids, am, return_projected=True)
+    assert pooled.shape == (2, 64) and proj.shape == (2, 256)
+    enc_bn.save(tmp_path / "bn_run")
+    enc_bn2 = ScratchCodeEncoder.load(tmp_path / "bn_run")
+    assert enc_bn2.proj_norm == "bn"
+    assert torch.allclose(enc_bn.eval().encode_texts(["def f(x): return x"]), enc_bn2.encode_texts(["def f(x): return x"]), atol=1e-6)
+
+    # Simulate legacy checkpoint config without "proj_norm" key (must default to "ln" cleanly)
+    enc_ln = ScratchCodeEncoder(tokenizer_name="hash", size="tiny", max_length=32)
+    enc_ln.save(tmp_path / "legacy_run")
+    cfg_p = tmp_path / "legacy_run" / "code_encoder_config.json"
+    cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    cfg.pop("proj_norm", None)
+    cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+    enc_ln2 = ScratchCodeEncoder.load(tmp_path / "legacy_run")
+    assert enc_ln2.proj_norm == "ln"
+    assert torch.allclose(enc_ln.eval().encode_texts(["def f(x): return x"]), enc_ln2.encode_texts(["def f(x): return x"]), atol=1e-6)
+
+
+class _StubNativeNoMaskModel:
+    """Mimics CodeT5+-style native embedding head whose forward(input_ids) does not accept attention_mask."""
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return torch.stack([input_ids.float().mean(dim=1), torch.ones(input_ids.shape[0])], dim=-1)
+
+    def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.forward(input_ids)
+
+
+class _StubMultiLayerModel:
+    def __init__(self, n_states: int = 29) -> None:
+        self.n_states = n_states
+        self.calls = 0
+
+    def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, output_hidden_states: bool = True) -> _StubOut:
+        self.calls += 1
+        B, T = input_ids.shape
+        base = input_ids.float()
+        hs = tuple(
+            torch.stack([base + 0.1 * idx, base - 0.1 * idx], dim=-1)
+            for idx in range(self.n_states)
+        )
+        return _StubOut(hs)
+
+
+def test_multilayer_llm_sweep_and_native_codet5p_fallback() -> None:
+    assert resolve_layer_index("emb", 29) == 0
+    assert resolve_layer_index("q25", 29) == 7
+    assert resolve_layer_index("mid", 29) == 14
+    assert resolve_layer_index("q75", 29) == 21
+    assert resolve_layer_index("last", 29) == 28
+
+    llm_ad = _stub_adapter("Qwen/Qwen2.5-Coder-1.5B", layer="mid")
+    llm_model = _StubMultiLayerModel(n_states=29)
+    llm_ad.model = llm_model
+    out = llm_ad.encode_texts_multilayer(["ab", "abcd"], ["q25", "mid", "q75", "last"], batch_size=4)
+    assert llm_model.calls == 1
+    assert set(out.keys()) == {"q25", "mid", "q75", "last"}
+    assert not torch.allclose(out["q25"], out["last"])
+
+    t5_ad = _stub_adapter("Salesforce/codet5p-110m-embedding")
+    t5_ad.model = _StubNativeNoMaskModel()
+    t5_ad._native_accepts_mask = False
+    v_single = t5_ad.encode_texts(["ab"])
+    v_batch = t5_ad.encode_texts(["ab", "abcdef"])
+    assert v_batch.shape == (2, 2)
+    assert torch.allclose(v_single[0], v_batch[0], atol=1e-6)
+
+
+def test_bidirectional_procrustes_and_surface_normalized_eval() -> None:
+    groups = [
+        {
+            "problem_id": f"p{i}",
+            "solutions": [
+                {"lang": "python", "code": f"MOD = {1000 + i}\ndef f(x):\n    return (x + {i}) % MOD"},
+                {"lang": "cpp", "code": f"const int MOD = {1000 + i};\nint f(int x) {{ return (x + {i}) % MOD; }}"},
+            ],
+        }
+        for i in range(10)
+    ]
+    enc = ScratchCodeEncoder(tokenizer_name="hash", size="tiny", max_length=48).eval()
+    fn = lambda ts: enc.encode_texts(ts, normalize=False)
+    res = evaluate_code_representation(fn, groups, langs=("python", "cpp"), eval_surface_normalized=True)
+    assert "xlang_map_at_r_norm" in res and "rho_problem_norm" in res
+    pf = evaluate_cross_encoder_alignment(fn, fn, groups, lang_a="python", lang_b="cpp")
+    assert pf is not None and "procrustes_r1_b_to_a" in pf and "procrustes_r1_mean" in pf
+
+
 def test_offline_code_forge_and_notebooks(tmp_path: Path) -> None:
     out = tmp_path / "code"
     subprocess.run([sys.executable, str(_REPO_ROOT / "data" / "build_code_jepa_data.py"), "--offline", "--out-dir", str(out)], check=True)
@@ -354,7 +467,7 @@ def test_offline_code_forge_and_notebooks(tmp_path: Path) -> None:
     assert man["train"] >= 8 and man["eval"] >= 8 and man["poj104"] >= 16
     for nb_name, n_code, tokens in (
         ("Colab_Direction1_Falsification.ipynb", 5, ("falsify_direction1.py", "build_eval", "--exps", "train_lora_single")),
-        ("Colab_Code_JEPA.ipynb", 6, ("train_code_jepa.py", "build_data", "eval_all", "jepa_good", "ntp_grouped", "--good-fraction", "Qwen/Qwen3-Embedding-0.6B", "papr-ai/papr-embed-code-1-0.6b", "google/embeddinggemma-2", "Qwen2.5-Coder-1.5B")),
+        ("Colab_Code_JEPA.ipynb", 6, ("train_code_jepa.py", "build_data", "eval_all", "jepa_good", "supcon_good", "ntp_grouped", "--good-fraction", "--proj-norm", "--llm-layers", "Qwen/Qwen3-Embedding-0.6B", "papr-ai/papr-embed-code-1-0.6b", "google/embeddinggemma-2", "Qwen2.5-Coder-0.5B", "Qwen2.5-Coder-1.5B")),
     ):
         nb = json.loads((_REPO_ROOT / "notebooks" / nb_name).read_text(encoding="utf-8"))
         cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]

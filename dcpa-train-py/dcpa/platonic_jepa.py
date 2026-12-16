@@ -642,16 +642,28 @@ class _TinyHashTokenizer:
 
 
 class LeJEPAProjector(nn.Module):
-    """Projection MLP for LeJEPA SIGReg training (Appendix B architecture, BatchNorm/LayerNorm safe)."""
+    """Projection MLP for LeJEPA SIGReg training (Appendix B architecture, LayerNorm or BatchNorm1d)."""
 
-    def __init__(self, in_dim: int, hidden_dim: int = 1024, out_dim: int = 256) -> None:
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 1024,
+        out_dim: int = 256,
+        *,
+        norm: str = "ln",
+    ) -> None:
         super().__init__()
+        norm_key = str(norm).strip().lower()
+        if norm_key not in ("ln", "bn"):
+            raise ValueError(f"norm must be 'ln' or 'bn', got {norm!r}")
+        self.norm = norm_key
+        norm_cls = nn.BatchNorm1d if norm_key == "bn" else nn.LayerNorm
         self.net = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            norm_cls(hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            norm_cls(hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, out_dim),
         )

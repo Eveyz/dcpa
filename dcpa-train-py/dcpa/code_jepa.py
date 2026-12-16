@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import io
 import json
 import keyword
@@ -102,6 +103,116 @@ def mask_code_tokens(code: str, p: float, mask_token: str, rng: random.Random) -
         return mask_token if rng.random() < p else tok
 
     return _CODE_TOKEN_RE.sub(_sub, code)
+
+
+_PY_SURFACE_KEEP: set[str] = (
+    set(keyword.kwlist)
+    | {
+        "True", "False", "None", "self", "cls",
+        "int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes", "bytearray",
+        "len", "range", "enumerate", "zip", "map", "filter", "sorted", "reversed", "sum", "min", "max",
+        "abs", "pow", "divmod", "round", "any", "all", "ord", "chr", "bin", "hex", "oct", "input", "print",
+        "open", "iter", "next", "hash", "id", "type", "isinstance", "issubclass", "super", "object",
+        "Exception", "ValueError", "KeyError", "IndexError", "StopIteration",
+        "sys", "stdin", "stdout", "readline", "read", "write", "setrecursionlimit",
+        "math", "gcd", "lcm", "sqrt", "isqrt", "ceil", "floor", "log", "log2", "log10", "inf", "comb", "perm",
+        "collections", "defaultdict", "Counter", "deque", "heapq", "heappush", "heappop", "heapify",
+        "bisect", "bisect_left", "bisect_right", "insort", "itertools", "functools", "lru_cache", "cache",
+        "append", "appendleft", "pop", "popleft", "extend", "insert", "remove", "clear", "copy", "count",
+        "index", "reverse", "sort", "keys", "values", "items", "get", "update", "add", "discard", "union",
+        "intersection", "difference", "split", "rsplit", "strip", "lstrip", "rstrip", "join", "replace",
+        "find", "rfind", "startswith", "endswith", "lower", "upper", "isdigit", "isalpha", "format",
+    }
+)
+
+_C_JAVA_SURFACE_KEEP: set[str] = {
+    "auto", "break", "case", "char", "const", "constexpr", "continue", "default", "do", "double", "else",
+    "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile",
+    "while", "bool", "true", "false", "nullptr", "null", "class", "public", "private", "protected", "virtual",
+    "override", "final", "abstract", "interface", "extends", "implements", "new", "delete", "this", "super",
+    "try", "catch", "throw", "throws", "finally", "namespace", "using", "template", "typename", "operator",
+    "friend", "mutable", "explicit", "noexcept", "decltype", "static_cast", "dynamic_cast", "const_cast",
+    "reinterpret_cast", "import", "package", "boolean", "byte", "instanceof", "synchronized", "transient",
+    "assert", "var", "include", "define", "ifdef", "ifndef", "endif", "pragma", "main",
+    "std", "int64_t", "uint64_t", "int32_t", "uint32_t", "size_t",
+    "vector", "string", "array", "deque", "list", "forward_list", "set", "multiset", "unordered_set",
+    "map", "multimap", "unordered_map", "stack", "queue", "priority_queue", "pair", "tuple", "bitset",
+    "push_back", "emplace_back", "pop_back", "push_front", "pop_front", "push", "pop", "top", "front", "back",
+    "begin", "end", "rbegin", "rend", "size", "empty", "clear", "resize", "reserve", "assign", "insert",
+    "erase", "find", "count", "lower_bound", "upper_bound", "equal_range", "first", "second", "make_pair",
+    "make_tuple", "get", "tie", "sort", "stable_sort", "reverse", "unique", "next_permutation",
+    "prev_permutation", "binary_search", "nth_element", "fill", "iota", "accumulate", "min", "max",
+    "min_element", "max_element", "swap", "abs", "fabs", "sqrt", "pow", "log", "log2", "log10", "ceil",
+    "floor", "gcd", "lcm", "memset", "memcpy", "strlen", "strcmp", "cin", "cout", "cerr", "endl", "getline",
+    "scanf", "printf", "puts", "putchar", "getchar", "ios", "ios_base", "sync_with_stdio",
+    "String", "StringBuilder", "StringBuffer", "Object", "Integer", "Long", "Double", "Character", "Boolean",
+    "Math", "Arrays", "Collections", "ArrayList", "LinkedList", "HashMap", "TreeMap", "HashSet", "TreeSet",
+    "PriorityQueue", "ArrayDeque", "Stack", "Queue", "Deque", "List", "Map", "Set", "Scanner",
+    "BufferedReader", "InputStreamReader", "PrintWriter", "BufferedWriter", "OutputStreamWriter",
+    "StringTokenizer", "System", "out", "in", "err", "println", "print", "length", "charAt",
+    "substring", "indexOf", "equals", "compareTo", "toCharArray", "valueOf", "parseInt", "parseLong",
+    "nextInt", "nextLong", "nextDouble", "nextLine", "readLine", "hasNext", "add", "addFirst", "addLast",
+    "poll", "pollFirst", "pollLast", "peek", "offer", "put", "getOrDefault", "containsKey", "contains",
+    "keySet", "entrySet", "values", "remove", "isEmpty", "toArray", "clone", "args",
+}
+
+_PY_NORM_RE = re.compile(
+    r'(?P<tstr>(?:[rRbBuUfF]{0,2})(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'))'
+    r'|(?P<str>(?:[rRbBuUfF]{0,2})(?:"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'))'
+    r'|(?P<cmt>#[^\n]*)'
+    r'|(?P<num>\b(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d+)?)\b)'
+    r'|(?P<id>[A-Za-z_][A-Za-z0-9_]*)'
+)
+_C_NORM_RE = re.compile(
+    r'(?P<inc>#\s*include\s*[<"][^>"\n]+[>"])'
+    r'|(?P<bcmt>/\*[\s\S]*?\*/)'
+    r'|(?P<lcmt>//[^\n]*)'
+    r'|(?P<str>"(?:\\.|[^"\\\n])*")'
+    r'|(?P<chr>\'(?:\\.|[^\'\\\n])*\')'
+    r'|(?P<num>\b(?:0[xXbB][0-9a-fA-F\']+[uUlL]*|\d[\d\']*(?:\.[\d\']*)?(?:[eE][+-]?\d+)?[fFlLuU]*)\b)'
+    r'|(?P<id>[A-Za-z_][A-Za-z0-9_]*)'
+)
+
+
+def normalize_code_surface(code: str, lang: str = "") -> str:
+    """Strip comments, mask string/numeric constants, and canonically rename user identifiers (`id0, id1, ...`).
+
+    Used for surface-shortcut-free evaluation: removes shared problem constants (e.g. `1000000007`, `"YES"`)
+    and author variable names (`dp`, `ans`, `mod`) across Python/C++/Java while preserving control-flow and
+    standard-library data-structure skeleton.
+    """
+    src = str(code).replace("\r\n", "\n")
+    cl = canon_lang(lang)
+    is_py = cl in ("python", "python2", "python3")
+    rx = _PY_NORM_RE if is_py else _C_NORM_RE
+    keep = _PY_SURFACE_KEEP if is_py else _C_JAVA_SURFACE_KEEP
+    mapping: dict[str, str] = {}
+
+    def _repl(m: re.Match[str]) -> str:
+        kind = m.lastgroup
+        if kind in ("cmt", "bcmt", "lcmt"):
+            return ""
+        if kind == "inc":
+            return "#include"
+        if kind in ("tstr", "str"):
+            return '"S"'
+        if kind == "chr":
+            return "'c'"
+        if kind == "num":
+            return "0"
+        tok = m.group(0)
+        if tok in keep:
+            return tok
+        name = mapping.get(tok)
+        if name is None:
+            name = f"id{len(mapping)}"
+            mapping[tok] = name
+        return name
+
+    out = rx.sub(_repl, src)
+    # Collapse blank lines left by stripped comment lines
+    return "\n".join(ln.rstrip() for ln in out.split("\n") if ln.strip())
 
 
 def rename_python_identifiers(code: str, rng: random.Random) -> str:
@@ -332,6 +443,7 @@ class ScratchCodeEncoder(nn.Module):
         causal: bool = False,
         proj_hidden: int = 1024,
         proj_out: int = 256,
+        proj_norm: str = "ln",
         tokenizer: Optional[Any] = None,
     ) -> None:
         super().__init__()
@@ -341,13 +453,14 @@ class ScratchCodeEncoder(nn.Module):
         self.causal = bool(causal)
         self.proj_hidden = int(proj_hidden)
         self.proj_out = int(proj_out)
+        self.proj_norm = str(proj_norm).strip().lower()
         self.tokenizer = tokenizer if tokenizer is not None else load_code_tokenizer(self.tokenizer_name)
         self.vocab_size = int(len(self.tokenizer)) if hasattr(self.tokenizer, "__len__") else int(self.tokenizer.vocab_size)
         self.mask_token = str(getattr(self.tokenizer, "mask_token", None) or "[MASK]")
         cfg = SIZE_PRESETS[self.size]
         self.backbone = CodeTransformerBackbone(self.vocab_size, max_len=self.max_length, causal=self.causal, **cfg)
         self.hidden_size = int(cfg["d_model"])
-        self.projector = LeJEPAProjector(self.hidden_size, self.proj_hidden, self.proj_out)
+        self.projector = LeJEPAProjector(self.hidden_size, self.proj_hidden, self.proj_out, norm=self.proj_norm)
 
     def num_backbone_params(self) -> int:
         return int(sum(p.numel() for p in self.backbone.parameters()))
@@ -451,6 +564,7 @@ class ScratchCodeEncoder(nn.Module):
             "causal": self.causal,
             "proj_hidden": self.proj_hidden,
             "proj_out": self.proj_out,
+            "proj_norm": self.proj_norm,
             "metadata": metadata or {},
         }
         atomic_write_text(json.dumps(cfg, indent=2), d / "code_encoder_config.json")
@@ -468,7 +582,8 @@ class ScratchCodeEncoder(nn.Module):
         cfg = json.loads((d / "code_encoder_config.json").read_text(encoding="utf-8"))
         obj = cls(
             tokenizer_name=cfg["tokenizer_name"], size=cfg["size"], max_length=int(cfg["max_length"]), causal=bool(cfg["causal"]),
-            proj_hidden=int(cfg["proj_hidden"]), proj_out=int(cfg["proj_out"]), tokenizer=tokenizer,
+            proj_hidden=int(cfg["proj_hidden"]), proj_out=int(cfg["proj_out"]), proj_norm=str(cfg.get("proj_norm", "ln")),
+            tokenizer=tokenizer,
         )
         obj.load_state_dict(load_file(str(d / "model.safetensors")), strict=True)
         if device is not None:
@@ -670,13 +785,82 @@ def apply_role_prefix(texts: Sequence[str], spec: BaselineSpec, role: str = "doc
     return [prefix + t for t in out] if prefix else out
 
 
+def resolve_layer_index(layer: str | int, n_states: int) -> int:
+    """Map a layer name (`emb`, `q25`, `mid`/`q50`, `q75`, `last`, `q<pct>`, or int) to `[0, n_states - 1]`."""
+    if n_states <= 0:
+        raise ValueError("n_states must be positive")
+    n_blocks = max(1, n_states - 1)
+    if isinstance(layer, int):
+        idx = layer if layer >= 0 else n_states + layer
+        return max(0, min(n_states - 1, idx))
+    key = str(layer).strip().lower()
+    if key in ("last", "-1"):
+        return n_states - 1
+    if key in ("emb", "embed", "0"):
+        return 0
+    if key in ("mid", "middle", "q50"):
+        return n_states // 2
+    if key.startswith("q") and len(key) > 1:
+        try:
+            frac = float(key[1:]) / 100.0
+            return max(0, min(n_states - 1, int(round(frac * n_blocks))))
+        except ValueError:
+            pass
+    try:
+        idx = int(key)
+        idx = idx if idx >= 0 else n_states + idx
+        return max(0, min(n_states - 1, idx))
+    except ValueError as e:
+        raise ValueError(f"Unknown layer specifier {layer!r} (expected emb|q25|mid|q75|last|q<pct>|int)") from e
+
+
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kw:
+            return True
+    return False
+
+
+def _extract_native_embedding(out: Any, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    v: Optional[torch.Tensor] = None
+    if isinstance(out, torch.Tensor):
+        v = out
+    elif isinstance(out, (tuple, list)) and out and isinstance(out[0], torch.Tensor):
+        v = out[0]
+    elif isinstance(out, dict):
+        for k in ("pooler_output", "embeddings", "sentence_embedding", "last_hidden_state"):
+            if isinstance(out.get(k), torch.Tensor):
+                v = out[k]
+                break
+    else:
+        for attr in ("pooler_output", "embeddings", "sentence_embedding", "last_hidden_state"):
+            cand = getattr(out, attr, None)
+            if isinstance(cand, torch.Tensor):
+                v = cand
+                break
+    if v is None:
+        raise RuntimeError(f"Could not extract native embedding tensor from {type(out).__name__}")
+    if v.ndim == 1:
+        v = v.unsqueeze(0)
+    elif v.ndim == 3:
+        if attention_mask is not None and attention_mask.shape[:2] == v.shape[:2]:
+            v = pool_hidden_states(v, attention_mask, "mean")
+        else:
+            v = v.mean(dim=1)
+    return v
+
+
 class HFCodeEncoderAdapter:
     """Pretrained baselines with per-model pooling / prompt recipes (`resolve_baseline_spec`).
 
     Supported recipes: masked mean (UniXcoder), CodeT5+ native embedding, decoder last-token pooling
     (Qwen3-Embedding / papr-embed-code-1 / nomic-embed-code, bare documents + query instruction),
     mean pooling with task prompts (EmbeddingGemma-2), custom remote-code `model.encode` (C2LLM),
-    and code-LLM hidden states (Qwen2.5-Coder etc., layer picked by `layer="mid"|"last"`).
+    and code-LLM hidden states (Qwen2.5-Coder etc., single-pass multi-layer sweep `q25,mid,q75,last`).
     """
 
     def __init__(
@@ -693,7 +877,6 @@ class HFCodeEncoderAdapter:
         self.name = name
         self.spec = resolve_baseline_spec(name)
         self.device = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.use_bf16 = bool(use_bf16 and self.device.type == "cuda")
         self.max_length = int(self.spec.max_length or max_length)
         self.layer = layer
         self.default_batch_size = int(self.spec.batch_size)
@@ -701,19 +884,78 @@ class HFCodeEncoderAdapter:
         # use their registered pooling / prompt recipe.
         self.pooling = "mean" if self.spec.family == "llm_hidden" else str(self.spec.pooling).lower()
         self.native_embedding = self.pooling == "native"
+        # Native embedding heads (e.g. CodeT5+ 110M) are tiny and custom T5 remote code is safer in fp32.
+        self.use_bf16 = bool(use_bf16 and self.device.type == "cuda" and not self.native_embedding)
         self.tokenizer = transformers.AutoTokenizer.from_pretrained(name, trust_remote_code=self.spec.trust_remote_code)
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token or self.tokenizer.unk_token
         dtype = torch.bfloat16 if self.use_bf16 else torch.float32
-        try:
-            self.model = transformers.AutoModel.from_pretrained(
-                name, trust_remote_code=self.spec.trust_remote_code, torch_dtype=dtype
-            )
-        except TypeError:  # transformers >= 5 renamed torch_dtype -> dtype
-            self.model = transformers.AutoModel.from_pretrained(
-                name, trust_remote_code=self.spec.trust_remote_code, dtype=dtype
-            )
+        self.model = self._load_model(transformers, name, dtype)
         self.model = self.model.to(self.device).eval()
+        self._native_accepts_mask = _accepts_kwarg(self.model.forward, "attention_mask") if self.native_embedding else True
+
+    def _load_model(self, transformers_mod: Any, name: str, dtype: torch.dtype) -> nn.Module:
+        kw = {"trust_remote_code": self.spec.trust_remote_code}
+        for extra in ({"torch_dtype": dtype}, {"dtype": dtype}, {}):
+            try:
+                return transformers_mod.AutoModel.from_pretrained(name, **kw, **extra)
+            except TypeError:
+                continue
+            except Exception:
+                if extra:
+                    continue
+                raise
+        return transformers_mod.AutoModel.from_pretrained(name, **kw)
+
+    def _encode_native_chunk(self, chunk: Sequence[str]) -> torch.Tensor:
+        if getattr(self, "_native_accepts_mask", True):
+            enc = self.tokenizer(list(chunk), padding=True, truncation=True, max_length=self.max_length, return_tensors="pt").to(self.device)
+            try:
+                out = self.model(enc["input_ids"], attention_mask=enc["attention_mask"])
+                return _extract_native_embedding(out, enc["attention_mask"])
+            except TypeError:
+                self._native_accepts_mask = False
+        # Fallback for native embedding heads whose forward(input_ids) does not accept attention_mask:
+        # encode unpadded one-by-one so pad tokens never pollute the embedding.
+        vecs: list[torch.Tensor] = []
+        for txt in chunk:
+            enc_i = self.tokenizer([txt], padding=False, truncation=True, max_length=self.max_length, return_tensors="pt").to(self.device)
+            out_i = self.model(enc_i["input_ids"])
+            vecs.append(_extract_native_embedding(out_i))
+        return torch.cat(vecs, dim=0)
+
+    @torch.no_grad()
+    def encode_texts_multilayer(
+        self,
+        texts: Sequence[str],
+        layers: Sequence[str | int],
+        *,
+        batch_size: Optional[int] = None,
+        normalize: bool = True,
+        role: str = "doc",
+    ) -> dict[str, torch.Tensor]:
+        """Single-pass extraction of multiple hidden layers for code-LLM anchors (avoids reloading/re-encoding per layer)."""
+        texts = [str(t) for t in texts]
+        layer_keys = [str(l) for l in layers]
+        if not texts:
+            return {k: torch.zeros((0, 0)) for k in layer_keys}
+        bs = max(1, int(batch_size or self.default_batch_size))
+        buckets: dict[str, list[torch.Tensor]] = {k: [] for k in layer_keys}
+        for i in range(0, len(texts), bs):
+            chunk = apply_role_prefix(texts[i : i + bs], self.spec, role=role)
+            enc = self.tokenizer(chunk, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt").to(self.device)
+            out = self.model(**enc, output_hidden_states=True)
+            hs = getattr(out, "hidden_states", None)
+            if hs is None and isinstance(out, (tuple, list)):
+                hs = out
+            if hs is None:
+                raise RuntimeError(f"{self.name}: model returned no hidden_states (layers={layer_keys})")
+            n_states = len(hs)
+            for l_spec, lk in zip(layers, layer_keys):
+                h = hs[resolve_layer_index(l_spec, n_states)]
+                v = pool_hidden_states(h, enc["attention_mask"], self.pooling).float()
+                buckets[lk].append((_safe_l2_normalize(v) if normalize else v).cpu())
+        return {lk: torch.cat(vs, dim=0) for lk, vs in buckets.items()}
 
     @torch.no_grad()
     def encode_texts(
@@ -727,6 +969,10 @@ class HFCodeEncoderAdapter:
     ) -> torch.Tensor:
         """Encode texts as documents by default; pass `role="query"` to apply the query-side instruction."""
         texts = [str(t) for t in texts]
+        if not texts:
+            return torch.zeros((0, 0))
+        if self.spec.family == "llm_hidden":
+            return self.encode_texts_multilayer(texts, [self.layer], batch_size=batch_size, normalize=normalize, role=role)[str(self.layer)]
         bs = max(1, int(batch_size or self.default_batch_size))
         outs: list[torch.Tensor] = []
         for i in range(0, len(texts), bs):
@@ -743,41 +989,25 @@ class HFCodeEncoderAdapter:
                 v = v.float() if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=torch.float32)
                 outs.append((_safe_l2_normalize(v) if normalize else v).cpu())
                 continue
-            enc = self.tokenizer(chunk, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt").to(self.device)
             if self.native_embedding:
-                v = self.model(enc["input_ids"], attention_mask=enc["attention_mask"])
-                v = v[0] if isinstance(v, (tuple, list)) else v
+                v = self._encode_native_chunk(chunk)
             else:
-                if self.spec.family == "llm_hidden":
-                    # LLM hidden-state anchors need the per-layer tuple to evaluate `mid` / `last`.
-                    out = self.model(**enc, output_hidden_states=True)
+                enc = self.tokenizer(chunk, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt").to(self.device)
+                # Embedding / encoder models: plain forward + last_hidden_state. Some composite
+                # models (e.g. google/embeddinggemma-2, multimodal EmbeddingGemma2Model) return an
+                # embedding output whose `.hidden_states` is absent, so do not request it here.
+                out = self.model(**enc)
+                h = getattr(out, "last_hidden_state", None)
+                if h is None and isinstance(out, (tuple, list)):
+                    h = out[0]
+                if h is None and isinstance(out, dict):
+                    h = out.get("last_hidden_state")
+                if h is None:
                     hs = getattr(out, "hidden_states", None)
-                    if hs is None and isinstance(out, (tuple, list)):
-                        hs = out
-                    if hs is None:
-                        raise RuntimeError(f"{self.name}: model returned no hidden_states (layer={self.layer})")
-                    if self.layer == "last":
-                        h = hs[-1]
-                    elif self.layer == "mid":
-                        h = hs[len(hs) // 2]
-                    else:
-                        h = hs[int(self.layer)]
-                else:
-                    # Embedding / encoder models: plain forward + last_hidden_state. Some composite
-                    # models (e.g. google/embeddinggemma-2, multimodal EmbeddingGemma2Model) return an
-                    # embedding output whose `.hidden_states` is absent, so do not request it here.
-                    out = self.model(**enc)
-                    h = getattr(out, "last_hidden_state", None)
-                    if h is None and isinstance(out, (tuple, list)):
-                        h = out[0]
-                    if h is None and isinstance(out, dict):
-                        h = out.get("last_hidden_state")
-                    if h is None:
-                        hs = getattr(out, "hidden_states", None)
-                        if hs is not None:
-                            h = hs[-1] if self.layer == "last" else hs[len(hs) // 2]
-                    if h is None:
-                        raise RuntimeError(f"{self.name}: no token hidden states in model output ({type(out).__name__})")
+                    if hs is not None:
+                        h = hs[resolve_layer_index(self.layer, len(hs))]
+                if h is None:
+                    raise RuntimeError(f"{self.name}: no token hidden states in model output ({type(out).__name__})")
                 v = pool_hidden_states(h, enc["attention_mask"], self.pooling)
             v = v.float()
             outs.append((_safe_l2_normalize(v) if normalize else v).cpu())
@@ -985,11 +1215,15 @@ def evaluate_cross_encoder_alignment(
     ea = encode_a(ca).float()
     eb = encode_b(cb).float()
     kk = max(1, min(int(k), (len(ca) - 1) // 4))
+    r1_ab = procrustes_retrieval_r1(ea, eb, seed=seed) or 0.0
+    r1_ba = procrustes_retrieval_r1(eb, ea, seed=seed) or 0.0
     return {
         "n_pairs": float(len(ca)),
         "mutual_knn": mutual_knn_alignment(ea, eb, k=kk),
         "chance": kk / float(len(ca) - 1),
-        "procrustes_r1_a_to_b": procrustes_retrieval_r1(ea, eb, seed=seed) or 0.0,
+        "procrustes_r1_a_to_b": r1_ab,
+        "procrustes_r1_b_to_a": r1_ba,
+        "procrustes_r1_mean": 0.5 * (r1_ab + r1_ba),
         "procrustes_chance": 1.0 / max(1.0, len(ca) - max(4, int(len(ca) * 0.5))),
     }
 
@@ -1002,6 +1236,8 @@ def evaluate_code_representation(
     text_encode_fn: Optional[Callable[[Sequence[str]], torch.Tensor]] = None,
     langs: Sequence[str] = ("python", "cpp", "java"),
     k_rho: int = 32,
+    eval_surface_normalized: bool = False,
+    norm_encode_fn: Optional[Callable[[Sequence[str]], torch.Tensor]] = None,
 ) -> dict[str, Any]:
     """All Direction 2 metrics for one encoder (zero-shot; nothing is fitted except the optional Procrustes map)."""
     texts: list[str] = []
@@ -1063,6 +1299,31 @@ def evaluate_code_representation(
     if poj_rows:
         pe = encode_fn([str(r["code"]) for r in poj_rows]).float()
         res["poj104_map_at_r"] = map_at_r(pe, [r["label"] for r in poj_rows])
+
+    if eval_surface_normalized:
+        nfn = norm_encode_fn or encode_fn
+        norm_texts = [normalize_code_surface(t, lg) for t, lg in zip(texts, lgs)]
+        nemb = nfn(norm_texts).float()
+        np_groups = [nemb[ix] for ix in by_p.values() if len(ix) >= 2]
+        nl_groups = [nemb[ix] for ix in by_l.values() if len(ix) >= 2]
+        nrp = compute_scene_explained_fraction(np_groups, k=min(k_rho, max(2, len(np_groups) - 1)))
+        nrl = compute_scene_explained_fraction(nl_groups, k=min(4, max(1, len(nl_groups) - 1))) if len(nl_groups) >= 2 else {"rho": float("nan")}
+        res["rho_problem_norm"] = nrp["rho"]
+        res["rho_language_norm"] = nrl["rho"]
+        nxl: dict[str, Any] = {}
+        for a in present:
+            for b in present:
+                if a != b:
+                    r = cross_language_retrieval(nemb, pids, lgs, a, b)
+                    if r is not None:
+                        nxl[f"{a}->{b}"] = r
+        if nxl:
+            res["xlang_map_at_r_norm"] = sum(v["map_at_r"] for v in nxl.values()) / len(nxl)
+            res["xlang_r1_norm"] = sum(v["r1"] for v in nxl.values()) / len(nxl)
+        res["all_map_at_r_norm"] = map_at_r(nemb, pids)
+        if poj_rows:
+            npe = nfn([normalize_code_surface(str(r["code"]), str(r.get("lang", "cpp"))) for r in poj_rows]).float()
+            res["poj104_map_at_r_norm"] = map_at_r(npe, [r["label"] for r in poj_rows])
 
     if text_encode_fn is not None:
         descs: list[str] = []
